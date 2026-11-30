@@ -433,7 +433,7 @@ impl HeicDecodeJob {
             with_container_color(info, &native, &container, primary.as_ref()),
         );
         let available = available_descriptors(native.has_alpha, native.bit_depth);
-        let spec = decoded_spec(available[0].layout, &info)?;
+        let spec = decoded_spec(available[0].layout(), &info)?;
         Ok(
             OutputInfo::full_decode(w, h, spec).with_orientation_applied(if apply {
                 intrinsic
@@ -541,7 +541,7 @@ impl HeicDecodeJob {
                 primary.as_ref(),
             ),
         );
-        let desc = decoded_spec(layout_to_descriptor(layout).layout, &info)?;
+        let desc = decoded_spec(layout_to_descriptor(layout).layout(), &info)?;
 
         // Stream decode via native decode_rows, adapting to zencodec sink.
         let mut adapter = RowSinkAdapter {
@@ -628,7 +628,7 @@ fn available_descriptors(has_alpha: bool, bit_depth: u8) -> alloc::vec::Vec<Pixe
 
 /// Check whether a negotiated descriptor is a 16-bit format.
 fn is_16bit(desc: &PixelFormat) -> bool {
-    desc.layout.sample == SampleType::U16
+    desc.layout().sample() == SampleType::U16
 }
 
 /// Pick the native [`crate::PixelLayout`] that best bounds the output buffer
@@ -639,7 +639,7 @@ fn is_16bit(desc: &PixelFormat) -> bool {
 /// working set from `estimate_memory`, which already scales with bit depth, so
 /// an alpha-presence choice (Rgb8 vs Rgba8) is a sound conservative bound.
 fn layout_for_descriptor(desc: &PixelFormat) -> crate::PixelLayout {
-    if desc.layout.order.has_alpha_slot() {
+    if desc.layout().order().has_alpha_slot() {
         crate::PixelLayout::Rgba8
     } else {
         crate::PixelLayout::Rgb8
@@ -648,9 +648,9 @@ fn layout_for_descriptor(desc: &PixelFormat) -> crate::PixelLayout {
 
 /// Map a negotiated PixelFormat to a native PixelLayout for 8-bit decode.
 fn descriptor_to_layout(desc: &PixelFormat) -> crate::PixelLayout {
-    if desc.layout == SampleLayout::BGRA8 {
+    if desc.layout() == SampleLayout::BGRA8 {
         crate::PixelLayout::Bgra8
-    } else if desc.layout == SampleLayout::RGBA8 {
+    } else if desc.layout() == SampleLayout::RGBA8 {
         crate::PixelLayout::Rgba8
     } else {
         crate::PixelLayout::Rgb8
@@ -984,7 +984,7 @@ impl HeicDecoder<'_> {
             let w = frame.cropped_width();
             let h = frame.cropped_height();
 
-            let wants_alpha = use_wide_base || negotiated.layout == SampleLayout::RGBA16;
+            let wants_alpha = use_wide_base || negotiated.layout() == SampleLayout::RGBA16;
             let (samples, spec) = if has_alpha || wants_alpha {
                 (frame.to_rgba16(), PixelFormat::RGBA16_SRGB)
             } else {
@@ -1082,10 +1082,10 @@ impl HeicDecoder<'_> {
             ),
         );
         let origin = color_origin(&info, native_cicp(pi_ref, container.as_ref()));
-        let spec = decoded_spec(buf.format().layout, &info)?;
+        let spec = decoded_spec(buf.format().layout(), &info)?;
         let facts = buf.facts();
         let mut buf = buf
-            .relabel_color(spec.color)
+            .relabel_color(spec.color().clone())
             .map_err_at(|_| HeicError::InvalidData("invalid decoded image spec"))?;
         buf.assume_facts(facts);
         let buf = buf.with_origin(origin).with_hdr(hdr_metadata(&info));
@@ -1242,7 +1242,7 @@ impl HeicStreamDecoder {
                     ),
                 );
                 let descriptor =
-                    decoded_spec(layout_to_descriptor(grid_state.layout).layout, &info)?;
+                    decoded_spec(layout_to_descriptor(grid_state.layout).layout(), &info)?;
                 return Ok(Self {
                     origin: color_origin(&info, native_cicp(&pi, Some(&container))),
                     info,
@@ -1489,7 +1489,7 @@ impl HeicStreamDecoder {
             match result {
                 None => Ok(None),
                 Some((y, width, height)) => {
-                    let bpp = self.descriptor.layout.bytes_per_pixel();
+                    let bpp = self.descriptor.layout().bytes_per_pixel();
                     let stride = width as usize * bpp;
                     let slice =
                         PixelView::new(&self.strip_buffer, width, height, stride, &self.descriptor)
@@ -1860,12 +1860,8 @@ fn item_cicp(container: &crate::heif::HeifContainer<'_>, item: u32) -> Option<Ci
 }
 
 fn color_origin(info: &ImageInfo, raw_cicp: Option<Cicp>) -> ColorOrigin {
-    match (&info.source_color.icc_profile, raw_cicp) {
-        (Some(icc), Some(cicp)) => ColorOrigin::from_icc_and_cicp(icc.clone(), cicp),
-        (Some(icc), None) => ColorOrigin::from_icc(icc.clone()),
-        (None, Some(cicp)) => ColorOrigin::from_cicp(cicp),
-        (None, None) => ColorOrigin::assumed(),
-    }
+    ColorOrigin::from_icc_cicp(info.source_color.icc_profile.clone(), raw_cicp)
+        .unwrap_or_else(ColorOrigin::assumed)
 }
 
 fn with_source_cicp(mut info: ImageInfo, pi: &crate::ImageInfo, cicp: Option<Cicp>) -> ImageInfo {
@@ -2049,7 +2045,7 @@ fn gain_map_pixels(
             )));
         }
     };
-    let spec = PixelFormat::new(
+    let spec = PixelFormat::new_const(
         layout,
         zenpixels::ColorSpace::Untagged {
             total_channels: channels,
@@ -2065,17 +2061,17 @@ fn gain_map_alternate_space(
 ) -> Result<Option<zenpixels::ColorSpace>, At<HeicError>> {
     use zenpixels::{AlphaMode, ColorSpace, Primaries, SignalRange, Transfer};
     let alternate = if let Some(profile) = &info.alternate_icc {
-        let channels = match zenpixels::IccColorSpace::from_icc(profile) {
-            Some(zenpixels::IccColorSpace::Rgb) => Some(3),
-            Some(zenpixels::IccColorSpace::Gray) => Some(1),
+        match zenpixels::IccColorSpace::from_icc(profile) {
+            Some(zenpixels::IccColorSpace::Rgb | zenpixels::IccColorSpace::Gray) => {
+                ColorSpace::from_icc(
+                    profile.clone(),
+                    AlphaMode::None,
+                    zenpixels::RenderingIntent::RelativeColorimetric,
+                )
+                .ok()
+            }
             _ => None,
-        };
-        channels.map(|color_channels| ColorSpace::Icc {
-            profile: profile.clone(),
-            color_channels,
-            alpha: AlphaMode::None,
-            intent: zenpixels::RenderingIntent::RelativeColorimetric,
-        })
+        }
     } else {
         info.alternate_cicp.and_then(|cicp| {
             Some(ColorSpace::Rgb {
@@ -2119,7 +2115,9 @@ fn reconstruct_hdr_base(
 
     let gain = crate::decode::decode_gain_map(data, &[crate::Backend::Rust])?;
     validate_gain_registration(base.width(), base.height(), gain.width, gain.height)?;
-    let wants_f16 = preferred.iter().any(|d| d.layout.sample == SampleType::F16);
+    let wants_f16 = preferred
+        .iter()
+        .any(|d| d.layout().sample() == SampleType::F16);
     let params = &gain_info.params;
     let boost = target.unwrap_or_else(|| ultrahdr_core::full_reconstruction_boost(params));
     let origin = base.origin().clone();
@@ -2146,10 +2144,12 @@ fn reconstruct_hdr_base(
                 .map_err_at(|_| {
                     HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
                 })?;
-            config = config.with_destination_format(PixelFormat::new(
+            let format = PixelFormat::new(
                 SampleLayout::RGBAF16,
-                applier.destination_format().color.clone(),
-            ));
+                applier.destination_format().color().clone(),
+            )
+            .map_err_at(|_| HeicError::InvalidData("invalid gain-map output format"))?;
+            config = config.with_destination_format(format);
         }
         apply_gain_map_with(&dual, &config, stop).map_err_at(|_| {
             HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
@@ -2157,7 +2157,7 @@ fn reconstruct_hdr_base(
     } else {
         // UltraHDR accepts sRGB-coded RGB. Use the recognized ICC gamut
         // for Apple images, while keeping the original profile as provenance.
-        let primaries = match &base.format().color {
+        let primaries = match &base.format().color() {
             ColorSpace::Icc { profile, .. } => zenpixels::icc::IccIdentification::from_icc(profile)
                 .filter(|id| id.transfer() == Transfer::Srgb)
                 .map(|id| id.primaries()),
@@ -2165,7 +2165,7 @@ fn reconstruct_hdr_base(
             _ => None,
         }
         .unwrap_or(Primaries::Bt709);
-        let color = PixelFormat::RGBA8_SRGB.with_primaries(primaries).color;
+        let color = ColorSpace::SRGB_ALPHA.with_primaries(primaries);
         let base = base
             .relabel_color(color)
             .map_err_at(|_| HeicError::InvalidData("invalid Apple gain-map base color"))?;
@@ -2196,7 +2196,7 @@ fn reconstruct_hdr_base(
     info.source_color.content_light_level = Some(cll);
     info.source_color.diffuse_white = Some(DiffuseWhite::BT2408);
     if info.source_color.mastering_display.is_none()
-        && let ColorSpace::Rgb { primaries, .. } = hdr.format().color
+        && let ColorSpace::Rgb { primaries, .. } = hdr.format().color()
         && let Some((r, g, b)) = primaries.chromaticity()
         && let Some(white) = primaries.white_point()
     {
