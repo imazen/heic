@@ -354,10 +354,10 @@ fn iso_gain_sample_arity_is_independent_of_exact_parameter_arity() {
                 Some(Cicp::new(9, 16, 9, false))
             );
             let exact = p.exact_metadata().unwrap();
-            assert_eq!(exact.channel(0).max_gain_stops.numerator, 2);
-            assert_eq!(exact.channel(0).max_gain_stops.denominator.get(), 2);
+            assert_eq!(exact.channel(0).max_gain_stops().numerator, 2);
+            assert_eq!(exact.channel(0).max_gain_stops().denominator.get(), 2);
             assert_eq!(
-                exact.channel(2).max_gain_stops.numerator,
+                exact.channel(2).max_gain_stops().numerator,
                 if multi { 6 } else { 2 }
             );
             let original = comp.extras::<heic::HdrGainMap>().unwrap();

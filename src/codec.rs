@@ -2159,8 +2159,8 @@ fn reconstruct_hdr_base(
         // for Apple images, while keeping the original profile as provenance.
         let primaries = match &base.format().color {
             ColorSpace::Icc { profile, .. } => zenpixels::icc::IccIdentification::from_icc(profile)
-                .filter(|id| id.transfer == Transfer::Srgb)
-                .map(|id| id.primaries),
+                .filter(|id| id.transfer() == Transfer::Srgb)
+                .map(|id| id.primaries()),
             ColorSpace::Rgb { primaries, .. } => Some(*primaries),
             _ => None,
         }
@@ -2222,10 +2222,10 @@ fn decoded_spec(layout: SampleLayout, info: &ImageInfo) -> Result<PixelFormat, A
 }
 
 fn hdr_metadata(info: &ImageInfo) -> HdrMetadata {
-    HdrMetadata {
-        content_light_level: info.source_color.content_light_level,
-        mastering: info.source_color.mastering_display,
-    }
+    HdrMetadata::new(
+        info.source_color.content_light_level,
+        info.source_color.mastering_display,
+    )
 }
 
 /// Map a native `PixelLayout` to a `PixelFormat`.
