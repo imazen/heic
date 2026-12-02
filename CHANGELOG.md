@@ -22,7 +22,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Dependency compatibility
 
-- Admit archmage/magetypes 0.9.31-beta.1 in the current-main tool graph while retaining compatible stable requirements (`a33fa848`). Strict library lint and the std/backend-rust library suites pass (84 and 25 tests).
+- Admit archmage/magetypes 0.9.31-beta.1 in the current-main tool graph while retaining compatible stable requirements (`e46202b1`). Strict library lint and the std/backend-rust library suites pass (84 and 25 tests).
 
 ### Added
 
@@ -66,7 +66,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 - `DecodedFrame` remains re-exported as `heic::DecodedFrame`, but its six
   allocating conversion methods (`to_rgb`, `to_rgba`, `to_bgr`, `to_bgra`,
   `to_rgb16`, `to_rgba16`) now return `heic_core::HevcError` instead of
-  `heic::HevcError` after the pre-existing move to heic-core (`edf1c0c`).
+  `heic::HevcError` after the pre-existing move to heic-core (`0a0b484`).
   The crates.io 0.1.6 audit is recorded in `docs/metadata-api-audit.md`.
 <!-- Breaking changes that will ship together in the next major (or minor for 0.x) release.
      Add items here as you discover them. Do NOT ship these piecemeal — batch them. -->
@@ -86,8 +86,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 ### Changed
 
 - Accept the archmage and magetypes 0.9.31 stable release.
-- `av1` feature: `rav1d-safe` 0.5 → 0.6; `unci` feature: `zenflate` 0.3 → 0.4. Neither appears in heic's public API; both need Rust 1.89, as heic does (db53554).
-- Dependency floors raised to the tested versions across the workspace (`archmage`/`magetypes` 0.9.29, `rayon` 1.12.0, `bytemuck` 1.25.2, backend crates' `windows`/`objc2` requirements). `ultrahdr-core` 0.6 needs Rust 1.92 and stays on its git patch (d0d481e).
+- `av1` feature: `rav1d-safe` 0.5 → 0.6; `unci` feature: `zenflate` 0.3 → 0.4. Neither appears in heic's public API; both need Rust 1.89, as heic does (ea76e5b).
+- Dependency floors raised to the tested versions across the workspace (`archmage`/`magetypes` 0.9.29, `rayon` 1.12.0, `bytemuck` 1.25.2, backend crates' `windows`/`objc2` requirements). `ultrahdr-core` 0.6 needs Rust 1.92 and stays on its git patch (3e49296).
 - **`zencodec` / `zencodec-testkit` / `zenpixels` requirements now span the published minor and the next one** (`Cargo.toml`): `zencodec >=0.1.26, <0.3.0`, `zencodec-testkit >=0.1.0, <0.3.0`, `zenpixels >=0.2.11, <0.4.0`. For a `0.x` crate Cargo treats the minor as the major, so the previous plain `"0.1.26"` meant `^0.1.26` = `>=0.1.26, <0.2.0` and a `zencodec 0.2.0` release would have been invisible until this manifest was hand-edited — which is what the `zencodec 0.1.26` rollout cost across every consumer repo. Floors are unchanged and nothing newer is published, so resolution is identical today (verified: `cargo metadata` resolves one `zencodec 0.1.26`, one `zencodec-testkit 0.1.0`, one `zenpixels 0.2.16`). **Caveat recorded in `Cargo.toml`:** the *published* `zencodec-testkit 0.1.0` still declares `zencodec ^0.1.26`, so it must republish with the widened range before `zencodec 0.2.0` ships or this dev-dep graph would carry two `zencodec` copies. The standing current-plus-next rule is documented in the zencodec repo's `CLAUDE.md`.
 - **HEVC decoder errors now carry the decoder line that detected them, not just the module boundary** (`src/hevc/*.rs`, `src/error.rs`, #25). The decoder's internal `Result` is now `At<HevcError>` (a `whereat`-located error): every `HevcError` origin across `bitstream.rs`, `cabac.rs`, `params.rs`, `slice.rs`, `refpic.rs`, `residual.rs`, `ctu.rs`, `sao.rs`, `dpb.rs`, `intra.rs`, `transforms.rs` and `mod.rs` is now born via `at!()`, and the container/backend boundary (`decode.rs`, `backend.rs`, `codec.rs`, `lib.rs`) converts with `crate::error::hevc_at(..).at()` — so a server trace on a corrupt bitstream points at the failing syntax element (e.g. `src/hevc/ctu.rs`) followed by the boundary frame, instead of starting at the `From<HevcError> for At<HeicError>` conversion site. This entry originally kept the public `hevc::*` signatures at `-> Result<_, HevcError>` (crate-internal `*_at` variants carried the trace; the public wrappers stripped it); that split is gone — see the QUEUED BREAKING CHANGES entry above: the public entry points now return `At<HevcError>` directly. The CABAC hot path keeps a register-sized `Result<_, CabacError>` (a 1-byte enum) so per-bin decoding is not slowed by returning the 40-byte `At<HevcError>`; the `#[track_caller] From<CabacError> for At<HevcError>` records the caller's `?` as the origin. Verified: `tests/whereat_hevc_trace.rs` + `hevc::tests` assert the captured origin file is inside `src/hevc/` for a corrupt SPS / slice and that the boundary frame is recorded (each mutation-verified); whole-image decode is unchanged within noise (example.heic ~44 ms before and after, hyperfine n=20 alternating).
 
@@ -98,7 +98,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 - **`feature = "parallel"`: grid tiles were decoded with `Unstoppable`, so a grid decode had no cancellation checkpoint anywhere inside HEVC** (`src/decode.rs`, #22). `decode_tiles_parallel` never took a `Stop` at all — all three of its arms (forced single-thread, bounded pool, global pool) called `hevc::decode_with_config`, which substitutes `Unstoppable`. So on a `parallel` build the caller's token was observed only in the container phase: not between tiles, and not inside any tile's CTU loop. That is the same defect #22 reports for a single frame, reintroduced by a feature flag and hitting grids — the shape most HEIC files actually are (and the shape `example.heic` and every iPhone photo take). The non-`parallel` tile loops were never affected; they `check_stop` between tiles and pass `stop` to `backend::decode_one_tile`. `decode_tiles_parallel` now takes `stop` and decodes each tile through `hevc::decode_with_config_stop`; `enough::Stop` is `Send + Sync`, so the shared `&dyn Stop` crosses into the rayon closures unchanged, and rayon's `collect::<Result<_>>()` stops scheduling further tiles once one returns `Cancelled`. New `parallel_grid_tiles_decode_under_the_callers_stop` budgets a counting token to exactly the 39 container-phase polls that `features/grid.heic` performs and requires the decode to cancel, then requires it to succeed with exactly two more polls per tile (slice entry + the CTU-0 poll, 4 tiles) — pinning the per-tile cost from both sides. Mutation-verified: reverting to `decode_with_config` decodes the whole 96x96 grid inside the container-only budget and fails this test, while both pre-existing cancellation tests stay green.
 - **The mid-frame HEVC cancellation added for #22 was covered only by a test that would pass without it** (`tests/cov_decode_orchestration.rs`, #22). `cancellation_aborts_single_image_decode` uses an always-cancelled `Stop`, which fires at the container-level `check_stop` well before any HEVC work begins — so it asserted nothing about the per-CTU poll in `SliceContext::decode_slice` that the issue actually asked for, and would have stayed green if that poll were deleted (verified: with the poll disabled, it and `cancellation_token_aborts_decode` both still pass). New `hevc_ctu_loop_polls_stop_mid_frame` drops to the raw `hevc::decode_with_config_stop` entry point, which has exactly two stop checkpoints — the slice-entry `should_stop()` and the per-CTU poll — and uses a counting `StopAfter(1)` token that lets the entry check through, so only the CTU loop can produce the `Cancelled`; it also asserts the token was polled more than once and pairs the run with an `Unstoppable` control decode so an `Err` cannot be blamed on the bitstream. Mutation-verified: disabling the `ctu_count % STOP_CHECK_CTU_INTERVAL` poll fails this test and only this test.
 - **`heic-core`'s `missing_docs` lint was never actually enforced** (`heic-core/Cargo.toml`, `heic-core/src/lib.rs`, #22). It was set to `warn` in both `[lints.rust]` and the crate root, but nothing turned that warning into an error: CI's four clippy jobs all run `cargo clippy --lib … -- -D warnings` against the *root* `heic` package, and a command-line `-D warnings` does not reach a dependency's own compilation, so `heic-core` — which is exactly the crate the six backend implementations code against — could grow undocumented public API silently. Both sites are now `deny`, which `[lints]` applies to the package however it is built, dependency builds included. (Both had to move: a source-level `#![warn(..)]` attribute overrides the level Cargo passes from the manifest, so leaving the crate-root attribute at `warn` would have silently downgraded the manifest's `deny`; a comment at each site records the coupling.) No existing item needed a doc comment — verified clean on all four feature combinations (`--no-default-features` ± `std` ± `fallible-alloc`) and on `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `i686-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `wasm32-unknown-unknown`, which covers the `cfg(target_arch)`-gated `color_convert_neon` / `color_convert_wasm` modules. Mutation-verified in both directions: adding an undocumented `pub struct` to `heic-core` now fails `cargo check -p heic` (the dependency build), and fails only as a warning under the previous `warn` setting.
-- **HEVC decoder: 4:2:2 chroma (`chroma_format_idc = 2`, e.g. Fujifilm `.HIF`) now decodes sample-exactly instead of desyncing or returning out-of-range chroma** (`src/hevc/ctu.rs`, `src/hevc/deblock.rs`, #48, 794fd68 + this). The CTU/transform path only distinguished 4:4:4 from "everything else", so 4:2:2 fell through the 4:2:0 branch. 8-bit streams failed with a misleading "truncated bitstream" / `cu_qp_delta` error a few CTBs in; 10-bit streams returned `Ok` with chroma ~17x outside the legal range; and the `87c79fd` monochrome entry's "4:2:0/4:2:2/4:4:4 unaffected" claim was wrong for 4:2:2. Fixed, per H.265: (1) `transform_tree` reads the second `cbf_cb`/`cbf_cr` pair that `ChromaArrayType == 2` codes for the bottom chroma block (7.3.8.8; the skipped bins were the CABAC desync); (2) each chroma TB is two square blocks stacked vertically at chroma `(x0/2, y0)` and `(x0/2, y0 + (1 << log2TrafoSizeC))` — `cy = y0`, not `y0/2` — decoded cb0, cb1, cr0, cr1 with the bottom block predicted from the reconstructed top one (7.3.8.10 / 8.4.4.1), in both the leaf and the 8x8→4x4 parent-handled case; (3) `IntraPredModeC` is remapped through Table 8-3 (chroma is half width, full height, so every angle steepens), which also drives the 4x4 scan order; (4) the `cu_qp_delta` chroma-QP re-derivation and the deblocking chroma QP now use `QpC = Min(qPi, 51)` for `ChromaArrayType != 1` (8.6.1 / 8.7.2.5.5) instead of the 4:2:0 Table 8-10 — the slice-init site already did, and this also corrects 4:4:4 at qPi ≥ 30. 794fd68 first landed a fail-fast `HevcError::Unsupported` gate; it is removed. Verification: x265 `--lossless` 8/10-bit raw streams reproduce their i422 sources bit-exactly; heif-enc `chroma=422` 8/10-bit HEICs (q=35 / q=60, so the high-QP chroma table and deblocking are exercised) match libde265 `dec265` sample-exactly; and the ITU RExt conformance streams `ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2` (1920x1080 10-bit, all 35 chroma modes at every block size) and `GENERAL_10b_422_RExt_Sony_1` sequence 0 decode sample-exactly against dec265 (which reproduces the official md5s). `Main_422_10_A/B_RExt_Sony_2` and GENERAL sequence 1 still fail: they use the PPS range-extension `chroma_qp_offset_list` (`cu_chroma_qp_offset_flag`), an unimplemented RExt tool independent of the chroma format (README Known limitations). Fixtures: `scripts/gen_422_fixtures.py` (deterministic synthetic content, x265 + heif-enc + dec265), tests: `tests/chroma422.rs` (6 tests, each fix mutation-verified), tool: `examples/annexb_vs_yuv.rs` (Annex-B vs reference YUV, per frame/plane).
+- **HEVC decoder: 4:2:2 chroma (`chroma_format_idc = 2`, e.g. Fujifilm `.HIF`) now decodes sample-exactly instead of desyncing or returning out-of-range chroma** (`src/hevc/ctu.rs`, `src/hevc/deblock.rs`, #48, 794fd68 + this). The CTU/transform path only distinguished 4:4:4 from "everything else", so 4:2:2 fell through the 4:2:0 branch. 8-bit streams failed with a misleading "truncated bitstream" / `cu_qp_delta` error a few CTBs in; 10-bit streams returned `Ok` with chroma ~17x outside the legal range; and the `53fe923` monochrome entry's "4:2:0/4:2:2/4:4:4 unaffected" claim was wrong for 4:2:2. Fixed, per H.265: (1) `transform_tree` reads the second `cbf_cb`/`cbf_cr` pair that `ChromaArrayType == 2` codes for the bottom chroma block (7.3.8.8; the skipped bins were the CABAC desync); (2) each chroma TB is two square blocks stacked vertically at chroma `(x0/2, y0)` and `(x0/2, y0 + (1 << log2TrafoSizeC))` — `cy = y0`, not `y0/2` — decoded cb0, cb1, cr0, cr1 with the bottom block predicted from the reconstructed top one (7.3.8.10 / 8.4.4.1), in both the leaf and the 8x8→4x4 parent-handled case; (3) `IntraPredModeC` is remapped through Table 8-3 (chroma is half width, full height, so every angle steepens), which also drives the 4x4 scan order; (4) the `cu_qp_delta` chroma-QP re-derivation and the deblocking chroma QP now use `QpC = Min(qPi, 51)` for `ChromaArrayType != 1` (8.6.1 / 8.7.2.5.5) instead of the 4:2:0 Table 8-10 — the slice-init site already did, and this also corrects 4:4:4 at qPi ≥ 30. 794fd68 first landed a fail-fast `HevcError::Unsupported` gate; it is removed. Verification: x265 `--lossless` 8/10-bit raw streams reproduce their i422 sources bit-exactly; heif-enc `chroma=422` 8/10-bit HEICs (q=35 / q=60, so the high-QP chroma table and deblocking are exercised) match libde265 `dec265` sample-exactly; and the ITU RExt conformance streams `ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2` (1920x1080 10-bit, all 35 chroma modes at every block size) and `GENERAL_10b_422_RExt_Sony_1` sequence 0 decode sample-exactly against dec265 (which reproduces the official md5s). `Main_422_10_A/B_RExt_Sony_2` and GENERAL sequence 1 still fail: they use the PPS range-extension `chroma_qp_offset_list` (`cu_chroma_qp_offset_flag`), an unimplemented RExt tool independent of the chroma format (README Known limitations). Fixtures: `scripts/gen_422_fixtures.py` (deterministic synthetic content, x265 + heif-enc + dec265), tests: `tests/chroma422.rs` (6 tests, each fix mutation-verified), tool: `examples/annexb_vs_yuv.rs` (Annex-B vs reference YUV, per frame/plane).
 - **`probe_error_to_heic` collapsed two distinct probe failures into `Image(Malformed)`** (`src/codec.rs`, `feature = "zencodec"`). `ProbeError::NeedMoreData` and `ProbeError::InvalidFormat` both mapped to `HeicError::InvalidData` at the `zencodec` trait boundary, even though `ProbeError` itself already categorizes them correctly (`NeedMoreData` -> `Image(UnexpectedEof)`, `InvalidFormat` -> `Image(Unsupported(Type))`) — the distinction was lost going through `HeicError`, which the envelope is built from. A truncated input (retry once more bytes arrive) and a non-HEIC input (never valid, wrong format) were both reported as "the image is corrupt" — wrong for both a retry policy and an HTTP status. Added `HeicError::Truncated` / `HeicError::NotHeif` and routed `probe_error_to_heic` through them instead of the shared `InvalidData` variant.
 - **4 call sites reported a caller-request-origin failure (pixel-format negotiation, animation decode, an unrecognized `GainMapRender` variant) as an image-bytes-origin one** (`src/codec.rs`, `feature = "zencodec"`). `negotiate_pixel_format` finding no overlap between the caller's `preferred` list and what an image can produce (4 sites: `probe`/`decode`/`streaming_decoder`/grid-tile setup) was reported as `HeicError::InvalidData("pixel format negotiation failed")` (`Image(Malformed)`) — as if the image bytes were corrupt, when the actual fault is the caller's requested pixel-format list. Now routes through `HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)` (`Request(Unsupported(PixelFormat))`). `animation_frame_decoder`'s "HEIC does not support animation decoding" similarly moved from `HeicError::Unsupported` (`Image(Unsupported(Feature))`) to `UnsupportedOperation::AnimationDecode` (`Request(Unsupported(AnimationDecode))`) — HEIC has no concept of an animation at all; that's an invocation gap, not an image-feature gap. An unrecognized (future, `#[non_exhaustive]`) `GainMapRender` variant now routes through the new `HeicError::InvalidRequest` (`Request(Invalid(Parameters))`) instead of the same `Unsupported` bucket.
 - **`AllBackendsFailed` had no way to distinguish "no decoder installed" from "decoder rejected the bitstream"** (`src/backend.rs`, `src/error.rs`). The multi-backend dispatch loop already receives structurally distinct `BackendError::Unavailable` (environment/deployment gap) vs `BackendError::Decode` (the backend actually attempted the bitstream and rejected it) per backend, but collapsed both into the same `last_err: Option<String>` slot before constructing `HeicError::AllBackendsFailed`, discarding which kind occurred. The dispatch loop now tracks `rejected_bitstream: bool` (set only by `BackendError::Decode`) and threads it into the reshaped `AllBackendsFailed` struct variant (see QUEUED BREAKING CHANGES); `category()` routes `rejected_bitstream: true` to `Image(Malformed)` and `false` to `Internal(InternalKind::Dependency)`.
@@ -338,8 +338,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Security — 2026-05-31 deep safety review (untrusted-input hardening)
 A 43-agent adversarially-verified review of all crates + native backends. Fixes for crafted-`.heic` panic/DoS/overflow/OOB reachable from the shipping `backend-rust` path and the native FFI:
-- **Pure-Rust untrusted input**: reject out-of-range derived transform-block size (inter-CU OOB into the fixed `[i16;1024]` coeff buffer), HEVC tile-grid > 20×22, `scaling_list_dc_coef_minus8` outside `[-7,247]` (overflow), and long-term-RPS counts > DPB (overflow); these all previously panicked or wrote wrong pixels (95d6eab). NAL length-prefix `checked_add` (32-bit wrap → slice panic) and crop `saturating_sub` (clap+irot crop underflow → panic/OOB) (5be0203, 5f23346). `stsc` sample-resolver iteration clamped to `num_chunks` + zero-sample rejection (a ~650-byte `msf1` file spun ~4.3e9 uncancellable iterations) and clap-crop clamp + iovl negative-offset clipping (4bf4f5e). zencodec streaming grid decoder now enforces the default 16384²/256Mpx/1GiB ceiling when no `Limits` is passed + `checked_mul` strip size (uncapped alloc / 32-bit OOB) (be7533e).
-- **Native FFI memory-safety**: VA-API `VAPictureParameterBufferHEVC` field order corrected to the libva ABI (`slice_parsing_fields` was 4 bytes early → driver read every later field wrong; pinned with compile-time `offset_of` asserts) + `unpack_planes` geometry validation against the mapped `VAImage` (OOB read) (274db91). D3D11VA bitstream-buffer bound check made width-safe (`as u32` truncation → >4 GiB OOB GPU write) (c840a02). MediaFoundation linear-unpack bounds check + IMFSample release-on-retry leak; native backends now reject non-4:2:0 sources (fall through to pure-Rust) instead of mislabeling a 4:2:0 buffer; VideoToolbox crop + plane null-check; MediaCodec NV12/NV21/planar disambiguation + crop bounds; D3D11VA per-slice slice-control + 0xFF ref-pic sentinel (19a998c).
+- **Pure-Rust untrusted input**: reject out-of-range derived transform-block size (inter-CU OOB into the fixed `[i16;1024]` coeff buffer), HEVC tile-grid > 20×22, `scaling_list_dc_coef_minus8` outside `[-7,247]` (overflow), and long-term-RPS counts > DPB (overflow); these all previously panicked or wrote wrong pixels (fa04e6b). NAL length-prefix `checked_add` (32-bit wrap → slice panic) and crop `saturating_sub` (clap+irot crop underflow → panic/OOB) (36e4191, 712db1e). `stsc` sample-resolver iteration clamped to `num_chunks` + zero-sample rejection (a ~650-byte `msf1` file spun ~4.3e9 uncancellable iterations) and clap-crop clamp + iovl negative-offset clipping (63f805c). zencodec streaming grid decoder now enforces the default 16384²/256Mpx/1GiB ceiling when no `Limits` is passed + `checked_mul` strip size (uncapped alloc / 32-bit OOB) (ff839af).
+- **Native FFI memory-safety**: VA-API `VAPictureParameterBufferHEVC` field order corrected to the libva ABI (`slice_parsing_fields` was 4 bytes early → driver read every later field wrong; pinned with compile-time `offset_of` asserts) + `unpack_planes` geometry validation against the mapped `VAImage` (OOB read) (9c32be9). D3D11VA bitstream-buffer bound check made width-safe (`as u32` truncation → >4 GiB OOB GPU write) (0e1eae9). MediaFoundation linear-unpack bounds check + IMFSample release-on-retry leak; native backends now reject non-4:2:0 sources (fall through to pure-Rust) instead of mislabeling a 4:2:0 buffer; VideoToolbox crop + plane null-check; MediaCodec NV12/NV21/planar disambiguation + crop bounds; D3D11VA per-slice slice-control + 0xFF ref-pic sentinel (3950d2f).
 - **Fuzz-found panics on crafted slice headers / SPS** (nightly `fuzz_decode` + `fuzz_decode_limits`): entry-point byte-offset accumulation now saturates (`ctu.rs` — large `entry_point_offsets` overflowed the `u32` cumulative position); the slice-header `offset_minus1 + 1` saturates (`slice.rs` — `offset_len == 32` could read `u32::MAX`); and the SAO band/edge appliers clamp their region to the actual plane buffer (`sao.rs` — a malformed SPS could make `x_end`/`y_end`/`stride` exceed the plane, OOB-indexing `plane[y*stride+x]`). All three are no-ops for valid images (corpus + feature tests + `example.heic` unchanged) and pinned by regression seeds under `fuzz/regression/`.
 
 ### Changed — packaging (2026-06-01)
@@ -362,42 +362,42 @@ A 43-agent adversarially-verified review of all crates + native backends. Fixes 
 - **VA-API runtime coverage**: `HEIC_VAAPI_HW`-gated `vaapi_decodes_example_on_hardware` + `vaapi_vs_rust_corpus_diff` tests (mirroring the D3D11VA/VideoToolbox pattern), wired into `vaapi-runtime.yml`. Hosted CI keeps the compile-time `offset_of!` ABI gate + clippy; real-GPU decode runs on a self-hosted Linux runner (any vendor — Mesa `radeonsi` incl. RDNA2 iGPU, Intel `iHD`, NVIDIA). `docs/CI.md` updated: VA-API works on native Linux; only WSL + hosted runners (no `/dev/dri`) can't.
 
 ### Fixed — 2026-05-31 review (correctness)
-- **10/12-bit limited-range YCbCr→RGB was ~4× too dark** — the `9576` Y-scale constant (8-bit fixed-point) was not rescaled as the shift grew with bit depth, clipping 10-bit limited-range white at ~25% brightness (every iPhone HDR / BT.2020 image through the 16-bit path). Now scales with bit depth; regression test covers 8/10/12-bit white→`0xFFFF` / black→0 (5be0203).
-- **Monochrome (4:0:0) HEVC decoded ~95% garbage** — the 4:0:0 path read `cbf_cb`/`cbf_cr` and `intra_chroma_pred_mode` syntax that a monochrome bitstream doesn't contain (H.265 gates them on `ChromaArrayType != 0`); each phantom CABAC bin desynced the decode after a few CTBs. The Apple HDR gain map (a 768×432 monochrome image) came out ~95% UNINIT/white; now decodes 0/331776 UNINIT. 4:2:0/4:2:2/4:4:4 unaffected (87c79fd8).
-- **MediaCodec rejected legitimate decoder-cropped output** — the geometry check demanded the SPS coded height even when MediaCodec emitted the (shorter) cropped buffer, erroring on every HEIC with coded≠visible height (e.g. example.heic 856→854). Caught by the new on-device Android-emulator runtime gate (c7b298c).
-- **Flat dequantize overflowed at high QP + high bit depth** — `scale * (1 << qp_per)` and `coef * combined_scale` overflowed i32 for 10/12/16-bit RExt content (panic under overflow-checks / fuzz, wrapped garbage in release). i64 fallback for the rare overflow-prone case; the perf-tuned i32 SIMD path is unchanged for 8-bit + normal-QP 10-bit (30304659).
+- **10/12-bit limited-range YCbCr→RGB was ~4× too dark** — the `9576` Y-scale constant (8-bit fixed-point) was not rescaled as the shift grew with bit depth, clipping 10-bit limited-range white at ~25% brightness (every iPhone HDR / BT.2020 image through the 16-bit path). Now scales with bit depth; regression test covers 8/10/12-bit white→`0xFFFF` / black→0 (36e4191).
+- **Monochrome (4:0:0) HEVC decoded ~95% garbage** — the 4:0:0 path read `cbf_cb`/`cbf_cr` and `intra_chroma_pred_mode` syntax that a monochrome bitstream doesn't contain (H.265 gates them on `ChromaArrayType != 0`); each phantom CABAC bin desynced the decode after a few CTBs. The Apple HDR gain map (a 768×432 monochrome image) came out ~95% UNINIT/white; now decodes 0/331776 UNINIT. 4:2:0/4:2:2/4:4:4 unaffected (53fe9234).
+- **MediaCodec rejected legitimate decoder-cropped output** — the geometry check demanded the SPS coded height even when MediaCodec emitted the (shorter) cropped buffer, erroring on every HEIC with coded≠visible height (e.g. example.heic 856→854). Caught by the new on-device Android-emulator runtime gate (c600627).
+- **Flat dequantize overflowed at high QP + high bit depth** — `scale * (1 << qp_per)` and `coef * combined_scale` overflowed i32 for 10/12/16-bit RExt content (panic under overflow-checks / fuzz, wrapped garbage in release). i64 fallback for the rare overflow-prone case; the perf-tuned i32 SIMD path is unchanged for 8-bit + normal-QP 10-bit (cb827626).
 
 ### Added — decode-completeness guard
-- The pure-Rust HEVC decoder now **errors on an incomplete decode** instead of returning sentinel pixels: if any coded luma sample remains at the UNINIT marker after slice decode (a truncated/corrupt bitstream the CABAC EOF-tolerance would otherwise let "succeed"), it returns `InvalidBitstream` rather than leaking `u16::MAX` (white) into the output. Verified against the bundled corpus (87c79fd8).
+- The pure-Rust HEVC decoder now **errors on an incomplete decode** instead of returning sentinel pixels: if any coded luma sample remains at the UNINIT marker after slice decode (a truncated/corrupt bitstream the CABAC EOF-tolerance would otherwise let "succeed"), it returns `InvalidBitstream` rather than leaking `u16::MAX` (white) into the output. Verified against the bundled corpus (53fe9234).
 
 ### Added — native HEVC backends + workspace
-- **`heic-core` workspace member**: shared types (`HevcBackend` trait, `BackendError`, `HvccParams`, `DecodedFrame`) and platform-neutral helpers (NAL conversion, YCbCr→RGB SIMD) used by every backend. `no_std + alloc`, `#![forbid(unsafe_code)]`, minimal dep surface. Lets backend crates depend on the shared contract without pulling in the parent crate. Commits c6ee4ab, edf1c0c.
-- **`Backend` enum + allowlist API**: `Backend::{Rust, MediaFoundation, VideoToolbox, MediaCodec, Vaapi, D3d11va}`. `DecoderConfig::with_backend(Backend::MediaFoundation)` or `with_backends(&[Backend::VideoToolbox, Backend::Rust])` configures the ordered allowlist; the dispatcher walks it on every decode and falls through on `BackendError::Unavailable` / `BackendError::Decode`. Commits 7d559a6, c0ac39c.
-- **SPS metadata extraction**: `HvccParams` now carries the bitstream-coded dimensions (`coded_width`, `coded_height`), the conformance-window crop offsets (`crop_left/right/top/bottom`), and the SPS VUI color metadata (`full_range`, `matrix_coeffs`, `color_primaries`, `transfer_characteristics`). The parent crate parses these once from the first SPS NAL — emulation-prevention bytes stripped via `parse_single_nal` — and threads them through every backend. This fixes the example.heic chroma offset (max delta 255 → 0) and corrects every CICP-aware color decision on HDR / BT.2020 streams. Commits 7872ab4, 9d74221.
+- **`heic-core` workspace member**: shared types (`HevcBackend` trait, `BackendError`, `HvccParams`, `DecodedFrame`) and platform-neutral helpers (NAL conversion, YCbCr→RGB SIMD) used by every backend. `no_std + alloc`, `#![forbid(unsafe_code)]`, minimal dep surface. Lets backend crates depend on the shared contract without pulling in the parent crate. Commits 958925e, edf1c0c.
+- **`Backend` enum + allowlist API**: `Backend::{Rust, MediaFoundation, VideoToolbox, MediaCodec, Vaapi, D3d11va}`. `DecoderConfig::with_backend(Backend::MediaFoundation)` or `with_backends(&[Backend::VideoToolbox, Backend::Rust])` configures the ordered allowlist; the dispatcher walks it on every decode and falls through on `BackendError::Unavailable` / `BackendError::Decode`. Commits 8c9ce66, c0ac39c.
+- **SPS metadata extraction**: `HvccParams` now carries the bitstream-coded dimensions (`coded_width`, `coded_height`), the conformance-window crop offsets (`crop_left/right/top/bottom`), and the SPS VUI color metadata (`full_range`, `matrix_coeffs`, `color_primaries`, `transfer_characteristics`). The parent crate parses these once from the first SPS NAL — emulation-prevention bytes stripped via `parse_single_nal` — and threads them through every backend. This fixes the example.heic chroma offset (max delta 255 → 0) and corrects every CICP-aware color decision on HDR / BT.2020 streams. Commits e2c9a99, 9d74221.
 
 ### Added — `heic-backend-mediafoundation` (Windows)
-- Full Media Foundation Transform driver: `MFTEnumEx` → HEVC decoder MFT → `MF_MT_MPEG_SEQUENCE_HEADER` + AU-inline VPS/SPS/PPS for legacy AppX MFTs → `ProcessInput`/`END_OF_STREAM`/`DRAIN`/`ProcessOutput` dance with stream-change renegotiation → `IMF2DBuffer::Lock2D` with `GetContiguousLength`-aware aligned-height + negative-stride rebase → NV12/P010 unpack honoring SPS conformance window. Commits 208598f, f623336, 58f1ded, 9d74221.
-- Runtime CI on `windows-11-arm` with HEVC Video Extensions side-loaded; 5/5 dispatch tests pass + a zensim-regress corpus diff vs the Rust backend (every fixture, including example.heic, hits 0 bad pixels). Commits f72a32e, 4cb9c8e.
+- Full Media Foundation Transform driver: `MFTEnumEx` → HEVC decoder MFT → `MF_MT_MPEG_SEQUENCE_HEADER` + AU-inline VPS/SPS/PPS for legacy AppX MFTs → `ProcessInput`/`END_OF_STREAM`/`DRAIN`/`ProcessOutput` dance with stream-change renegotiation → `IMF2DBuffer::Lock2D` with `GetContiguousLength`-aware aligned-height + negative-stride rebase → NV12/P010 unpack honoring SPS conformance window. Commits 1307031, f623336, 58f1ded, 9d74221.
+- Runtime CI on `windows-11-arm` with HEVC Video Extensions side-loaded; 5/5 dispatch tests pass + a zensim-regress corpus diff vs the Rust backend (every fixture, including example.heic, hits 0 bad pixels). Commits 680fc0a, 4cb9c8e.
 
 ### Added — `heic-backend-videotoolbox` (Apple)
-- Full VideoToolbox FFI: `CMVideoFormatDescriptionCreateFromHEVCParameterSets` → `VTDecompressionSessionCreate` (cached per-dimensions across decodes) → `CMSampleBuffer`-wrapped hvcC slice → `VTDecompressionSession::decode_frame` with synchronous output callback → `CVPixelBufferLockBaseAddress` + per-plane unpack of NV12 (8-bit) or P010 (10-bit, LSB-aligned, low-10-bit masked — opposite of Windows MF's MSB alignment). Targets macOS, iOS device + simulator, tvOS, visionOS. Commit 9758e51, 8764ea7, 626adf6, 04690a8.
+- Full VideoToolbox FFI: `CMVideoFormatDescriptionCreateFromHEVCParameterSets` → `VTDecompressionSessionCreate` (cached per-dimensions across decodes) → `CMSampleBuffer`-wrapped hvcC slice → `VTDecompressionSession::decode_frame` with synchronous output callback → `CVPixelBufferLockBaseAddress` + per-plane unpack of NV12 (8-bit) or P010 (10-bit, LSB-aligned, low-10-bit masked — opposite of Windows MF's MSB alignment). Targets macOS, iOS device + simulator, tvOS, visionOS. Commit 6caa9fb, 8764ea7, 626adf6, 04690a8.
 - **Fixed CMBlockBuffer ownership: passed `kCFAllocatorNull` for the borrowed `&[u8]` bitstream memory.** The previous `blockAllocator: None` translated to `kCFAllocatorDefault`, so CM tried to `free()` the slice's data pointer on `CMBlockBuffer` release → SIGABRT "Non-aligned pointer 0x...3bd being freed" → entire VT runtime path was unusable. Captured via the new `vt-debug.yml` lldb workflow's full crash backtrace. After the fix, `videotoolbox_vs_rust_corpus_diff` decodes the full bundled corpus on both `macos-latest` (arm64) and `macos-15-intel` — synth files at `max_delta=[21,20,20]` (VT's BT.709 chroma upsampling differs from the rust backend's reference but stays within perceptual tolerance), example.heic at `max_delta=[2,2,1]` similarity 99.05, apple-hdr/hdr-sample at `max_delta=[29,25,34]` arm64 / `[21,21,20]` Intel.
 
 ### Added — `vt-debug.yml` workflow_dispatch debug runner
 - New manual-trigger workflow that runs the VT test inside `lldb --batch -k` with full thread backtraces + register state + image list + `MallocStackLogging` for offending-pointer alloc/free stacks, then collects every macOS crash report from `~/Library/Logs/DiagnosticReports/` and uploads as a `vt-debug-<os>` artifact. Optional `interactive: true` input opens an `mxschmitt/action-tmate@v3` SSH session after the diagnostic steps so a maintainer can attach lldb / dtrace / Instruments manually. Used to root-cause the CMBlockBuffer ownership bug above; lives in tree as the standing tool for future VT FFI triage.
 
 ### Added — `heic-backend-mediacodec` (Android)
-- Full NDK `AMediaCodec` FFI: `createDecoderByType("video/hevc")` → `AMediaFormat` with KEY_WIDTH/HEIGHT + KEY_CSD_0 (Annex-B VPS+SPS+PPS) → `configure` with null surface (ByteBuffer mode) → input queue + EOS → output dequeue loop handling `INFO_OUTPUT_FORMAT_CHANGED` / `INFO_TRY_AGAIN_LATER` → per-color-format unpack for `COLOR_FormatYUV420Planar` (I420), `COLOR_FormatYUV420SemiPlanar` + `Flexible` (NV12), and `COLOR_FormatYUVP010` (10-bit). RAII teardown via `Cached`'s Drop. Commit 3352aa1.
+- Full NDK `AMediaCodec` FFI: `createDecoderByType("video/hevc")` → `AMediaFormat` with KEY_WIDTH/HEIGHT + KEY_CSD_0 (Annex-B VPS+SPS+PPS) → `configure` with null surface (ByteBuffer mode) → input queue + EOS → output dequeue loop handling `INFO_OUTPUT_FORMAT_CHANGED` / `INFO_TRY_AGAIN_LATER` → per-color-format unpack for `COLOR_FormatYUV420Planar` (I420), `COLOR_FormatYUV420SemiPlanar` + `Flexible` (NV12), and `COLOR_FormatYUVP010` (10-bit). RAII teardown via `Cached`'s Drop. Commit 68b11db.
 
 ### Added — `heic-backend-vaapi` (Linux)
-- Full libva HEVC decode FFI (dlopen `libva.so.2` / `libva-drm.so.2`): probe → `vaCreateConfig`/`vaCreateContext`/`vaCreateSurfaces` → `VAPictureParameterBufferHEVC` + `VASliceParameterBufferHEVC` + IQ-matrix buffers → `vaBeginPicture`/`vaRenderPicture`/`vaEndPicture` → `vaDeriveImage`/`vaMapBuffer` NV12/P010 readback. Compile-only on hosted CI (no GPU on `ubuntu-latest`); runtime decode validated on a Linux+GPU host via `vaapi-runtime.yml`. Commits 0545266, 970e656.
+- Full libva HEVC decode FFI (dlopen `libva.so.2` / `libva-drm.so.2`): probe → `vaCreateConfig`/`vaCreateContext`/`vaCreateSurfaces` → `VAPictureParameterBufferHEVC` + `VASliceParameterBufferHEVC` + IQ-matrix buffers → `vaBeginPicture`/`vaRenderPicture`/`vaEndPicture` → `vaDeriveImage`/`vaMapBuffer` NV12/P010 readback. Compile-only on hosted CI (no GPU on `ubuntu-latest`); runtime decode validated on a Linux+GPU host via `vaapi-runtime.yml`. Commits 7603de6, 970e656.
 
 ### Added — kitchen-sink cross-backend corpus survey
 - New `extended_corpus_survey` test gated on `HEIC_EXTENDED_CORPUS=<dir>` walks an arbitrary corpus directory (e.g. block-storage iPhone HEIC dumps) and exercises every compiled-in backend against every `.heic` / `.heif` file. Reports per-backend success counts to stderr. The test verifies decode succeeds + dimensions match — it's a survey-style sanity gate, not a pixel-parity check. Validated on the RTX 5070 + Windows MF: 9/9 iPhone HDR files (12 MP standard photos up to 42 MP panoramas at 11102×3828) decode successfully across all three Windows backends (Rust, MediaFoundation, D3D11VA).
 
 ### Added — `heic-backend-d3d11va` real GPU decode (RTX 5070, partial)
-- Full DXVA HEVC decode pipeline: `D3D11CreateDevice` → `CheckVideoDecoderFormat` → `GetVideoDecoderConfig` (picks `ConfigBitstreamRaw == 1` short-format per spec) → `CreateVideoDecoder` → cached `DecoderSession` per (coded_w, coded_h, bit_depth) → per-frame `DecoderBeginFrame` → `GetDecoderBuffer` / `ReleaseDecoderBuffer` / `SubmitDecoderBuffers` for PICTURE_PARAMETERS + BITSTREAM + SLICE_CONTROL → `DecoderEndFrame` → staging-texture `CopyResource` + `Map` → NV12 / P010 unpack to planar `u16` with SPS conformance-window crop applied at copy time. Commits d19a678, 1dfe6d6, 4a6e030, 4c4348b, a4df66a.
-- `DxvaPicParamsHevc` populator + `from_sps_pps()` constructor mirror chromium `media/gpu/windows/d3d11_h265_accelerator.cc::PicParamsFromSPS` + `PicParamsFromPPS`. Per-picture overrides (`CurrPic`, `CurrPicOrderCntVal`, `StatusReportFeedbackNumber`, IDR/IRAP/INTRA flags) layered in `Inner::decode`. Commit c911420, 9a068d5, ed6b466, 7f5b925.
+- Full DXVA HEVC decode pipeline: `D3D11CreateDevice` → `CheckVideoDecoderFormat` → `GetVideoDecoderConfig` (picks `ConfigBitstreamRaw == 1` short-format per spec) → `CreateVideoDecoder` → cached `DecoderSession` per (coded_w, coded_h, bit_depth) → per-frame `DecoderBeginFrame` → `GetDecoderBuffer` / `ReleaseDecoderBuffer` / `SubmitDecoderBuffers` for PICTURE_PARAMETERS + BITSTREAM + SLICE_CONTROL → `DecoderEndFrame` → staging-texture `CopyResource` + `Map` → NV12 / P010 unpack to planar `u16` with SPS conformance-window crop applied at copy time. Commits 07338a6, 1dfe6d6, 4a6e030, 4c4348b, a4df66a.
+- `DxvaPicParamsHevc` populator + `from_sps_pps()` constructor mirror chromium `media/gpu/windows/d3d11_h265_accelerator.cc::PicParamsFromSPS` + `PicParamsFromPPS`. Per-picture overrides (`CurrPic`, `CurrPicOrderCntVal`, `StatusReportFeedbackNumber`, IDR/IRAP/INTRA flags) layered in `Inner::decode`. Commit e22991a, 9a068d5, ed6b466, 7f5b925.
 - Bit-exact synthetic-corpus decode verified on the RTX 5070: all 4 `testdata/synthetic/*` files round-trip with `max_delta=0` / `similarity=100.0000` vs the rust backend. Regression test `d3d11va_vs_rust_synthetic_corpus` (`HEIC_D3D11VA_HW=1` gated) locks this in.
 - Diagnostic harness behind `HEIC_D3D11VA_DEBUG=1`: prints SPS+PPS flag combinations, NAL framing, and first-pixel samples per decode call. Used to triage the failing fixtures.
 - `INVERSE_QUANTIZATION_MATRIX` buffer submission via the new `DxvaQmatrixHevc` struct + `default_qmatrix_hevc()` constructor: when `sps.scaling_list_enabled_flag` is set, the host MUST submit the iq_matrix buffer per DXVA spec section 4.2 (chromium `d3d11_h265_accelerator.cc:559` does the same). Without it NVIDIA drivers silently produce midgray output. Adding the buffer with HEVC default scaling lists (spec tables 7-3 / 7-4) unblocked the entire Main10 P010 path. Verified on RTX 5070 against 9 real-world iPhone HDR files (12-42 MP) — every one decodes via D3D11VA + matches the rust backend's dimensions.
@@ -406,8 +406,8 @@ A 43-agent adversarially-verified review of all crates + native backends. Fixes 
 - **Net effect: all 6 of 6 bundled corpus files now decode via D3D11VA on the RTX 5070 with `similarity ≥ 99.0` against the rust backend** — synth (4 files bit-exact), apple-hdr/hdr-sample (99.23, max_delta=1), libheif-examples/example (99.05, max_delta=2). The full corpus regression test `d3d11va_vs_rust_corpus_diff` (gated on `HEIC_D3D11VA_HW=1`) is the bit-exact gate; the `d3d11va_vs_rust_synthetic_corpus` subset stays available for environments without GPU access to apple-hdr / example.heic test fixtures.
 
 ### Added — test infrastructure
-- `tests/common/compare_backends_via_zensim`: shared corpus-sweep harness that drives any pair of `Backend` variants through the testdata corpus and gates inter-decoder drift via `zensim_regress::testing::check_regression`. Replaces the hand-rolled diff loop in `mediafoundation_vs_rust_corpus_diff`; new backend test files reuse it. Commit 9b04d6b.
-- `examples/mf_diff`: per-row max-channel-delta + bad-pixel-count diagnostic for the MF backend. Locally verified that the VUI + crop fix takes example.heic from 4.48 % bad pixels to 0. Commit 9d74221.
+- `tests/common/compare_backends_via_zensim`: shared corpus-sweep harness that drives any pair of `Backend` variants through the testdata corpus and gates inter-decoder drift via `zensim_regress::testing::check_regression`. Replaces the hand-rolled diff loop in `mediafoundation_vs_rust_corpus_diff`; new backend test files reuse it. Commit 08057c7.
+- `examples/mf_diff`: per-row max-channel-delta + bad-pixel-count diagnostic for the MF backend. Locally verified that the VUI + crop fix takes example.heic from 4.48 % bad pixels to 0. Commit fdcb379.
 
 ### CI
 - Per-backend matrix jobs in `.github/workflows/ci.yml`: compile-only on the cross targets (aarch64-pc-windows-msvc, x86_64-pc-windows-msvc, macos-latest, macos-15-intel, ubuntu-latest, aarch64-linux-android) + runtime on `windows-11-arm` for MF. Existing fmt / clippy / msrv / coverage jobs updated for the workspace + backend-rust feature.
@@ -420,12 +420,12 @@ A 43-agent adversarially-verified review of all crates + native backends. Fixes 
 ## [0.1.5] - 2026-05-18
 
 ### Added
-- HEIF Amendment 1 / ISO 23008-12:2025 `tmap` derived image item support (#8, f4156c1). `decode_gain_map` now detects either the Apple aux-item URN (existing) or a `tmap` derived item with `dimg` references to a base SDR image and a grayscale gain map. The new `HdrGainMap::iso21496` field carries the raw ISO 21496-1 binary metadata (AVIF tmap variant) when the source is `tmap`; `HdrGainMap::origin` (new `GainMapOrigin` enum) names which mechanism the gain map was decoded from. Parse the binary metadata via `zencodec::gainmap::parse_iso21496_fmt(_, Iso21496Format::AvifTmap)`. Probing via `ImageInfo::from_bytes` now reports `has_gain_map = true` for both paths.
-- wasm32 SIMD parity for YCbCr→RGB 4:2:0 color conversion (#3, 0b2662e). The wasm128 path was previously a delegation to scalar; it is now a native `v128` implementation processing 8 pixels per outer iteration with `u32x4_*` arithmetic mirroring the AArch64 NEON layout. Math matches the scalar reference bit-for-bit. Closes the only remaining gap from the SIMD-platform-parity audit.
+- HEIF Amendment 1 / ISO 23008-12:2025 `tmap` derived image item support (#8, 707c07a). `decode_gain_map` now detects either the Apple aux-item URN (existing) or a `tmap` derived item with `dimg` references to a base SDR image and a grayscale gain map. The new `HdrGainMap::iso21496` field carries the raw ISO 21496-1 binary metadata (AVIF tmap variant) when the source is `tmap`; `HdrGainMap::origin` (new `GainMapOrigin` enum) names which mechanism the gain map was decoded from. Parse the binary metadata via `zencodec::gainmap::parse_iso21496_fmt(_, Iso21496Format::AvifTmap)`. Probing via `ImageInfo::from_bytes` now reports `has_gain_map = true` for both paths.
+- wasm32 SIMD parity for YCbCr→RGB 4:2:0 color conversion (#3, f334fde). The wasm128 path was previously a delegation to scalar; it is now a native `v128` implementation processing 8 pixels per outer iteration with `u32x4_*` arithmetic mirroring the AArch64 NEON layout. Math matches the scalar reference bit-for-bit. Closes the only remaining gap from the SIMD-platform-parity audit.
 
 ### Fixed
-- Image overlay (`iovl`) descriptor parsing now matches ISO/IEC 23008-12 (40d4e34): 2-byte version+flags (not 4), always four u16 canvas fill entries (not a variable count derived from descriptor length). Fill values are interpreted as RGB and converted to YCbCr via the first tile's matrix/range before filling the canvas planes, matching libheif's RGB-space compositing. The Nokia `overlay_1000x680.heic` reference jumps from 13.1 dB PSNR to 74.6 dB.
-- Convert WPP / tile entry point offsets from EBSP byte space to RBSP before seeking, so HEIC tiles whose slice data contains an emulation prevention byte (`0x000003`) inside a WPP substream no longer produce garbled rows past the first 0x03 byte (#12, 775c030)
+- Image overlay (`iovl`) descriptor parsing now matches ISO/IEC 23008-12 (f40ee2a): 2-byte version+flags (not 4), always four u16 canvas fill entries (not a variable count derived from descriptor length). Fill values are interpreted as RGB and converted to YCbCr via the first tile's matrix/range before filling the canvas planes, matching libheif's RGB-space compositing. The Nokia `overlay_1000x680.heic` reference jumps from 13.1 dB PSNR to 74.6 dB.
+- Convert WPP / tile entry point offsets from EBSP byte space to RBSP before seeking, so HEIC tiles whose slice data contains an emulation prevention byte (`0x000003`) inside a WPP substream no longer produce garbled rows past the first 0x03 byte (#12, 1a89179)
 - Reject SPS with `pic_width_in_luma_samples` / `pic_height_in_luma_samples` outside `1..=16384` and conformance-window offsets that exceed picture dimensions, closing a panic / multi-GiB allocation reachable from the default no-limits decode path (security audit CR-1, CR-2, H-3, 13d8663)
 - `cropped_width` / `cropped_height` now use `saturating_sub` and `set_crop` clamps oversized offsets, so out-of-range crops cannot wrap to ~`u32::MAX` and reach `Vec::with_capacity` (CR-1, 13d8663)
 - Promote pixel-index calculations in `to_bgra` / `to_bgr` / `to_rgba` / `to_rgb` / `get_chroma` 4:4:4 / `get_y` and `decode_alpha_plane` to `usize` before multiplication, defeating u32 overflow on 32-bit targets (H-1, 13d8663)
@@ -435,147 +435,147 @@ A 43-agent adversarially-verified review of all crates + native backends. Fixes 
 - Apply a sane default `Limits` (16 384×16 384, 256 Mpx, 1 GiB) when the caller does not supply one, replacing the previous all-`None` sentinel that bypassed every dimension and memory check (CR-2, 13d8663)
 
 ### Packaging
-- Ship `testdata/` and `fuzz/regression/` in the published crate; route developer-corpus tests through `HEIC_TEST_CORPUS_DIR` and skip gracefully when the corpus is absent so `cargo test` is green out of the box on the packaged crate (#7, c8a83b3)
+- Ship `testdata/` and `fuzz/regression/` in the published crate; route developer-corpus tests through `HEIC_TEST_CORPUS_DIR` and skip gracefully when the corpus is absent so `cargo test` is green out of the box on the packaged crate (#7, edfe6d9)
 
 ### Tests
-- Harden the `#12` WPP-EP regression to sample stable YUV plane locations via `decode_to_frame` rather than 16×16 RGB averages, and clean up clippy warnings (#14, 775c030)
+- Harden the `#12` WPP-EP regression to sample stable YUV plane locations via `decode_to_frame` rather than 16×16 RGB averages, and clean up clippy warnings (#14, 1a89179)
 
 ## [0.1.4] - 2026-04-20
 
 ### Documentation
-- Add patent notice to README and crate docs clarifying that HEVC/HEIF may be covered by third-party patents (Access Advance pool), Imazen holds none, and this codec is decode-only (6df7070)
+- Add patent notice to README and crate docs clarifying that HEVC/HEIF may be covered by third-party patents (Access Advance pool), Imazen holds none, and this codec is decode-only (7c37d08)
 
 ### Dependencies
-- Bump minimum `zenpixels` and `zenpixels-convert` to 0.2.10, picking up the TF-change planner fix, `AlphaPolicy::CompositeOnto` correctness on premultiplied sources, and first-class Gamma 2.2 transfer in the fast path (ee363a2)
+- Bump minimum `zenpixels` and `zenpixels-convert` to 0.2.10, picking up the TF-change planner fix, `AlphaPolicy::CompositeOnto` correctness on premultiplied sources, and first-class Gamma 2.2 transfer in the fast path (a2c614f)
 
 ## [0.1.3] - 2026-04-17
 
 ### Added
-- Parse Apple HDR gain map metadata into `GainMapPresence::Available` (#10, 8e6ecaf)
+- Parse Apple HDR gain map metadata into `GainMapPresence::Available` (#10, ee61f66)
 
 ### Changed
-- Set `ColorAuthority::Cicp` for HEIC nclx precedence (#6, 394e94f)
-- Migrate `ThreadingPolicy` handling to the `is_parallel()` helper; prefer `Sequential`/`Parallel` over the deprecated `SingleThread`/`Unlimited` variants (339d59b)
+- Set `ColorAuthority::Cicp` for HEIC nclx precedence (#6, 1b08243)
+- Migrate `ThreadingPolicy` handling to the `is_parallel()` helper; prefer `Sequential`/`Parallel` over the deprecated `SingleThread`/`Unlimited` variants (a396f4b)
 
 ### Performance
-- `memchr`-based NAL start-code scan in `parse_annexb` (#9, 8115b3e, 134067b)
+- `memchr`-based NAL start-code scan in `parse_annexb` (#9, 8115b3e, ac428fb)
 
 ### Dependencies
-- Bump `zencodec` to 0.1.19 (339d59b)
+- Bump `zencodec` to 0.1.19 (a396f4b)
 
 ### Tests
-- Probe-vs-decode parity test (5aa84e2)
+- Probe-vs-decode parity test (6f4934f)
 
 ## [0.1.2] - 2026-04-10
 
-Multi-codec HEIF support, image sequences, wasm128 SIMD tier, fallible public API, and extensive fuzz-driven hardening. `0.2.0` was published and immediately yanked after `cargo semver-checks` confirmed no breaking changes versus `0.1.1`; the same code was re-released as `0.1.2` (2232b2f).
+Multi-codec HEIF support, image sequences, wasm128 SIMD tier, fallible public API, and extensive fuzz-driven hardening. `0.2.0` was published and immediately yanked after `cargo semver-checks` confirmed no breaking changes versus `0.1.1`; the same code was re-released as `0.1.2` (43cdbb1).
 
 ### Added
-- AV1 decode via `rav1d-safe` behind the `av1` feature flag (5e42ea7, b89239a)
-- Uncompressed HEIF (`unci`) decode via `zenflate` behind the `unci` feature (0161ad2, 9cbae36)
-- Multi-codec dispatch for AV1, `unci`, JPEG, and H.264 item types (ff7bad9, 5dbb954)
-- Accept `mif3`, `mif2`, `avif`, and `avis` brands in the HEIF container parser (4aec096, 45480e5)
-- HEIF image sequence (`msf1`/`moov`) parsing and decode support (91e990a, e984923)
-- `wasm128` tier added to every SIMD dispatch point, including native `wasm128` implementations for IDST4, IDCT8, dequantize, and color convert (b0bf9ee, 10294af, d892563, 54b044f)
-- `fuzz_color_transform` fuzz target plus HEVC raw fuzzer, HEIF dictionary, and AV1/`unci` fuzz targets (3dc30c7, e30be8f, 0de104a, 19f8150)
-- CI fuzz workflow and `justfile` recipes (3e636f8)
-- Minimized fuzz regression seeds committed to `fuzz/regression/` (dfa9453)
-- Comprehensive tests for multi-codec HEIF support (4a3bb71, 78e27a8)
-- Limits, cancellation, and truncation tests for hardened decode paths (2767c23, 53af478)
-- Security section in README; intro updated for multi-codec and hardening (fc7244a, 57db308)
+- AV1 decode via `rav1d-safe` behind the `av1` feature flag (4704c6d, b89239a)
+- Uncompressed HEIF (`unci`) decode via `zenflate` behind the `unci` feature (e02e282, 9cbae36)
+- Multi-codec dispatch for AV1, `unci`, JPEG, and H.264 item types (0491b45, 5dbb954)
+- Accept `mif3`, `mif2`, `avif`, and `avis` brands in the HEIF container parser (83b126a, 45480e5)
+- HEIF image sequence (`msf1`/`moov`) parsing and decode support (6900505, eb96408)
+- `wasm128` tier added to every SIMD dispatch point, including native `wasm128` implementations for IDST4, IDCT8, dequantize, and color convert (a418ef7, 10294af, d892563, 9259e22)
+- `fuzz_color_transform` fuzz target plus HEVC raw fuzzer, HEIF dictionary, and AV1/`unci` fuzz targets (75f327b, e30be8f, 0de104a, 9f54a7b)
+- CI fuzz workflow and `justfile` recipes (6881cab)
+- Minimized fuzz regression seeds committed to `fuzz/regression/` (79229a6)
+- Comprehensive tests for multi-codec HEIF support (fd1bee7, 78e27a8)
+- Limits, cancellation, and truncation tests for hardened decode paths (5e0fc99, 53af478)
+- Security section in README; intro updated for multi-codec and hardening (74b204d, f8991eb)
 
 ### Changed
-- `DecodedFrame` public methods are now fallible and return `Result` (25d8ae7, 5abda47)
-- `zencodec` adapter is allocation-safe and no longer panics (4d009fe)
-- Remaining hot-path allocations converted to `try_vec!` (77dad87)
-- Limits and stop-cancellation wired through AV1, `unci`, and alpha decode paths; pre-decode limit check for HEVC tiles (42d2692, 9fd1c26, 19f8150, 4042b72)
-- Fuzz review pass: surface errors instead of silent tolerance (a6c51ff)
-- Fuzz corpus is now gitignored; minimize artifacts land as corpus seeds (4a6c029)
-- `fuzz/Cargo.lock` committed for reproducible fuzz builds (c274682)
-- Gitignore tooling noise and exclude it from published packages (5e7a7db)
+- `DecodedFrame` public methods are now fallible and return `Result` (3603ee1, 5abda47)
+- `zencodec` adapter is allocation-safe and no longer panics (6075148)
+- Remaining hot-path allocations converted to `try_vec!` (6e7c3ba)
+- Limits and stop-cancellation wired through AV1, `unci`, and alpha decode paths; pre-decode limit check for HEVC tiles (2572e5c, 9fd1c26, 19f8150, ddc8608)
+- Fuzz review pass: surface errors instead of silent tolerance (56f14e6)
+- Fuzz corpus is now gitignored; minimize artifacts land as corpus seeds (6a8258e)
+- `fuzz/Cargo.lock` committed for reproducible fuzz builds (31462ba)
+- Gitignore tooling noise and exclude it from published packages (e8e7c0e)
 
 ### Dependencies
-- Bump `fast-ssim2` to 0.8.0 (7f3a014)
-- Bump `zencodec` to 0.1.13 (dccc6bd)
-- Bump `archmage` and `magetypes` to 0.9.16 (217dad6)
+- Bump `fast-ssim2` to 0.8.0 (094d6f0)
+- Bump `zencodec` to 0.1.13 (a9c440c)
+- Bump `archmage` and `magetypes` to 0.9.16 (fba9934)
 
 ### Fixed
-- Guard against arithmetic overflow in HEVC parsing and formatting (575586d, 6fdb5e6)
-- Validate `minus_one` fields at parse time, error on out-of-bounds tile coordinates (5f9cf1d)
-- `num_ref_idx` out-of-bounds in pred weight table (30205d1)
-- Scaling list coefficient delta overflow (d7895d4)
-- `u8` overflow in `minus_one + 1` patterns (9759d86)
-- `iinf` `entry_count` read without bounds check (54910c2)
-- `iloc` `item_count` read without bounds check (cb794a3)
-- Remaining reference-picture POC arithmetic overflows (95ea81d)
-- `delta_poc_minus1 + 1` overflow in reference-picture parsing (5e7341e)
-- Harden SPS parsing and intra prediction bounds (60b2a2a)
-- Clamp SPS `bit_depth`/`poc_bits` and fix overflow sites (59d64aa)
-- `stsc` zero `first_chunk` underflow in `resolve_sample_offset` (31bb6e0)
-- Integer overflows in reference-picture and residual parsing (8c17f32)
-- Dequantize `i32` overflow and multi-extent size cap (4446b1b)
-- `cargo fmt` correction in `codec.rs` (f94531c)
+- Guard against arithmetic overflow in HEVC parsing and formatting (ffb4d12, e18841f)
+- Validate `minus_one` fields at parse time, error on out-of-bounds tile coordinates (342cba0)
+- `num_ref_idx` out-of-bounds in pred weight table (a44096f)
+- Scaling list coefficient delta overflow (14df7c7)
+- `u8` overflow in `minus_one + 1` patterns (b9c7e23)
+- `iinf` `entry_count` read without bounds check (fc6208a)
+- `iloc` `item_count` read without bounds check (5bcbfa8)
+- Remaining reference-picture POC arithmetic overflows (1473188)
+- `delta_poc_minus1 + 1` overflow in reference-picture parsing (a7f0a84)
+- Harden SPS parsing and intra prediction bounds (5a804ea)
+- Clamp SPS `bit_depth`/`poc_bits` and fix overflow sites (583863c)
+- `stsc` zero `first_chunk` underflow in `resolve_sample_offset` (619d531)
+- Integer overflows in reference-picture and residual parsing (e5dbe28)
+- Dequantize `i32` overflow and multi-extent size cap (ec2452b)
+- `cargo fmt` correction in `codec.rs` (e9e3cf6)
 
 ### Performance
-- Zero-copy `u16` → `Rgb`/`Rgba` conversion via `bytemuck::try_cast_vec` (6d89a99)
+- Zero-copy `u16` → `Rgb`/`Rgba` conversion via `bytemuck::try_cast_vec` (1cdef81)
 
 ## [0.1.1] - 2026-04-01
 
 Security audit follow-up, switchable fallible allocation, libheif comparison tooling, and CI cleanup.
 
 ### Added
-- `heif-ref` Docker reference tool for comparison testing (e8ac7d9, 101fa21)
-- libheif comparison test suite via Docker (cdb21c3, 0b16c28)
-- In-repo test data and parser tests (3c20759, 6178db8)
+- `heif-ref` Docker reference tool for comparison testing (afd3765, 101fa21)
+- libheif comparison test suite via Docker (5573ae7, 0b16c28)
+- In-repo test data and parser tests (892bf96, 6178db8)
 
 ### Changed
-- `try_vec!` macro for switchable fallible/infallible allocation (d54fa03)
-- Normalized `Cargo.toml` formatting (7cc2d90)
-- `cargo fmt` pass (e24e8af, e1d04c3)
+- `try_vec!` macro for switchable fallible/infallible allocation (8fa2dac)
+- Normalized `Cargo.toml` formatting (aa54aa2)
+- `cargo fmt` pass (5893bf2, e1d04c3)
 
 ### Dependencies
-- Bump `zenpixels`/`zenpixels-convert` to 0.2.2 (21e338c)
-- Update `zencodec` to 0.1.11 (d9a47ef)
+- Bump `zenpixels`/`zenpixels-convert` to 0.2.2 (7770f09)
+- Update `zencodec` to 0.1.11 (6ec1c6d)
 
 ### Fixed
-- Security audit: panic removal, fallible allocation, SAO corruption, bounds checks (754a029)
-- `heif_ref` API compatibility for libheif 1.18+ auxiliary type free (9b57a14, 3c61e16)
-- Restrict clippy and coverage CI to `--lib` to skip debug test files and `heic-wasm-rs` (72bd533, a8406fb, e037697)
-- Clean up CI to remove `sed` patching of path dependencies (949cfc1)
-- Gate 64-bit overflow tests with `cfg(target_pointer_width)` (bf0d6d8)
-- Remove commented `zennode` dep (9b6bea8)
+- Security audit: panic removal, fallible allocation, SAO corruption, bounds checks (b851bbd)
+- `heif_ref` API compatibility for libheif 1.18+ auxiliary type free (155a2fe, 3c61e16)
+- Restrict clippy and coverage CI to `--lib` to skip debug test files and `heic-wasm-rs` (cc694f2, a8406fb, 9c6080b)
+- Clean up CI to remove `sed` patching of path dependencies (363acec)
+- Gate 64-bit overflow tests with `cfg(target_pointer_width)` (789ec1b)
+- Remove commented `zennode` dep (9a0335d)
 
 ## [0.1.0] - 2026-03-29
 
 Initial release of the `heic` crate (renamed from `heic-decoder`). Pure-Rust HEIC/HEIF decoder with SIMD, `no_std + alloc` compatible, integrated with the `zencodec` trait family.
 
 ### Added
-- Crate renamed from `heic-decoder` to `heic` (38cc711)
-- `zennode` decode node for the HEIC decoder (16001fc)
-- Extract `cLLi`/`mDCv` HDR metadata from the HEIF container (071d1b5)
-- Feature permutation CI coverage (4569d7f)
-- Standard `.gitignore` exclusions (f86d3f6)
+- Crate renamed from `heic-decoder` to `heic` (df09791)
+- `zennode` decode node for the HEIC decoder (f0757b9)
+- Extract `cLLi`/`mDCv` HDR metadata from the HEIF container (29383a4)
+- Feature permutation CI coverage (763a2ae)
+- Standard `.gitignore` exclusions (adcfc0e)
 
 ### Changed
-- Adapt to `zencodec` `Orientation` unification (31dce07)
-- Adapt to consuming `DecoderConfig::job(self)` signature (16001fc, bf0e79e, 3409a50)
-- Archive `zennode_defs.md` as markdown; disable `zennode` (44e6517, 03b1232)
-- Standardize dual-license (AGPL-3.0 / Commercial) (6cb3161)
-- Honor `DecodePolicy`, add HDR metadata extraction (4b568dd)
-- Make gain map and depth map decode opt-in (76d5054)
-- `zencodec` trait compliance audit fixes (002a5d2)
+- Adapt to `zencodec` `Orientation` unification (6735543)
+- Adapt to consuming `DecoderConfig::job(self)` signature (f0757b9, bf0e79e, 9bc2155)
+- Archive `zennode_defs.md` as markdown; disable `zennode` (5d9812c, 7e4c62b)
+- Standardize dual-license (AGPL-3.0 / Commercial) (328db94)
+- Honor `DecodePolicy`, add HDR metadata extraction (905cb8d)
+- Make gain map and depth map decode opt-in (ff418ba)
+- `zencodec` trait compliance audit fixes (7ef1846)
 
 ### Dependencies
-- Require `zenpixels` 0.2.1 (gamut matrix, serde, ICC profiles, bug fixes) (5950999)
-- Bump `archmage` to 0.9.14 (9b07cb9)
-- Update `zencodec` through 0.1.2 → 0.1.3 → 0.1.4 → 0.1.5 → 0.1.8 (43f1a6c, 2d4a275, f28195e, c9e1faf, 5d4094b)
+- Require `zenpixels` 0.2.1 (gamut matrix, serde, ICC profiles, bug fixes) (ec137bd)
+- Bump `archmage` to 0.9.14 (6a768ab)
+- Update `zencodec` through 0.1.2 → 0.1.3 → 0.1.4 → 0.1.5 → 0.1.8 (a14f458, 2d4a275, f28195e, c9e1faf, 90f6a03)
 
 ### Fixed
-- Prepare `heic` crate for publish (4d88072)
-- Declare `threads_supported_range` conditional on the `parallel` feature (a3e8426)
-- Add GAT lifetime to `DecoderConfig::Job` type alias and `job` method (bf0e79e)
-- Stale README, CLAUDE, and CABAC-DEBUG-HANDOFF docs (84d2a0d, 1a378b7, 95fadf1)
-- Rustdoc footnote resolution (d47be28)
+- Prepare `heic` crate for publish (8e55c65)
+- Declare `threads_supported_range` conditional on the `parallel` feature (14dc61d)
+- Add GAT lifetime to `DecoderConfig::Job` type alias and `job` method (423b7b0)
+- Stale README, CLAUDE, and CABAC-DEBUG-HANDOFF docs (6c1c07d, 1a378b7, a1f5e7a)
+- Rustdoc footnote resolution (d6a10f6)
 
 ### Performance
-- Reuse MC scratch buffer instead of per-block allocation (8e11ec3)
+- Reuse MC scratch buffer instead of per-block allocation (856a13c)
