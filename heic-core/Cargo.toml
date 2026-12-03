@@ -23,7 +23,7 @@ whereat = { workspace = true }
 archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
 magetypes = { version = "0.9.33", default-features = false }
 safe_unaligned_simd = "0.2.5"
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "5bf81d640752793454802d7a94346c3c1e97c81e", default-features = false, optional = true }
+zenpixels = { version = "0.5.0", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1218,71 +1218,59 @@ fn scale_to_u16(val: i32, max_native: i32) -> u16 {
 
 #[cfg(feature = "zenpixels")]
 impl DecodedFrame {
-    /// Borrow the decoded planes as zenpixels planes, without copying.
+    /// Borrow the full coded frame as a zenpixels planar view.
     ///
-    /// Returns the layout and one [`zenpixels::plane::AnyPlane::U16`] per plane,
-    /// in layout order: Luma, then Cb and Cr (absent for monochrome), then
-    /// Alpha when present. Samples are `bit_depth`-bit codes aligned to the low
-    /// bits of each `u16`. The planes cover the full coded frame
-    /// (`width` x `height`); the conformance window (`crop_*`) is not applied.
-    /// Chroma siting is [`zenpixels::sample::ChromaSiting::Unknown`]: the frame
-    /// does not record it.
+    /// Luma, chroma and optional alpha retain their right-aligned codes in
+    /// `u16` storage. The conformance window is left to the caller, and
+    /// chroma siting is unknown because the frame does not record it.
     ///
     /// # Errors
     ///
-    /// [`HevcError::PlaneLayout`] when the bit depth is not representable, the
-    /// chroma format is not 0-3, or a plane is shorter than its geometry.
-    pub fn planes(
-        &self,
-    ) -> core::result::Result<
-        (
-            zenpixels::plane::PlanarLayout,
-            Vec<zenpixels::plane::AnyPlane<'_>>,
-        ),
-        HevcError,
-    > {
-        use zenpixels::ChannelType;
-        use zenpixels::plane::{
-            AnyPlane, PlanarLayout, PlaneEncoding, PlaneRef, PlaneRole, PlaneSpec,
-        };
-        use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
+    /// Returns [`HevcError::PlaneLayout`] for invalid plane geometry, sample
+    /// depth or chroma format.
+    pub fn planes(&self) -> Result<zenpixels::PlanarView<'_>> {
+        use core::num::NonZeroU8;
+        use zenpixels::{BitPacking, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleType};
 
-        let err = |_| HevcError::PlaneLayout;
-        let encoding = PlaneEncoding::Code(
-            SampleEncoding::new(ChannelType::U16, self.bit_depth, 0).map_err(err)?,
-        );
-        let subsampling = match self.chroma_format {
-            0 => ChromaSubsampling::Mono,
-            1 => ChromaSubsampling::Yuv420,
-            2 => ChromaSubsampling::Yuv422,
-            3 => ChromaSubsampling::Yuv444,
-            _ => return Err(HevcError::PlaneLayout),
-        };
-        let (w, h) = (self.width as usize, self.height as usize);
-        fn plane(buf: &[u16], pw: usize, ph: usize) -> Result<AnyPlane<'_>> {
-            PlaneRef::new(buf, pw, ph, pw)
-                .map(AnyPlane::U16)
+        let bits = NonZeroU8::new(self.bit_depth).ok_or(HevcError::PlaneLayout)?;
+        let packing = BitPacking::Lsb { bits };
+        let plane = |samples, width, height, format: PlaneFormat| {
+            let format = format
+                .try_with_packing(packing)
+                .map_err(|_| HevcError::PlaneLayout)?;
+            PlaneView::from_samples(samples, width, height, format)
                 .map_err(|_| HevcError::PlaneLayout)
-        }
-
-        let mut specs = Vec::with_capacity(4);
-        let mut planes = Vec::with_capacity(4);
-        specs.push(PlaneSpec::new(PlaneRole::Luma, encoding));
-        planes.push(plane(&self.y_plane, w, h)?);
-        if let Some((cw, ch)) = subsampling.chroma_size(self.width, self.height) {
-            let (cw, ch) = (cw as usize, ch as usize);
-            specs.push(PlaneSpec::new(PlaneRole::Cb, encoding));
-            planes.push(plane(&self.cb_plane, cw, ch)?);
-            specs.push(PlaneSpec::new(PlaneRole::Cr, encoding));
-            planes.push(plane(&self.cr_plane, cw, ch)?);
+        };
+        let (width, height) = (self.width, self.height);
+        let format = |role| PlaneFormat::new(role, SampleType::U16);
+        let luma = plane(&self.y_plane, width, height, format(PlaneRole::Y))?;
+        let mut planes = [luma; 4];
+        let mut count = 1;
+        if self.chroma_format != 0 {
+            let subsampling = match self.chroma_format {
+                1 => PlaneFormat::SUBSAMPLING_420,
+                2 => PlaneFormat::SUBSAMPLING_422,
+                3 => PlaneFormat::SUBSAMPLING_444,
+                _ => return Err(HevcError::PlaneLayout),
+            };
+            let (cw, ch) = self.chroma_dims();
+            let chroma = |samples, role| {
+                plane(
+                    samples,
+                    cw,
+                    ch,
+                    format(role).with_subsampling_nz(subsampling.0, subsampling.1),
+                )
+            };
+            planes[1] = chroma(&self.cb_plane, PlaneRole::Cb)?;
+            planes[2] = chroma(&self.cr_plane, PlaneRole::Cr)?;
+            count = 3;
         }
         if let Some(alpha) = &self.alpha_plane {
-            specs.push(PlaneSpec::new(PlaneRole::Alpha, encoding));
-            planes.push(plane(alpha, w, h)?);
+            planes[count] = plane(alpha, width, height, format(PlaneRole::Alpha))?;
+            count += 1;
         }
-        let layout = PlanarLayout::new(specs, subsampling, ChromaSiting::Unknown)
-            .map_err(|_| HevcError::PlaneLayout)?;
-        Ok((layout, planes))
+        PlanarView::new(width, height, &planes[..count]).map_err(|_| HevcError::PlaneLayout)
     }
 }
 
@@ -1464,47 +1452,44 @@ mod tests {
     #[cfg(feature = "zenpixels")]
     #[test]
     fn planes_borrow_frame_vecs() {
-        use zenpixels::plane::{AnyPlane, PlaneRole};
-        use zenpixels::sample::{ChromaSiting, ChromaSubsampling};
+        use zenpixels::{BitPacking, ChromaSiting, PlaneRole};
 
-        let mut frame = DecodedFrame::with_params(5, 3, 10, 1).unwrap();
-        frame.alpha_plane = Some(vec![0u16; 15]);
-        let (layout, planes) = frame.planes().unwrap();
-
-        assert_eq!(layout.subsampling(), ChromaSubsampling::Yuv420);
-        assert_eq!(layout.siting(), ChromaSiting::Unknown);
-        let roles: Vec<_> = layout.planes().iter().map(|p| p.role()).collect();
-        assert_eq!(
-            roles,
-            [
-                PlaneRole::Luma,
-                PlaneRole::Cb,
-                PlaneRole::Cr,
-                PlaneRole::Alpha
-            ]
-        );
-        layout.check(&planes, 5, 3).unwrap();
-
-        let expect: [(&[u16], usize, usize); 4] = [
-            (&frame.y_plane, 5, 3),
-            (&frame.cb_plane, 3, 2),
-            (&frame.cr_plane, 3, 2),
-            (frame.alpha_plane.as_deref().unwrap(), 5, 3),
-        ];
-        for (plane, (buf, w, h)) in planes.iter().zip(expect) {
-            let AnyPlane::U16(p) = plane else {
-                panic!("expected u16 plane")
-            };
-            assert_eq!((p.width(), p.height(), p.stride()), (w, h, w));
-            for y in 0..h {
-                assert!(core::ptr::eq(p.row(y).unwrap(), &buf[y * w..y * w + w]));
+        for (format, chroma_size) in [
+            (0, None),
+            (1, Some((3, 2))),
+            (2, Some((3, 3))),
+            (3, Some((5, 3))),
+        ] {
+            let mut frame = DecodedFrame::with_params(5, 3, 10, format).unwrap();
+            frame.alpha_plane = Some(vec![0u16; 15]);
+            frame.crop_left = 1;
+            let view = frame.planes().unwrap();
+            assert_eq!((view.width(), view.height()), (5, 3));
+            assert_eq!(view.chroma_siting(), ChromaSiting::Unknown);
+            let mut expected = vec![(PlaneRole::Y, &frame.y_plane, 5, 3)];
+            if let Some((w, h)) = chroma_size {
+                expected.extend([
+                    (PlaneRole::Cb, &frame.cb_plane, w, h),
+                    (PlaneRole::Cr, &frame.cr_plane, w, h),
+                ]);
+            }
+            expected.push((PlaneRole::Alpha, frame.alpha_plane.as_ref().unwrap(), 5, 3));
+            assert_eq!(view.planes().len(), expected.len());
+            for (p, (role, buf, w, h)) in view.planes().iter().zip(expected) {
+                assert_eq!(p.format().role(), role);
+                assert_eq!(p.format().packing(), BitPacking::U10_LSB);
+                assert_eq!(
+                    (p.width(), p.height(), p.stride_bytes()),
+                    (w, h, w as usize * 2)
+                );
+                for (y, row) in buf.chunks_exact(w as usize).enumerate() {
+                    assert!(core::ptr::eq(p.row_as::<u16>(y as u32).unwrap(), row));
+                }
             }
         }
-
-        let mono = DecodedFrame::with_params(4, 2, 8, 0).unwrap();
-        let (layout, planes) = mono.planes().unwrap();
-        assert_eq!(layout.subsampling(), ChromaSubsampling::Mono);
-        assert_eq!(layout.planes().len(), 1);
-        assert_eq!(planes.len(), 1);
+        let mut mono = DecodedFrame::with_params(4, 2, 8, 0).unwrap();
+        assert_eq!(mono.planes().unwrap().planes().len(), 1);
+        mono.y_plane.clear();
+        assert!(matches!(mono.planes(), Err(HevcError::PlaneLayout)));
     }
 }
