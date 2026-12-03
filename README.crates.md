@@ -195,6 +195,22 @@ The one-shot `DecoderConfig::new().decode(&data, layout)` and probe/extract APIs
 use `Unstoppable` internally, so they cannot be cancelled — reach for the
 `decode_request(..).with_stop(..)` builder when you need to abort.
 
+### Progress observation
+
+Pass `Some(&pulse)` to `DecodeRequest::with_pulse` to observe a native
+request. `with_stop` can supply an additional cancellation token. zencodec
+jobs retain a `SharedPulse` through one-shot, push, incremental and pull decode.
+Use `how_far::WithStop` to combine an owned stop policy with a shared pulse.
+The caller completes the root phase.
+
+Native full-frame decode reports parse, primary-image and alpha work. Direct
+grid-buffer decode counts converted tiles. Grid row sinks and pull sessions
+count converted pixel rows, including a clipped final strip. The adapter
+reports base decode and supplements as separate phases.
+
+Cancellation preserves the original stop reason. External backends and
+full-frame color conversion observe cancellation at their call boundaries.
+Bytes already written to a caller-owned destination remain available.
 ### Bit depth and HDR — what `PixelLayout::Rgba8` gives you
 
 `PixelLayout` is 8-bit only (`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`). Decoding a
@@ -294,7 +310,7 @@ let thumb = decoder.decode_thumbnail(&data, PixelLayout::Rgb8)?;  // smaller pre
 
 ```rust
 let gainmap = DecoderConfig::new().decode_gain_map(&data)?;
-// gainmap.data: Vec<u8> (8-bit grayscale gain map pixels), gainmap.width, gainmap.height
+// gainmap.data: interleaved u8 samples, with gainmap.width, gainmap.height, gainmap.channels
 // Apply Apple HDR reconstruction:
 //   sdr_linear = sRGB_EOTF(sdr_pixel)
 //   gain_linear = sRGB_EOTF(gainmap_pixel)

@@ -254,9 +254,7 @@ pub const HEVC_DEFAULT_SCALING_LIST_INTER_8X8: [u8; 64] = [
 pub fn default_qmatrix_hevc() -> DxvaQmatrixHevc {
     let mut q = DxvaQmatrixHevc::default();
     // 4×4 flat for all 6 matrixIds.
-    for m in 0..6 {
-        q.ucScalingLists0[m] = HEVC_DEFAULT_SCALING_LIST_4X4;
-    }
+    q.ucScalingLists0.fill(HEVC_DEFAULT_SCALING_LIST_4X4);
     // 8×8: matrixId 0/1/2 = intra Y/Cb/Cr, 3/4/5 = inter Y/Cb/Cr.
     for m in 0..3 {
         q.ucScalingLists1[m] = HEVC_DEFAULT_SCALING_LIST_INTRA_8X8;

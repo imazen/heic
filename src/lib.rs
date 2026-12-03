@@ -212,6 +212,8 @@ mod error;
 pub mod heif;
 #[doc(hidden)]
 pub mod hevc;
+mod observation;
+mod progress;
 
 pub use backend::{Backend, recommended_backends};
 
@@ -604,7 +606,7 @@ impl ImageInfo {
             .at()?;
 
         let primary_item = container
-            .primary_item()
+            .base_rendition_item()
             .ok_or_else(|| at!(ProbeError::Corrupt(HeicError::NoPrimaryImage)))?;
 
         // Check for alpha auxiliary image
@@ -647,8 +649,11 @@ impl ImageInfo {
             .find_auxiliary_items(primary_item.id, "urn:com:apple:photo:2020:aux:hdrgainmap")
             .is_empty()
             || container.items().any(|i| {
-                i.item_type == ItemType::Tmap
-                    && container.get_item_references(i.id, FourCC::DIMG).len() >= 2
+                if i.item_type != ItemType::Tmap {
+                    return false;
+                }
+                let refs = container.get_item_references(i.id, FourCC::DIMG);
+                refs.len() >= 2 && (i.id == container.primary_item_id || refs[0] == primary_item.id)
             });
 
         // Extract CICP from colr nclx box on the primary item
@@ -920,28 +925,21 @@ pub enum GainMapOrigin {
 
 /// HDR gain map data extracted from an auxiliary image or tone-map item.
 ///
-/// The gain map is a grayscale image (typically lower resolution than the
-/// primary) used with the Apple HDR or ISO 21496-1 formula to reconstruct HDR:
-/// ```text
-/// sdr_linear = sRGB_EOTF(sdr_pixel)
-/// gainmap_linear = sRGB_EOTF(gainmap_pixel)
-/// scale = 1.0 + (headroom - 1.0) * gainmap_linear
-/// hdr_linear = sdr_linear * scale
-/// ```
-/// Where `headroom` and other parameters come from either [`xmp`](Self::xmp)
-/// (Apple aux-item path) or [`iso21496`](Self::iso21496) (HEIF Amendment 1
-/// tmap path). [`origin`](Self::origin) names which mechanism produced this
-/// instance. Parse the metadata with `ultrahdr-core` (for XMP) or
-/// `zencodec::gainmap::parse_iso21496_fmt(..., Iso21496Format::AvifTmap)`
-/// (for the binary payload).
+/// Numeric gain samples are typically lower resolution than the base image.
+/// Legacy Apple maps carry one sample per pixel and use MakerNote headroom.
+/// ISO 21496-1 maps may carry three samples per pixel and an independent
+/// number of parameter records. Parse the raw ISO payload with
+/// `zenmeta::gainmap::parse_iso21496_fmt` and `Iso21496Format::AvifTmap`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HdrGainMap {
-    /// Grayscale gain map pixels (u8).
+    /// Interleaved numeric gain samples, one gray or three RGB bytes per pixel.
     ///
     /// For sources with `bit_depth > 8`, values are scaled to 8-bit.
-    /// Length is `width * height`.
+    /// Length is `width * height * channels`.
     pub data: Vec<u8>,
+    /// Gain image channels, independent of the number of parameter records.
+    pub channels: u8,
     /// Gain map width in pixels.
     pub width: u32,
     /// Gain map height in pixels.
@@ -1085,6 +1083,7 @@ impl DecoderConfig {
             layout: PixelLayout::Rgba8,
             limits: None,
             stop: None,
+            pulse: None,
             max_threads: None,
             apply_orientation: true,
         }
@@ -1158,19 +1157,18 @@ impl DecoderConfig {
 
     /// Decode the HDR gain map from an Apple HDR or HEIF `tmap` HEIC file.
     ///
-    /// Returns the grayscale gain map pixels (scaled to 8-bit), the source
+    /// Returns the numeric gray or RGB gain samples (scaled to 8-bit), the source
     /// bit depth, and whichever reconstruction metadata the container carries.
     /// The gain map is typically lower resolution than the primary image, and
     /// [`HdrGainMap::origin`] names which mechanism produced it.
     ///
     /// The parameters needed to apply the gain map come from one of two paths,
     /// depending on the origin (see [`HdrGainMap`] for the full layout):
-    /// - [`HdrGainMap::xmp`] — Apple aux-item XMP (Apple-specific packet; does
-    ///   NOT carry ISO 21496-1 / `hdrgm:` parameters). Parse with
-    ///   `ultrahdr-core`. `None` for `tmap` gain maps.
+    /// - Apple MakerNote headroom in the image EXIF is the basis for the
+    ///   legacy curve. [`HdrGainMap::xmp`] carries any auxiliary XMP packet.
     /// - [`HdrGainMap::iso21496`] — raw ISO 21496-1 binary metadata from a
     ///   HEIF Amendment 1 `tmap` derived item. Parse with e.g.
-    ///   `zencodec::gainmap::parse_iso21496_fmt(..., Iso21496Format::AvifTmap)`.
+    ///   `zenmeta::gainmap::parse_iso21496_fmt(..., Iso21496Format::AvifTmap)`.
     ///   `None` for the Apple aux-item path.
     ///
     /// # Errors
@@ -1392,6 +1390,7 @@ pub struct DecodeRequest<'a> {
     layout: PixelLayout,
     limits: Option<&'a Limits>,
     stop: Option<&'a dyn Stop>,
+    pulse: Option<&'a dyn how_far::Pulse>,
     /// Maximum thread count for parallel tile decoding.
     ///
     /// `None` means use the default (global rayon pool when `parallel` feature
@@ -1443,6 +1442,16 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
+    /// Observe native work without taking completion rights from the caller.
+    ///
+    /// Planning is best effort; cancellation reasons are preserved even when
+    /// the observer declines a plan. `None` removes only this borrowed observer;
+    /// an explicit `with_stop` and resource limits remain active.
+    pub fn with_pulse(mut self, pulse: Option<&'a dyn how_far::Pulse>) -> Self {
+        self.pulse = pulse;
+        self
+    }
+
     /// Limit the number of threads used for parallel tile decoding.
     ///
     /// When the `parallel` feature is enabled, tile decoding uses rayon for
@@ -1465,11 +1474,17 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if the data is invalid, a limit is exceeded,
     /// or the operation is cancelled.
     pub fn decode(self) -> Result<DecodeOutput> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
-        let frame = decode::decode_to_frame(
+        let observation = observation::borrowed(self.pulse, self.stop);
+        let mut progress = progress::Sequence::new(&observation, &["Decode pixels"]);
+        let result = progress.run(|pulse| self.decode_observed(pulse));
+        progress.complete(result)
+    }
+
+    fn decode_observed(&self, pulse: &dyn how_far::Pulse) -> Result<DecodeOutput> {
+        let frame = decode::decode_to_frame_pulse(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,
@@ -1517,13 +1532,22 @@ impl<'a> DecodeRequest<'a> {
     /// Returns [`HeicError::BufferTooSmall`] if the output buffer is too small,
     /// or other errors if decoding fails.
     pub fn decode_into(self, output: &mut [u8]) -> Result<(u32, u32)> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
+        let observation = observation::borrowed(self.pulse, self.stop);
+        let mut progress = progress::Sequence::new(&observation, &["Decode into buffer"]);
+        let result = progress.run(|pulse| self.decode_into_observed(output, pulse));
+        progress.complete(result)
+    }
 
+    fn decode_into_observed(
+        &self,
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<(u32, u32)> {
         // Try streaming path for eligible grid images (no full-frame YCbCr allocation)
         if let Some(result) = decode::try_decode_grid_streaming(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.layout,
             output,
             self.max_threads,
@@ -1533,10 +1557,10 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode then color convert
-        let frame = decode::decode_to_frame(
+        let frame = decode::decode_to_frame_pulse(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,
@@ -1597,13 +1621,22 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if decoding fails, limits are exceeded,
     /// or the operation is cancelled.
     pub fn decode_rows(self, sink: &mut dyn RowSink) -> Result<(u32, u32)> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
+        let observation = observation::borrowed(self.pulse, self.stop);
+        let mut progress = progress::Sequence::new(&observation, &["Decode rows"]);
+        let result = progress.run(|pulse| self.decode_rows_observed(sink, pulse));
+        progress.complete(result)
+    }
 
+    fn decode_rows_observed(
+        &self,
+        sink: &mut dyn RowSink,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<(u32, u32)> {
         // Try streaming path for eligible grid images
         if let Some(result) = decode::try_decode_grid_to_sink(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.layout,
             sink,
             self.max_threads,
@@ -1613,10 +1646,10 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode then write to sink as one strip
-        let frame = decode::decode_to_frame(
+        let frame = decode::decode_to_frame_pulse(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,
@@ -1659,11 +1692,17 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if decoding fails, limits are exceeded,
     /// or the operation is cancelled.
     pub fn decode_yuv(self) -> Result<hevc::DecodedFrame> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
-        decode::decode_to_frame(
+        let observation = observation::borrowed(self.pulse, self.stop);
+        let mut progress = progress::Sequence::new(&observation, &["Decode YCbCr"]);
+        let result = progress.run(|pulse| self.decode_yuv_observed(pulse));
+        progress.complete(result)
+    }
+
+    fn decode_yuv_observed(&self, pulse: &dyn how_far::Pulse) -> Result<hevc::DecodedFrame> {
+        decode::decode_to_frame_pulse(
             self.data,
             self.limits,
-            stop,
+            pulse,
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,

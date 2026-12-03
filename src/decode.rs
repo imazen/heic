@@ -55,16 +55,8 @@ struct DecodeBudget<'a> {
     /// (derived items, grid tiles, alpha, gain map) inherits the same
     /// list so a single allowlist governs the whole decode request.
     backends: &'a [crate::Backend],
-    /// Whether to apply the primary item's orientation transforms (`irot`,
-    /// `imir`) to the decoded pixels. Set at the top-level entry; `clap`
-    /// (clean-aperture crop) is always applied regardless. `true` matches the
-    /// historical default (bake orientation → display pixels). The zencodec
-    /// adapter sets `false` for `OrientationHint::Preserve` so the decoded
-    /// pixels stay in stored orientation and the orientation is reported on
-    /// `ImageInfo` instead. Only honored at `depth == 0` (the primary item);
-    /// derived sub-items always apply their own transforms as part of
-    /// composition.
-    apply_orientation: bool,
+    /// Let the primary request register alpha before applying item transforms.
+    defer_transforms: bool,
 }
 
 impl<'a> DecodeBudget<'a> {
@@ -73,15 +65,8 @@ impl<'a> DecodeBudget<'a> {
             depth: 0,
             invocations,
             backends,
-            apply_orientation: true,
+            defer_transforms: false,
         }
-    }
-
-    /// Set whether the primary item's orientation transforms are baked into
-    /// the decoded pixels (default `true`). See [`DecodeBudget::apply_orientation`].
-    fn with_apply_orientation(mut self, apply: bool) -> Self {
-        self.apply_orientation = apply;
-        self
     }
 
     fn deeper(&self) -> Self {
@@ -89,7 +74,7 @@ impl<'a> DecodeBudget<'a> {
             depth: self.depth + 1,
             invocations: self.invocations,
             backends: self.backends,
-            apply_orientation: self.apply_orientation,
+            defer_transforms: false,
         }
     }
 
@@ -200,53 +185,108 @@ pub(crate) fn decode_to_frame(
     backends: &[crate::Backend],
     apply_orientation: bool,
 ) -> Result<crate::hevc::DecodedFrame> {
-    let limits = limits.unwrap_or(&DEFAULT_LIMITS);
+    decode_to_frame_pulse(
+        data,
+        limits,
+        &how_far::StopOnly::borrowed(stop),
+        max_threads,
+        backends,
+        apply_orientation,
+    )
+}
 
-    check_stop(stop)?;
+/// Full observation on real native boundaries; legacy Stop entry points above
+/// adapt only their own cancellation-only input.
+pub(crate) fn decode_to_frame_pulse(
+    data: &[u8],
+    limits: Option<&Limits>,
+    pulse: &dyn how_far::Pulse,
+    max_threads: Option<usize>,
+    backends: &[crate::Backend],
+    apply_orientation: bool,
+) -> Result<crate::hevc::DecodedFrame> {
+    let mut progress =
+        crate::progress::Sequence::new(pulse, &["Parse HEIF", "Primary image", "Alpha image"]);
+    let result = (|| {
+        let limits = limits.unwrap_or(&DEFAULT_LIMITS);
 
-    let container = heif::parse(data, stop)?;
-    let primary_item = container
-        .primary_item()
-        .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
+        check_stop(pulse)?;
 
-    // Check limits on primary item dimensions if available from ispe
-    if let Some((w, h)) = primary_item.dimensions {
-        limits.check_dimensions(w, h)?;
-        // Estimate memory before allocating frames
-        let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
-        limits.check_memory(estimated)?;
-    }
+        let container = progress.run(|pulse| {
+            crate::progress::total(pulse, 1);
+            let container = heif::parse(data, pulse)?;
+            pulse.advance(1);
+            Ok(container)
+        })?;
+        let primary_item = container
+            .base_rendition_item()
+            .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
 
-    check_stop(stop)?;
+        // Check limits on primary item dimensions if available from ispe
+        if let Some((w, h)) = primary_item.dimensions {
+            limits.check_dimensions(w, h)?;
+            // Estimate memory before allocating frames
+            let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
+            limits.check_memory(estimated)?;
+        }
 
-    let counter = DerivedCounter::new(0);
-    let budget = DecodeBudget::root(&counter, backends).with_apply_orientation(apply_orientation);
-    let mut frame = decode_item(&container, &primary_item, budget, limits, stop, max_threads)?;
+        check_stop(pulse)?;
 
-    check_stop(stop)?;
+        let counter = DerivedCounter::new(0);
+        let budget = DecodeBudget {
+            defer_transforms: true,
+            ..DecodeBudget::root(&counter, backends)
+        };
+        let mut frame = progress.run(|pulse| {
+            crate::progress::total(pulse, 1);
+            let frame = decode_item(
+                &container,
+                &primary_item,
+                budget,
+                limits,
+                pulse,
+                max_threads,
+            )?;
+            pulse.advance(1);
+            Ok(frame)
+        })?;
 
-    // Try to decode alpha plane from auxiliary image.
-    let alpha_id = container
-        .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-        .first()
-        .copied()
-        .or_else(|| {
-            container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                )
-                .first()
-                .copied()
-        });
-    if let Some(alpha_id) = alpha_id
-        && let Some(alpha_plane) =
-            decode_alpha_plane(&container, alpha_id, &frame, limits, stop, backends)
-    {
-        frame.alpha_plane = Some(alpha_plane);
-    }
+        check_stop(pulse)?;
 
-    Ok(frame)
+        // Try to decode alpha plane from auxiliary image.
+        let alpha_id = container
+            .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
+            .first()
+            .copied()
+            .or_else(|| {
+                container
+                    .find_auxiliary_items(
+                        primary_item.id,
+                        "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+                    )
+                    .first()
+                    .copied()
+            });
+        if let Some(alpha_id) = alpha_id {
+            progress.run(|pulse| {
+                crate::progress::total(pulse, 1);
+                if let Some((alpha_plane, bit_depth)) =
+                    decode_alpha_plane(&container, alpha_id, &frame, limits, pulse, backends)?
+                {
+                    frame.alpha_plane = Some(alpha_plane);
+                    frame.alpha_bit_depth = Some(bit_depth);
+                }
+                check_stop(pulse)?;
+                pulse.advance(1);
+                Ok(())
+            })?;
+        } else {
+            progress.skip();
+        }
+
+        apply_item_transforms(frame, &primary_item.transforms, apply_orientation)
+    })();
+    progress.complete(result)
 }
 
 /// Decode an item, handling derived image types (iden, grid, iovl).
@@ -349,12 +389,13 @@ fn decode_item(
     };
 
     // Set color conversion parameters from colr nclx box if present.
-    if let Some(ColorInfo::Nclx {
-        full_range,
-        matrix_coefficients,
-        color_primaries,
-        transfer_characteristics,
-    }) = container.item_nclx(item.id)
+    if item.item_type != ItemType::Tmap
+        && let Some(ColorInfo::Nclx {
+            full_range,
+            matrix_coefficients,
+            color_primaries,
+            transfer_characteristics,
+        }) = container.item_nclx(item.id)
     {
         frame.full_range = *full_range;
         frame.matrix_coeffs = *matrix_coefficients as u8;
@@ -362,14 +403,20 @@ fn decode_item(
         frame.transfer_characteristics = *transfer_characteristics as u8;
     }
 
-    // Apply transformative properties in ipma listing order (HEIF spec requirement).
-    // `clap` (clean-aperture crop) always applies; orientation (`irot`/`imir`)
-    // is gated by `apply_orientation` at the top level (depth 0). Derived
-    // sub-items (depth > 0) always apply their own orientation as part of
-    // composition. When orientation is skipped, the pixels stay in stored
-    // orientation and the caller reports the orientation on `ImageInfo`.
-    let apply_orientation = budget.apply_orientation || budget.depth > 0;
-    for transform in &item.transforms {
+    if budget.defer_transforms {
+        Ok(frame)
+    } else {
+        apply_item_transforms(frame, &item.transforms, true)
+    }
+}
+
+/// Apply transformative properties in ipma order to the registered image.
+fn apply_item_transforms(
+    mut frame: crate::hevc::DecodedFrame,
+    transforms: &[Transform],
+    apply_orientation: bool,
+) -> Result<crate::hevc::DecodedFrame> {
+    for transform in transforms {
         match transform {
             Transform::CleanAperture(clap) => {
                 apply_clean_aperture(&mut frame, clap);
@@ -729,6 +776,14 @@ fn decode_iovl(
     Ok(output)
 }
 
+pub(crate) fn optional_unless_stopped<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.error(), HeicError::Cancelled(_)) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// AV1 arm of the alpha-plane codec dispatch in [`decode_alpha_plane`].
 ///
 /// `None` when the item carries no av1C config (it isn't an AV1 item) or the
@@ -740,11 +795,11 @@ fn decode_av1_alpha(
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
-) -> Option<crate::hevc::DecodedFrame> {
+) -> Result<Option<crate::hevc::DecodedFrame>> {
     if item.av1_config.is_some() {
-        decode_av1_item(item, image_data, limits, stop).ok()
+        optional_unless_stopped(decode_av1_item(item, image_data, limits, stop))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -758,8 +813,8 @@ fn decode_av1_alpha(
     _image_data: &[u8],
     _limits: &Limits,
     _stop: &dyn Stop,
-) -> Option<crate::hevc::DecodedFrame> {
-    None
+) -> Result<Option<crate::hevc::DecodedFrame>> {
+    Ok(None)
 }
 
 /// Decode an AV1-coded image item using rav1d-safe.
@@ -1443,12 +1498,13 @@ fn blit_tile_to_grid(
 pub(crate) fn try_decode_grid_streaming(
     data: &[u8],
     limits: Option<&Limits>,
-    stop: &dyn Stop,
+    pulse: &dyn how_far::Pulse,
     layout: PixelLayout,
     output: &mut [u8],
     max_threads: Option<usize>,
     backends: &[crate::Backend],
 ) -> Result<Option<(u32, u32)>> {
+    let stop: &dyn Stop = pulse;
     let limits = limits.unwrap_or(&DEFAULT_LIMITS);
     // `backends` is only consumed by the sequential fallback path that is
     // cfg-gated to `not(feature = "parallel")`. Silence unused-var warning
@@ -1568,6 +1624,7 @@ pub(crate) fn try_decode_grid_streaming(
         .map(|&tid| container.get_item_data(tid))
         .collect::<core::result::Result<_, _>>()?;
 
+    crate::progress::total(pulse, tile_data_list.len());
     // Stream tiles: decode, color-convert directly to output, drop
     #[cfg(feature = "parallel")]
     {
@@ -1606,6 +1663,8 @@ pub(crate) fn try_decode_grid_streaming(
                     copy_h,
                     output_width,
                 );
+                pulse.advance(1);
+                check_stop(stop)?;
                 let _ = tile_idx; // suppress unused warning
             }
         }
@@ -1648,6 +1707,8 @@ pub(crate) fn try_decode_grid_streaming(
                 copy_h,
                 output_width,
             );
+            pulse.advance(1);
+            check_stop(stop)?;
         }
     }
 
@@ -1663,12 +1724,13 @@ pub(crate) fn try_decode_grid_streaming(
 pub(crate) fn try_decode_grid_to_sink(
     data: &[u8],
     limits: Option<&Limits>,
-    stop: &dyn Stop,
+    pulse: &dyn how_far::Pulse,
     layout: PixelLayout,
     sink: &mut dyn crate::RowSink,
     max_threads: Option<usize>,
     backends: &[crate::Backend],
 ) -> Result<Option<(u32, u32)>> {
+    let stop: &dyn Stop = pulse;
     let limits = limits.unwrap_or(&DEFAULT_LIMITS);
     // `backends` is only consumed by the sequential fallback path that is
     // cfg-gated to `not(feature = "parallel")`. Silence unused-var warning
@@ -1773,6 +1835,7 @@ pub(crate) fn try_decode_grid_to_sink(
 
     let bpp = layout.bytes_per_pixel();
 
+    crate::progress::total(pulse, output_height as usize);
     // Stream tile-rows: decode one row at a time, write to sink, drop
     for row in 0..rows {
         check_stop(stop)?;
@@ -1805,7 +1868,7 @@ pub(crate) fn try_decode_grid_to_sink(
             tile_data_list[row_start..row_end]
                 .iter()
                 .map(|tile_data| {
-                    crate::hevc::decode_with_config(tile_config, tile_data)
+                    crate::hevc::decode_with_config_stop(tile_config, tile_data, stop)
                         .map_err(crate::error::hevc_at)
                         .at()
                 })
@@ -1836,6 +1899,8 @@ pub(crate) fn try_decode_grid_to_sink(
                 output_width,
             );
         }
+        pulse.advance(u64::from(strip_h));
+        check_stop(stop)?;
     }
 
     Ok(Some((output_width, output_height)))
@@ -1981,8 +2046,8 @@ pub(crate) fn convert_tile_to_output(
 
 /// Decode an auxiliary alpha plane and return it sized to match the primary frame.
 ///
-/// Returns the alpha plane as a Vec<u16> with one value per cropped pixel,
-/// or None if decoding fails.
+/// Returns one sample per cropped pixel and the auxiliary sample depth.
+/// An unavailable alpha plane yields `None`; cancellation propagates.
 fn decode_alpha_plane(
     container: &heif::HeifContainer<'_>,
     alpha_id: u32,
@@ -1990,27 +2055,45 @@ fn decode_alpha_plane(
     limits: &Limits,
     stop: &dyn Stop,
     backends: &[crate::Backend],
-) -> Option<Vec<u16>> {
-    let alpha_item = container.get_item(alpha_id)?;
-    let alpha_data = container.get_item_data(alpha_id).ok()?;
+) -> Result<Option<(Vec<u16>, u8)>> {
+    let Some(alpha_item) = container.get_item(alpha_id) else {
+        return Ok(None);
+    };
+    let Some(alpha_data) = optional_unless_stopped(container.get_item_data(alpha_id))? else {
+        return Ok(None);
+    };
 
     // Check limits on alpha image dimensions before decoding
     if let Some((w, h)) = alpha_item.dimensions {
-        limits.check_dimensions(w, h).ok()?;
+        if limits.check_dimensions(w, h).is_err() {
+            return Ok(None);
+        }
         let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
-        limits.check_memory(estimated).ok()?;
+        if limits.check_memory(estimated).is_err() {
+            return Ok(None);
+        }
     }
 
-    check_stop(stop).ok()?;
+    check_stop(stop)?;
 
     // Multi-codec dispatch: try HEVC first, then AV1 (`decode_av1_alpha` is
     // `None` for a non-AV1 item, and always `None` without the `av1` feature).
     let alpha_frame = match alpha_item.hevc_config.as_ref() {
         Some(config) => {
             let (w, h) = alpha_item.dimensions.unwrap_or((0, 0));
-            crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop).ok()?
+            optional_unless_stopped(crate::backend::decode_one_tile(
+                backends,
+                config,
+                &alpha_data,
+                w,
+                h,
+                stop,
+            ))?
         }
         None => decode_av1_alpha(&alpha_item, &alpha_data, limits, stop)?,
+    };
+    let Some(alpha_frame) = alpha_frame else {
+        return Ok(None);
     };
 
     let primary_w = primary_frame.cropped_width();
@@ -2018,13 +2101,25 @@ fn decode_alpha_plane(
     let alpha_w = alpha_frame.cropped_width();
     let alpha_h = alpha_frame.cropped_height();
 
+    if primary_w == 0 || primary_h == 0 || alpha_w == 0 || alpha_h == 0 {
+        return Ok(None);
+    }
+
     // Use u64 arithmetic to avoid u32 overflow
-    let total_pixels = usize::try_from((primary_w as u64).checked_mul(primary_h as u64)?).ok()?;
-    // Full-image alpha plane, sized from the (untrusted) primary dimensions →
-    // default fallible. This fn returns Option, so an alloc failure maps to
-    // `None` (the same graceful give-up as the other `?`/`.ok()?` sites here).
-    let mut alpha_plane: Vec<u16> =
-        crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_pixels).ok()?;
+    let Some(total_pixels) = (primary_w as u64)
+        .checked_mul(primary_h as u64)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return Ok(None);
+    };
+    // Preserve best-effort handling of non-cancellation auxiliary failures.
+    // Cancellation returns its original typed error instead of absent alpha.
+    let Some(mut alpha_plane) = optional_unless_stopped(
+        crate::alloc_util::vec_with_capacity::<u16>(limits.alloc_pref, true, total_pixels),
+    )?
+    else {
+        return Ok(None);
+    };
 
     if alpha_w == primary_w && alpha_h == primary_h {
         // Same dimensions — direct copy of Y plane from cropped region.
@@ -2034,6 +2129,7 @@ fn decode_alpha_plane(
         let x_start = alpha_frame.crop_left;
         let stride = alpha_frame.width as usize;
         for y in 0..primary_h {
+            check_stop(stop)?;
             for x in 0..primary_w {
                 let src_idx =
                     (y_start as usize + y as usize) * stride + (x_start as usize + x as usize);
@@ -2043,6 +2139,7 @@ fn decode_alpha_plane(
     } else {
         // Different dimensions — bilinear resize
         for dy in 0..primary_h {
+            check_stop(stop)?;
             for dx in 0..primary_w {
                 let sx = (dx as f64) * (alpha_w as f64 - 1.0) / (primary_w as f64 - 1.0).max(1.0);
                 let sy = (dy as f64) * (alpha_h as f64 - 1.0) / (primary_h as f64 - 1.0).max(1.0);
@@ -2078,7 +2175,7 @@ fn decode_alpha_plane(
         }
     }
 
-    Some(alpha_plane)
+    Ok(Some((alpha_plane, alpha_frame.bit_depth)))
 }
 
 /// Decode the HDR gain map from a HEIC/HEIF file.
@@ -2090,11 +2187,34 @@ fn decode_alpha_plane(
 /// 2. **HEIF Amendment 1 `tmap`** (ISO 23008-12:2025) — `tmap` derived image
 ///    item whose payload is the ISO 21496-1 binary blob (AVIF tmap variant).
 ///    `dimg` references point at `[base_image, gain_map_image]`; the second
-///    reference is decoded as the grayscale gain map.
+///    reference is decoded as a numeric grayscale or RGB gain map.
 ///
-/// The Apple path is preferred when both are present.
+/// The ISO path is preferred when both are present.
 pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Result<HdrGainMap> {
-    let container = heif::parse(data, &Unstoppable)?;
+    decode_gain_map_observed(data, backends, &how_far::NoPulse)
+}
+
+pub(crate) fn decode_gain_map_observed(
+    data: &[u8],
+    backends: &[crate::Backend],
+    pulse: &dyn how_far::Pulse,
+) -> Result<HdrGainMap> {
+    let mut progress = crate::progress::Sequence::new(pulse, &["Gain map"]);
+    let result = progress.run(|pulse| {
+        crate::progress::total(pulse, 1);
+        let output = decode_gain_map_with_stop(data, backends, pulse)?;
+        pulse.advance(1);
+        Ok(output)
+    });
+    progress.complete(result)
+}
+
+pub(crate) fn decode_gain_map_with_stop(
+    data: &[u8],
+    backends: &[crate::Backend],
+    stop: &dyn Stop,
+) -> Result<HdrGainMap> {
+    let container = heif::parse(data, stop)?;
     let primary_item = container
         .primary_item()
         .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
@@ -2122,6 +2242,7 @@ pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Resul
             Some(iso_bytes),
             GainMapOrigin::HeifTmap,
             backends,
+            stop,
         );
     }
 
@@ -2144,6 +2265,7 @@ pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Resul
             None,
             GainMapOrigin::AppleAuxItem,
             backends,
+            stop,
         );
     }
 
@@ -2161,18 +2283,22 @@ pub(crate) fn find_tmap_gain_map(
     for tmap in container.items().filter(|i| i.item_type == ItemType::Tmap) {
         let refs = container.get_item_references(tmap.id, FourCC::DIMG);
         // Need at least two references (base + gain map); skip otherwise.
-        let &gainmap_id = refs.get(1)?;
+        let [base_id, gainmap_id, ..] = refs.as_slice() else {
+            continue;
+        };
+        if tmap.id != container.primary_item_id && *base_id != container.primary_item_id {
+            continue;
+        }
         let iso_bytes = container.get_item_data(tmap.id).ok()?.into_owned();
         if iso_bytes.is_empty() {
             continue;
         }
-        return Some((tmap.id, gainmap_id, iso_bytes));
+        return Some((tmap.id, *gainmap_id, iso_bytes));
     }
     None
 }
 
-/// Shared post-processing: decode the gain map HEVC item, take its Y plane,
-/// scale to 8-bit, and assemble the public [`HdrGainMap`].
+/// Decode the numeric gain image, preserving separate RGB samples for ISO items.
 fn decode_gainmap_image_item(
     container: &heif::HeifContainer<'_>,
     gainmap_item: &heif::Item,
@@ -2180,6 +2306,7 @@ fn decode_gainmap_image_item(
     iso21496: Option<Vec<u8>>,
     origin: GainMapOrigin,
     backends: &[crate::Backend],
+    stop: &dyn Stop,
 ) -> Result<HdrGainMap> {
     let counter = DerivedCounter::new(0);
     let frame = decode_item(
@@ -2187,13 +2314,47 @@ fn decode_gainmap_image_item(
         gainmap_item,
         DecodeBudget::root(&counter, backends),
         &Limits::default(),
-        &Unstoppable,
+        stop,
         None,
     )?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
     let bit_depth = frame.bit_depth;
+
+    let channels = if origin == GainMapOrigin::HeifTmap && frame.chroma_format != 0 {
+        3
+    } else {
+        1
+    };
+    if channels == 3 {
+        let data = if bit_depth == 8 {
+            frame.to_rgb().map_err(crate::error::at_core)?
+        } else {
+            let widened = frame.to_rgb16().map_err(crate::error::at_core)?;
+            let mut data = crate::alloc_util::vec_with_capacity(
+                crate::alloc_util::AllocPreference::CodecDefault,
+                true,
+                widened.len(),
+            )?;
+            data.extend(
+                widened
+                    .into_iter()
+                    .map(|v| ((u32::from(v) + 128) / 257) as u8),
+            );
+            data
+        };
+        return Ok(HdrGainMap {
+            data,
+            width,
+            height,
+            bit_depth,
+            channels,
+            xmp,
+            iso21496,
+            origin,
+        });
+    }
 
     let total_pixels = (width as usize)
         .checked_mul(height as usize)
@@ -2213,6 +2374,7 @@ fn decode_gainmap_image_item(
     )?;
 
     for y in 0..height {
+        check_stop(stop)?;
         for x in 0..width {
             let src_idx = ((y_start + y) * frame.width + (x_start + x)) as usize;
             let raw = frame.y_plane[src_idx] as u32;
@@ -2227,6 +2389,7 @@ fn decode_gainmap_image_item(
 
     Ok(HdrGainMap {
         data: grayscale,
+        channels,
         width,
         height,
         bit_depth,
@@ -2297,6 +2460,16 @@ fn apply_clean_aperture(frame: &mut crate::hevc::DecodedFrame, clap: &CleanApert
         .min(max_extra_vert);
     let extra_right = max_extra_horiz.saturating_sub(extra_left);
     let extra_bottom = max_extra_vert.saturating_sub(extra_top);
+
+    if let Some(alpha) = &mut frame.alpha_plane {
+        let w = (conf_width - max_extra_horiz) as usize;
+        let h = (conf_height - max_extra_vert) as usize;
+        for row in 0..h {
+            let src = (row + extra_top as usize) * conf_width as usize + extra_left as usize;
+            alpha.copy_within(src..src + w, row * w);
+        }
+        alpha.truncate(w * h);
+    }
 
     frame.crop_left += extra_left;
     frame.crop_right += extra_right;
@@ -2537,6 +2710,7 @@ pub(crate) fn decode_depth_with_options(
     let y_start = frame.crop_top;
     let x_start = frame.crop_left;
     for y in 0..height {
+        check_stop(stop)?;
         for x in 0..width {
             let src_idx = ((y_start + y) * frame.width + (x_start + x)) as usize;
             depth_data.push(frame.y_plane[src_idx]);
