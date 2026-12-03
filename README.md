@@ -357,6 +357,10 @@ to your own picture. The 48-tile photo is
 HEIC_BENCH_INPUTS=testdata/libheif-examples/example.heic:testdata/features/grid.heic \
 RAYON_NUM_THREADS=4 cargo bench --features backend-rust,parallel --bench rgb_decode
 ```
+On Linux with a HEVC-capable VA-API device, add `backend-vaapi` and
+set `HEIC_BENCH_VAAPI=1` to include hardware decode. The benchmark
+checks dimensions and exact RGB8 pixels before timing.
+
 <!-- crates.io:skip-end -->
 
 SIMD-accelerated on x86-64 (AVX2 for color conversion, IDCT 8/16/32, residual add, dequantize; SSE4.1 for IDST 4x4) and AArch64 (NEON for color conversion, IDCT 8/16/32, IDST 4x4). Scalar fallback when SIMD is unavailable.

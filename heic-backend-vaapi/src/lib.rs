@@ -13,8 +13,7 @@
 //! 2. `/dev/dri/renderD128..D191` opens (the calling user is in the
 //!    `render` group).
 //! 3. `vaGetDisplayDRM` + `vaInitialize` succeed against that node.
-//! 4. `vaQueryConfigProfiles` returns at least one of `VAProfileHEVCMain`
-//!    or `VAProfileHEVCMain10`.
+//! 4. The driver exposes a 4:2:0 decode format for HEVC Main or Main10.
 //!
 //! If any step fails, the parent's allowlist dispatcher falls through
 //! to the next backend.
@@ -45,22 +44,11 @@
 //! After that, `cargo run -p heic-backend-vaapi --example
 //! vaapi_probe` should print `is_available() = true` and exit 0.
 //!
-//! # Decode status
+//! # Hardware tests
 //!
-//! [`Self::decode_hevc`] is a stub. The full HEVC decode path
-//! (SPS/PPS → `VAPictureParameterBufferHEVC` (already in tree as
-//! `va_hevc::from_sps_pps`), slice control buffer, IQ matrix,
-//! `vaBeginPicture` / `vaRenderPicture` / `vaEndPicture` /
-//! `vaSyncSurface`, `vaDeriveImage` → planar `u16`) follows the
-//! Chromium `media/gpu/vaapi` reference. It needs a
-//! `VASliceParameterBufferHEVC` populator (~30 fields beyond what
-//! `va_hevc.rs` already has — `slice_data_byte_offset`, RefPicList
-//! indices, num_ref_idx_l0_active, weighted-pred tables, etc.)
-//! plus ~600 LOC of libloading-wrapped FFI for the actual
-//! `vaCreateBuffer` / `vaRenderPicture` / `vaSyncSurface` chain.
-//! That lives in a follow-up PR; the probe ships now so
-//! `recommended_backends()` can route to VA-API on Linux without
-//! waiting for the runtime.
+//! Run `bash scripts/test-vaapi.sh` from the repository root on a Linux
+//! host with a HEVC-capable render node. The gate exercises NV12 and P010
+//! readback, scaling lists, grid assembly, and streamed output.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
@@ -79,8 +67,7 @@ pub struct VaApiBackend {
 unsafe impl Send for VaApiBackend {}
 
 impl VaApiBackend {
-    /// Create a new VA-API backend. Probes and the eventual decoder
-    /// session are constructed lazily.
+    /// Create a new VA-API backend. Probes and decode sessions are constructed lazily.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -95,7 +82,13 @@ impl HevcBackend for VaApiBackend {
     fn is_available(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            probe::probe().unwrap_or(false)
+            use ffi::*;
+            self.cached.is_some()
+                || probe::Display::open(&[
+                    (VA_PROFILE_HEVC_MAIN, VA_RT_FORMAT_YUV420),
+                    (VA_PROFILE_HEVC_MAIN_10, VA_RT_FORMAT_YUV420_10),
+                ])
+                .is_some()
         }
         #[cfg(not(target_os = "linux"))]
         {

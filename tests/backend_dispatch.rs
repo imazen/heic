@@ -381,6 +381,78 @@ fn vaapi_decodes_example_on_hardware() {
     assert_eq!(output.data.len(), 1280 * 854 * 4);
 }
 
+/// Exercise Main10/P010 readback and compare samples at their native depth.
+#[cfg(all(
+    feature = "backend-rust",
+    feature = "backend-vaapi",
+    target_os = "linux"
+))]
+#[test]
+fn vaapi_main10_samples_match_rust() {
+    if std::env::var_os("HEIC_VAAPI_HW").is_none() {
+        return;
+    }
+    let data = include_bytes!("../testdata/features/bt2020pq.heic");
+    let decode = |backend| {
+        DecoderConfig::new()
+            .with_backend(backend)
+            .decode_to_frame(data)
+    };
+    let reference = decode(Backend::Rust).expect("Main10 Rust decode");
+    let hardware = decode(Backend::Vaapi).expect("Main10 VA-API decode");
+    assert_eq!(
+        (hardware.cropped_width(), hardware.cropped_height()),
+        (48, 48)
+    );
+    assert_eq!(hardware.bit_depth, 10);
+    assert_eq!(hardware.chroma_format, 1);
+    assert_eq!(hardware.to_rgb16().unwrap(), reference.to_rgb16().unwrap());
+}
+
+/// All native grid entry points must produce the same pixels.
+#[cfg(all(
+    feature = "backend-rust",
+    feature = "backend-vaapi",
+    target_os = "linux"
+))]
+#[test]
+fn vaapi_grid_streaming_matches_full_decode() {
+    if std::env::var_os("HEIC_VAAPI_HW").is_none() {
+        return;
+    }
+    let data = read_example();
+    let config = DecoderConfig::new().with_backend(Backend::Vaapi);
+    let reference = DecoderConfig::new()
+        .with_backend(Backend::Rust)
+        .decode(&data, PixelLayout::Rgba8)
+        .expect("Rust reference");
+    let mut pixels = vec![0; reference.data.len()];
+    let dimensions = config
+        .decode_request(&data)
+        .with_output_layout(PixelLayout::Rgba8)
+        .decode_into(&mut pixels)
+        .expect("VA-API decode into caller buffer");
+    assert_eq!(dimensions, (reference.width, reference.height));
+    assert_eq!(pixels, reference.data);
+
+    struct StripSink(Vec<u8>);
+    impl heic::RowSink for StripSink {
+        fn demand(&mut self, _y: u32, _height: u32, min_bytes: usize) -> &mut [u8] {
+            let start = self.0.len();
+            self.0.resize(start + min_bytes, 0);
+            &mut self.0[start..]
+        }
+    }
+    let mut sink = StripSink(Vec::new());
+    let dimensions = config
+        .decode_request(&data)
+        .with_output_layout(PixelLayout::Rgba8)
+        .decode_rows(&mut sink)
+        .expect("VA-API decode rows");
+    assert_eq!(dimensions, (reference.width, reference.height));
+    assert_eq!(sink.0, reference.data);
+}
+
 /// VA-API vs Rust corpus diff via zensim-regress on the synthetic sub-corpus.
 /// Same rationale as the D3D11VA gate: synth files exercise the full VA-API
 /// decode path (surface alloc, slice submission, NV12 readback, color
@@ -412,7 +484,9 @@ fn vaapi_vs_rust_corpus_diff() {
         "VA-API↔Rust zensim diff: {}/{} matched",
         report.matched, report.total
     );
+    assert_eq!(report.total, 6, "complete bundled VA-API corpus");
     report.assert_clean("VA-API↔Rust corpus");
+    assert_eq!(report.matched, report.total);
 }
 
 /// "Kitchen sink" extended-corpus exerciser for all native backends.

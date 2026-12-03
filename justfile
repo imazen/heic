@@ -20,6 +20,10 @@ test-parallel:
 test-win:
     cargo test --test backend_dispatch windows_backends_via_host -- --nocapture
 
+# Run the forced VA-API runtime and pixel tests on a Linux GPU.
+test-vaapi:
+    bash scripts/test-vaapi.sh
+
 # Check all feature permutations
 feature-check:
     cargo check

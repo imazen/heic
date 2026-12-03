@@ -6,6 +6,11 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Restore Linux VA-API HEVC decode by retaining the render node, using the
+  libva slice buffer types, and submitting scaling matrices in raster order.
+  The hardware gate checks Main and Main10 output. HEIC grids honor the
+  backend allowlist and reuse VA-API sessions across compatible tiles.
+
 - Add optional borrowed Pulse observation to native decode requests. Shared
   decoder jobs and pull sessions retain their progress and cancellation controls.
 

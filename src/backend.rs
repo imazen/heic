@@ -279,117 +279,174 @@ pub(crate) fn decode_one_tile(
     height: u32,
     stop: &dyn Stop,
 ) -> Result<DecodedFrame> {
-    if backends.is_empty() {
-        return Err(at!(HeicError::NoBackendSelected));
+    TileDecoder::new(backends).decode(config, image_data, width, height, stop)
+}
+
+/// Retain native decode sessions across the tiles of one grid.
+pub(crate) struct TileDecoder<'a> {
+    backends: &'a [Backend],
+    instances: Vec<Option<Box<dyn HevcBackend>>>,
+}
+
+impl<'a> TileDecoder<'a> {
+    pub(crate) fn new(backends: &'a [Backend]) -> Self {
+        Self {
+            backends,
+            instances: Vec::new(),
+        }
     }
 
-    // Fast path: single-Rust-backend selection skips the trait dispatch +
-    // HvccParams construction entirely.
-    #[cfg(feature = "backend-rust")]
-    if backends.len() == 1 && backends[0] == Backend::Rust {
-        // Convert the located decoder error to `At<HeicError>` at this
-        // boundary, appending this frame (`.at()`) so the trace reads
-        // decoder-origin → here → caller (#25).
-        let _ = (width, height);
-        return crate::hevc::decode_with_config_stop(config, image_data, stop)
-            .map_err(crate::error::hevc_at)
-            .at();
-    }
-
-    // Slow path: build the HvccParams view once and walk the allowlist.
-    // Parse the first SPS NAL we find to extract VUI color metadata +
-    // bitstream-coded dimensions + conformance-window crop offsets.
-    // Without coded dims / crop, native backends produce visibly
-    // wrong output for files whose SPS encodes a larger frame than the
-    // HEIF `ispe` visible region (the `example.heic` case: ispe
-    // 1280×854, SPS pic_height 858 with crop_top=4).
-    let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
-    let sps_meta = extract_sps_metadata(config);
-    // Default `coded_*` to the visible size when there's no SPS info —
-    // backends that don't know any better will produce output at the
-    // visible size (which is correct for already-cropped bitstreams).
-    let coded_width = sps_meta.coded_width.max(width);
-    let coded_height = sps_meta.coded_height.max(height);
-    let params = HvccParams {
-        width,
-        height,
-        coded_width,
-        coded_height,
-        crop_left: sps_meta.crop_left,
-        crop_right: sps_meta.crop_right,
-        crop_top: sps_meta.crop_top,
-        crop_bottom: sps_meta.crop_bottom,
-        nal_units: &nal_refs,
-        length_size: config.length_size_minus_one + 1,
-        bit_depth_luma: config.bit_depth_luma_minus8 + 8,
-        bit_depth_chroma: config.bit_depth_chroma_minus8 + 8,
-        chroma_format_idc: config.chroma_format,
-        full_range: sps_meta.full_range,
-        matrix_coeffs: sps_meta.matrix_coeffs,
-        color_primaries: sps_meta.color_primaries,
-        transfer_characteristics: sps_meta.transfer_characteristics,
-        sps: sps_meta.parsed.as_ref(),
-        pps: sps_meta.parsed_pps.as_ref(),
-    };
-
-    let mut last_err: Option<String> = None;
-    // Set only when a backend was available and its `decode_hevc` call
-    // itself rejected the bitstream (`BackendError::Decode`) — as opposed to
-    // reporting itself unavailable (`is_available() == false`, or
-    // `BackendError::Unavailable` returned from `decode_hevc` — a runtime-
-    // only unavailability discoverable only at call time, e.g. "no HEVC
-    // decoder registered for this profile on this install", distinct from
-    // the coarse compile-time `is_available()` check). This is the
-    // structured signal `HeicError::AllBackendsFailed::rejected_bitstream`
-    // carries: "no backend could even be tried" (env/deployment gap) vs
-    // "every available backend rejected this specific input" (image fault).
-    let mut rejected_bitstream = false;
-    for &b in backends {
+    #[cfg(feature = "parallel")]
+    pub(crate) fn uses_rust(&self) -> bool {
         #[cfg(feature = "backend-rust")]
-        if b == Backend::Rust {
-            // Fast path even when Rust is mid-allowlist — bypass trait.
+        if self.backends.first() == Some(&Backend::Rust) {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        config: &HevcDecoderConfig,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        stop: &dyn Stop,
+    ) -> Result<DecodedFrame> {
+        let backends = self.backends;
+        if backends.is_empty() {
+            return Err(at!(HeicError::NoBackendSelected));
+        }
+
+        // Fast path: single-Rust-backend selection skips the trait dispatch +
+        // HvccParams construction entirely.
+        #[cfg(feature = "backend-rust")]
+        if backends.len() == 1 && backends[0] == Backend::Rust {
+            // Convert the located decoder error to `At<HeicError>` at this
+            // boundary, appending this frame (`.at()`) so the trace reads
+            // decoder-origin → here → caller (#25).
+            let _ = (width, height);
             return crate::hevc::decode_with_config_stop(config, image_data, stop)
                 .map_err(crate::error::hevc_at)
                 .at();
         }
-        let mut inst = b.instance();
-        if !inst.is_available() {
-            last_err = Some(truncate_backend_msg(&format!(
-                "{}: backend reported unavailable",
-                b.name()
-            )));
-            continue;
+
+        // Slow path: build the HvccParams view once and walk the allowlist.
+        // Parse the first SPS NAL we find to extract VUI color metadata +
+        // bitstream-coded dimensions + conformance-window crop offsets.
+        // Without coded dims / crop, native backends produce visibly
+        // wrong output for files whose SPS encodes a larger frame than the
+        // HEIF `ispe` visible region (the `example.heic` case: ispe
+        // 1280×854, SPS pic_height 858 with crop_top=4).
+        let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
+        let sps_meta = extract_sps_metadata(config);
+        // Default `coded_*` to the visible size when there's no SPS info —
+        // backends that don't know any better will produce output at the
+        // visible size (which is correct for already-cropped bitstreams).
+        let coded_width = sps_meta.coded_width.max(width);
+        let coded_height = sps_meta.coded_height.max(height);
+        let params = HvccParams {
+            width,
+            height,
+            coded_width,
+            coded_height,
+            crop_left: sps_meta.crop_left,
+            crop_right: sps_meta.crop_right,
+            crop_top: sps_meta.crop_top,
+            crop_bottom: sps_meta.crop_bottom,
+            nal_units: &nal_refs,
+            length_size: config.length_size_minus_one + 1,
+            bit_depth_luma: config.bit_depth_luma_minus8 + 8,
+            bit_depth_chroma: config.bit_depth_chroma_minus8 + 8,
+            chroma_format_idc: config.chroma_format,
+            full_range: sps_meta.full_range,
+            matrix_coeffs: sps_meta.matrix_coeffs,
+            color_primaries: sps_meta.color_primaries,
+            transfer_characteristics: sps_meta.transfer_characteristics,
+            sps: sps_meta.parsed.as_ref(),
+            pps: sps_meta.parsed_pps.as_ref(),
+        };
+
+        let mut last_err: Option<String> = None;
+        // Set only when a backend was available and its `decode_hevc` call
+        // itself rejected the bitstream (`BackendError::Decode`) — as opposed to
+        // reporting itself unavailable (`is_available() == false`, or
+        // `BackendError::Unavailable` returned from `decode_hevc` — a runtime-
+        // only unavailability discoverable only at call time, e.g. "no HEVC
+        // decoder registered for this profile on this install", distinct from
+        // the coarse compile-time `is_available()` check). This is the
+        // structured signal `HeicError::AllBackendsFailed::rejected_bitstream`
+        // carries: "no backend could even be tried" (env/deployment gap) vs
+        // "every available backend rejected this specific input" (image fault).
+        let mut rejected_bitstream = false;
+        if self.instances.is_empty() {
+            self.instances.resize_with(backends.len(), || None);
         }
-        match inst.decode_hevc(&params, image_data, stop) {
-            Ok(frame) => return Ok(frame),
-            Err(BackendError::LimitsExceeded(m)) => {
-                return Err(at!(HeicError::LimitExceeded(m)));
+        for (&b, instance) in backends.iter().zip(&mut self.instances) {
+            #[cfg(feature = "backend-rust")]
+            if b == Backend::Rust {
+                // Fast path even when Rust is mid-allowlist — bypass trait.
+                return crate::hevc::decode_with_config_stop(config, image_data, stop)
+                    .map_err(crate::error::hevc_at)
+                    .at();
             }
-            Err(BackendError::Cancelled) => {
-                return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+            // VA-API opens the requested profile during its first decode
+            // and accepts successive independent pictures in that session.
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            let reuse_session = b == Backend::Vaapi;
+            #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
+            let reuse_session = false;
+            let mut fresh_instance = None;
+            let instance = if reuse_session {
+                instance
+            } else {
+                &mut fresh_instance
+            };
+            let inst = instance.get_or_insert_with(|| b.instance());
+            if !reuse_session && !inst.is_available() {
+                *instance = None;
+                last_err = Some(truncate_backend_msg(&format!(
+                    "{}: backend reported unavailable",
+                    b.name()
+                )));
+                continue;
             }
-            Err(BackendError::Unavailable(m)) => {
-                last_err = Some(truncate_backend_msg(&format!("{}: {m}", b.name())));
+            let result = inst.decode_hevc(&params, image_data, stop);
+            if result.is_err() {
+                // A failed native submission can invalidate its session.
+                *instance = None;
             }
-            Err(BackendError::Decode(m)) => {
-                last_err = Some(truncate_backend_msg(&format!("{}: {m}", b.name())));
-                rejected_bitstream = true;
-            }
-            // BackendError is #[non_exhaustive]; new variants without a
-            // specific mapping fall through to the "try next backend" path.
-            // Unclear whether an unrecognized future variant reflects an
-            // attempted-and-rejected decode or an unavailability — leave
-            // `rejected_bitstream` unset (conservative: don't confidently
-            // claim an image-bytes fault without evidence).
-            Err(other) => {
-                last_err = Some(truncate_backend_msg(&format!("{}: {other}", b.name())));
+            match result {
+                Ok(frame) => return Ok(frame),
+                Err(BackendError::LimitsExceeded(m)) => {
+                    return Err(at!(HeicError::LimitExceeded(m)));
+                }
+                Err(BackendError::Cancelled) => {
+                    return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                }
+                Err(BackendError::Unavailable(m)) => {
+                    last_err = Some(truncate_backend_msg(&format!("{}: {m}", b.name())));
+                }
+                Err(BackendError::Decode(m)) => {
+                    last_err = Some(truncate_backend_msg(&format!("{}: {m}", b.name())));
+                    rejected_bitstream = true;
+                }
+                // BackendError is #[non_exhaustive]; new variants without a
+                // specific mapping fall through to the "try next backend" path.
+                // Unclear whether an unrecognized future variant reflects an
+                // attempted-and-rejected decode or an unavailability — leave
+                // `rejected_bitstream` unset (conservative: don't confidently
+                // claim an image-bytes fault without evidence).
+                Err(other) => {
+                    last_err = Some(truncate_backend_msg(&format!("{}: {other}", b.name())));
+                }
             }
         }
+        Err(at!(HeicError::AllBackendsFailed {
+            detail: last_err.unwrap_or_else(|| "no backends were available".into()),
+            rejected_bitstream,
+        }))
     }
-    Err(at!(HeicError::AllBackendsFailed {
-        detail: last_err.unwrap_or_else(|| "no backends were available".into()),
-        rejected_bitstream,
-    }))
 }
 
 /// Cap per-backend error message length so a misbehaving FFI string

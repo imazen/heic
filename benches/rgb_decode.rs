@@ -31,6 +31,24 @@ fn bench_rgb(suite: &mut Suite) {
             (parallel.width, parallel.height)
         );
         assert_eq!(serial.data, parallel.data);
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        let native = if std::env::var_os("HEIC_BENCH_VAAPI").is_some() {
+            let native = DecoderConfig::new().with_backend(Backend::Vaapi);
+            let hardware = native
+                .decode(&data, PixelLayout::Rgb8)
+                .expect("VA-API RGB8 decode");
+            assert_eq!(
+                (serial.width, serial.height),
+                (hardware.width, hardware.height)
+            );
+            assert!(
+                serial.data == hardware.data,
+                "VA-API differs from Rust RGB8"
+            );
+            Some(native)
+        } else {
+            None
+        };
         let pixels = u64::from(serial.width) * u64::from(serial.height);
         let name = path.file_name().unwrap().to_string_lossy();
         eprintln!(
@@ -40,6 +58,16 @@ fn bench_rgb(suite: &mut Suite) {
         suite.compare(format!("rgb8/{name}"), move |g| {
             g.throughput(Throughput::Elements(pixels));
             let data: std::sync::Arc<[u8]> = data.into();
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            if let Some(native) = native {
+                let data = data.clone();
+                g.bench("vaapi", move |b| {
+                    let data = data.clone();
+                    let native = native.clone();
+                    b.with_input(|| ())
+                        .run(move |_| native.decode(&data, PixelLayout::Rgb8).unwrap());
+                });
+            }
             for (name, threads) in [("one-thread", Some(1)), ("rayon", None)] {
                 let data = data.clone();
                 let decoder = decoder.clone();
