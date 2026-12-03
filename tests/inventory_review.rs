@@ -37,7 +37,12 @@ fn pixels(cfg: HeicDecoderConfig, data: &[u8]) -> Result<Vec<u8>, String> {
     cfg.job()
         .decoder(Cow::Borrowed(data), &[])
         .and_then(|d| d.decode())
-        .map(|o| o.pixels().contiguous_bytes().to_vec())
+        .map(|o| {
+            o.pixels()
+                .as_contiguous_bytes()
+                .expect("packed pixels")
+                .to_vec()
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -812,7 +817,9 @@ fn many_extents_outside_mdat_return_promptly() {
     let t = std::time::Instant::now();
     let r = HeicDecoderConfig::new()
         .job()
-        .with_stop(zencodec::StopToken::new(Flag(flag)))
+        .with_pulse(how_far::SharedPulse::new(how_far::StopOnly::new(Flag(
+            flag,
+        ))))
         .inventory(&data);
     let el = t.elapsed();
     eprintln!(
@@ -933,7 +940,7 @@ fn infe_content_type_without_nul_is_not_consumed() {
 fn reconstruct_plus_extract_attaches_gain_map_xmp() {
     let data = fixture("apple-hdr/hdr-sample.heic");
     let cfg = HeicDecoderConfig::new().with_extract_gain_map(true);
-    let render = zencodec::GainMapRender::ReconstructHdr {
+    let render = zencodec::decode::GainMapRender::ReconstructHdr {
         target_headroom: None,
     };
     let out = cfg
@@ -981,18 +988,23 @@ fn policy_stripped_exif_still_feeds_gain_map_params() {
     let policy = zencodec::decode::DecodePolicy::none().with_allow_exif(false);
     let info = HeicDecoderConfig::new()
         .job()
-        .with_policy(policy)
+        .try_with_policy(policy)
+        .unwrap()
         .probe_full(&data)
         .unwrap();
     assert!(info.embedded_metadata.exif.is_none());
     assert!(
-        matches!(info.gain_map, zencodec::GainMapPresence::Available(_)),
+        matches!(
+            info.gain_map,
+            zencodec::gainmap::GainMapPresence::Available(_)
+        ),
         "gain map params reported: {:?}",
         info.gain_map
     );
     let inv = HeicDecoderConfig::new()
         .job()
-        .with_policy(policy)
+        .try_with_policy(policy)
+        .unwrap()
         .inventory(&data)
         .unwrap();
     let exif = inv
@@ -1240,17 +1252,18 @@ fn sample_entry_colr_is_the_reported_colour() {
 /// `tail` after the ISO 21496-1 payload.
 fn tmap_file(tail: &[u8]) -> Vec<u8> {
     let (hvcc, ispe, sample, _) = single_parts();
-    let mut params = zencodec::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 2.0;
     for ch in &mut params.channels {
         ch.max = 2.0;
     }
-    let iso = zencodec::gainmap::serialize_iso21496_fmt(
+    let iso = zenmeta::gainmap::serialize_iso21496_fmt(
         &params,
-        zencodec::gainmap::Iso21496Format::AvifTmap,
-    );
+        zenmeta::gainmap::Iso21496Format::AvifTmap,
+    )
+    .unwrap();
     assert!(
-        zencodec::gainmap::parse_iso21496_fmt(&iso, zencodec::gainmap::Iso21496Format::AvifTmap)
+        zenmeta::gainmap::parse_iso21496_fmt(&iso, zenmeta::gainmap::Iso21496Format::AvifTmap)
             .is_ok()
     );
     let tmap = [iso.as_slice(), tail].concat();
@@ -1341,7 +1354,10 @@ fn tmap_tail_reaches_the_caller_only_when_attached() {
     assert_unconsumed(&plain, r.clone(), "tmap tail, gain map only described");
     let info = HeicDecoderConfig::new().job().probe_full(&data).unwrap();
     assert!(
-        matches!(info.gain_map, zencodec::GainMapPresence::Available(_)),
+        matches!(
+            info.gain_map,
+            zencodec::gainmap::GainMapPresence::Available(_)
+        ),
         "{:?}",
         info.gain_map
     );

@@ -905,8 +905,9 @@ impl<'a> SliceContext<'a> {
             // hoisted out of `decode_ctu`'s per-sample work; one masked compare
             // per CTU is negligible against a CTU's decode cost. Mirrors the
             // slice-entry check in `mod::decode_with_config_stop`.
-            if ctu_count.is_multiple_of(STOP_CHECK_CTU_INTERVAL) && stop.should_stop() {
-                return Err(at!(HevcError::Cancelled(enough::StopReason::Cancelled)));
+            if ctu_count.is_multiple_of(STOP_CHECK_CTU_INTERVAL) {
+                stop.check()
+                    .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
             }
 
             // Bail out of a truncated/over-declaring slice. A conformant slice
@@ -2261,6 +2262,10 @@ impl<'a> SliceContext<'a> {
             self.decode_quantization_parameters(x0, y0, cu_x, cu_y);
             // Store QPY in the QP map for neighbor lookups
             self.store_qpy(cu_x, cu_y, cu_log2, self.current_qpy);
+            // Earlier zero-residual TUs in this CU were visited before the
+            // first coded cu_qp_delta. Their deblocking map must receive the
+            // CU's final QPY too (H.265 8.6.1), not retain its predictor.
+            frame.store_block_qp(cu_x, cu_y, 1u32 << cu_log2, self.current_qpy as i8);
         }
 
         // Mark TU boundary and store QP for deblocking

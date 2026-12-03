@@ -1,0 +1,31 @@
+[package]
+name = "heic-pulse-contract-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["backend-rust", "zencodec"]
+backend-rust = ["heic/backend-rust"]
+zencodec = ["heic/zencodec"]
+
+[dependencies]
+heic = { path = "../..", default-features = false }
+enough = "0.4.4"
+how-far = { version = "0.1.0", default-features = false }
+how-far-along = "0.1.0"
+zencodec = "0.3.0"
+zenpixels = { version = "0.5.0", default-features = false }
+
+[[test]]
+name = "native_pulse"
+path = "../../tests/pulse_progress.rs"
+
+[patch.crates-io]
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "7ad382093408c9d5f137cd4f61cc780d0a2f4500" }

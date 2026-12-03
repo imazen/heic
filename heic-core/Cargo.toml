@@ -13,6 +13,8 @@ categories = ["multimedia::images"]
 default = []
 std = ["archmage/std"]
 fallible-alloc = []
+# Borrow decoded frames as zenpixels planes (`DecodedFrame::planes`).
+zenpixels = ["dep:zenpixels"]
 
 [dependencies]
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
@@ -21,6 +23,7 @@ whereat = { workspace = true }
 archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
 magetypes = { version = "0.9.33", default-features = false }
 safe_unaligned_simd = "0.2.5"
+zenpixels = { version = "0.5.0", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
