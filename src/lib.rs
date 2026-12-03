@@ -927,7 +927,7 @@ pub enum GainMapOrigin {
 /// Legacy Apple maps carry one sample per pixel and use MakerNote headroom.
 /// ISO 21496-1 maps may carry three samples per pixel and an independent
 /// number of parameter records. Parse the raw ISO payload with
-/// `zencodec::gainmap::parse_iso21496_fmt` and `Iso21496Format::AvifTmap`.
+/// `zenmeta::gainmap::parse_iso21496_fmt` and `Iso21496Format::AvifTmap`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HdrGainMap {
@@ -1165,7 +1165,7 @@ impl DecoderConfig {
     ///   legacy curve. [`HdrGainMap::xmp`] carries any auxiliary XMP packet.
     /// - [`HdrGainMap::iso21496`] — raw ISO 21496-1 binary metadata from a
     ///   HEIF Amendment 1 `tmap` derived item. Parse with e.g.
-    ///   `zencodec::gainmap::parse_iso21496_fmt(..., Iso21496Format::AvifTmap)`.
+    ///   `zenmeta::gainmap::parse_iso21496_fmt(..., Iso21496Format::AvifTmap)`.
     ///   `None` for the Apple aux-item path.
     ///
     /// # Errors

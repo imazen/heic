@@ -63,9 +63,9 @@ fn main() {
         .expect("EXIF present");
     let info = parse_exif_for_apple_hdr(&exif).expect("Apple HDR maker tags");
     let params = from_apple_headroom(&info).expect("headroom params");
-    let stops = params.alternate_hdr_headroom;
+    let stops = params.alternate_hdr_headroom().to_f64();
     let boost_v2 = 2.0f32.powf(stops as f32);
-    let boost_adapter_route = params.linear_alternate_headroom() as f32;
+    let boost_adapter_route = ultrahdr_core::full_reconstruction_boost(&params);
     println!("stops (f64 log2): {stops:?}  bits={:016x}", stops.to_bits());
     println!(
         "boost  powf(2, stops as f32) = {boost_v2:?} bits={:08x}",
@@ -117,7 +117,7 @@ fn main() {
     let out = heic::HeicDecoderConfig::new()
         .job()
         .with_orientation(zencodec::OrientationHint::Correct)
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(data.as_slice().into(), &[])
@@ -128,7 +128,7 @@ fn main() {
         "adapter out: {}x{} {:?}",
         out.pixels().width(),
         out.pixels().height(),
-        out.pixels().format().layout
+        out.pixels().format().layout()
     );
 
     let adapter_bytes = out

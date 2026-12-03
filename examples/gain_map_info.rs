@@ -42,9 +42,9 @@ fn main() {
                     gm.iso21496.as_ref().map_or(0, |x| x.len()),
                 );
                 if let Some(iso) = &gm.iso21496 {
-                    match zencodec::gainmap::parse_iso21496_fmt(
+                    match zenmeta::gainmap::parse_iso21496_fmt(
                         iso,
-                        zencodec::gainmap::Iso21496Format::AvifTmap,
+                        zenmeta::gainmap::Iso21496Format::AvifTmap,
                     ) {
                         Ok(p) => println!(
                             "  iso: base_hr={:.4} alt_hr={:.4} ch0[min={:.4} max={:.4} gamma={:.4}] use_base_cs={} dir={:?}",
@@ -54,7 +54,7 @@ fn main() {
                             p.channels[0].max,
                             p.channels[0].gamma,
                             p.use_base_color_space,
-                            p.direction(),
+                            p.to_metadata().ok().and_then(|meta| meta.direction()),
                         ),
                         Err(e) => println!("  iso parse FAILED: {e:?}"),
                     }
@@ -74,7 +74,7 @@ fn reconstruct_hdr(data: &[u8]) {
     use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
     let result = heic::HeicDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(std::borrow::Cow::Borrowed(data), &[])
@@ -82,7 +82,7 @@ fn reconstruct_hdr(data: &[u8]) {
     match result {
         Ok(out) => {
             let desc = out.pixel_format();
-            let transfer = match &desc.color {
+            let transfer = match &desc.color() {
                 zenpixels::ColorSpace::Rgb { transfer, .. } => *transfer,
                 _ => zenpixels::Transfer::Unknown,
             };
@@ -100,7 +100,7 @@ fn reconstruct_hdr(data: &[u8]) {
                 "  reconstruct: {}x{} {:?}/{:?} max_linear={max:.3} cll={:?}",
                 out.width(),
                 out.height(),
-                desc.layout.sample,
+                desc.layout().sample(),
                 transfer,
                 cll.map(|c| c.max_content_light_level),
             );

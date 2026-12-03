@@ -1778,9 +1778,9 @@ impl Model {
             let tmap = crate::decode::find_tmap_gain_map(c);
             let gm_dims = |id: u32| c.get_item(id).and_then(|i| i.dimensions).is_some();
             let iso_ok = tmap.as_ref().is_some_and(|(_, _, iso)| {
-                zencodec::gainmap::parse_iso21496_fmt(
+                zenmeta::gainmap::parse_iso21496_metadata(
                     iso,
-                    zencodec::gainmap::Iso21496Format::AvifTmap,
+                    zenmeta::gainmap::Iso21496Format::AvifTmap,
                 )
                 .is_ok()
             });

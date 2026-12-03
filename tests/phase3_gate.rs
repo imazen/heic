@@ -5,10 +5,11 @@ mod fixtures;
 use fixtures::*;
 
 use heic::{DecoderConfig, HeicDecoderConfig};
+use zencodec::decode::GainMapRender;
 use zencodec::decode::{
     Decode, DecodeJob, DecodeOutput, DecodeRowSink, DecoderConfig as _, RowStrip, SinkError,
 };
-use zencodec::{CodecErrorExt, GainMapRender, OrientationHint};
+use zencodec::{CodecErrorExt, OrientationHint};
 use zenpixels::{
     Cicp, ColorSpace, DiffuseWhite, Orientation, PixelFormat, PixelViewMut, Primaries, SampleType,
     SignalRange, Transfer,
@@ -149,7 +150,7 @@ fn mixed_depth_alpha_has_its_own_exact_grid() {
     }
     let out = decode(&data, OrientationHint::Preserve, GainMapRender::BaseOnly);
     assert_eq!(words(&out), wide);
-    let depth = out.pixels().facts().depth.unwrap();
+    let depth = out.pixels().attached_claims().depth.unwrap();
     assert_eq!((depth.color_bits(), depth.alpha_bits()), (12, 8));
 }
 
@@ -163,7 +164,7 @@ struct PaddedSink {
 
 impl DecodeRowSink for PaddedSink {
     fn begin(&mut self, w: u32, h: u32, spec: PixelFormat) -> Result<(), SinkError> {
-        assert_eq!(spec.layout, zenpixels::SampleLayout::RGBA8);
+        assert_eq!(spec.layout(), zenpixels::SampleLayout::RGBA8);
         self.stride = w as usize * 4 + 7;
         self.data = vec![0xcd; self.stride * h as usize];
         self.width = w;
@@ -176,7 +177,7 @@ impl DecodeRowSink for PaddedSink {
     fn provide_next_buffer(
         &mut self,
         strip: RowStrip,
-        format: PixelFormat,
+        format: &PixelFormat,
     ) -> Result<PixelViewMut<'_>, SinkError> {
         assert!(strip.height <= 3);
         let bytes = &mut self.data
@@ -186,7 +187,7 @@ impl DecodeRowSink for PaddedSink {
             strip.width,
             strip.height,
             self.stride,
-            zenpixels::FormatCow::from_owned(format),
+            zenpixels::FormatCow::from_owned(format.clone()),
         )
         .unwrap())
     }
@@ -289,17 +290,20 @@ fn hdr_base_retains_pq_precision_and_refuses_lower_rendition_before_sink() {
             },
         );
         assert!(matches!(
-            same.pixel_format().color,
+            same.pixel_format().color(),
             ColorSpace::Rgb {
                 primaries: Primaries::Bt2020,
                 transfer: Transfer::Pq,
                 ..
             }
         ));
-        assert_eq!(same.pixel_format().layout.sample, SampleType::U16);
+        assert_eq!(same.pixel_format().layout().sample(), SampleType::U16);
         assert_eq!(same.pixel_format(), base.pixel_format());
         assert_eq!(words(&same), words(&base));
-        assert_eq!(same.pixels().facts(), base.pixels().facts());
+        assert_eq!(
+            same.pixels().attached_claims(),
+            base.pixels().attached_claims()
+        );
         assert_eq!(same.pixels().hdr(), base.pixels().hdr());
         assert_eq!(
             same.pixels()
@@ -348,12 +352,12 @@ fn iso_gain_sample_arity_is_independent_of_exact_parameter_arity() {
                 assert_eq!(actual.row(y), expected);
             }
             let p = &map.metadata.params;
-            assert_eq!(p.iso_channel_count(), Some(if multi { 3 } else { 1 }));
+            assert_eq!(p.channels().is_multichannel(), multi);
             assert_eq!(
                 map.metadata.alternate_cicp,
                 Some(Cicp::new(9, 16, 9, false))
             );
-            let exact = p.exact_metadata().unwrap();
+            let exact = p;
             assert_eq!(exact.channel(0).max_gain_stops().numerator, 2);
             assert_eq!(exact.channel(0).max_gain_stops().denominator.get(), 2);
             assert_eq!(
@@ -366,9 +370,9 @@ fn iso_gain_sample_arity_is_independent_of_exact_parameter_arity() {
                 &iso(multi, true, false)
             );
             assert_eq!(
-                zencodec::gainmap::serialize_iso21496_fmt(
+                zenmeta::gainmap::serialize_iso21496_metadata(
                     p,
-                    zencodec::gainmap::Iso21496Format::AvifTmap
+                    zenmeta::gainmap::Iso21496Format::AvifTmap
                 )
                 .unwrap(),
                 iso(multi, true, false)
@@ -381,14 +385,17 @@ fn iso_gain_sample_arity_is_independent_of_exact_parameter_arity() {
                 },
             );
             assert!(matches!(
-                out.pixel_format().color,
+                out.pixel_format().color(),
                 ColorSpace::Rgb {
                     primaries: Primaries::Bt2020,
                     transfer: Transfer::Linear,
                     ..
                 }
             ));
-            assert_eq!(out.pixel_format().color.white(), Some(DiffuseWhite::BT2408));
+            assert_eq!(
+                out.pixel_format().color().diffuse_white(),
+                Some(DiffuseWhite::BT2408)
+            );
         }
     }
     let missing = tmap_case(true, true, true, false, false);
@@ -496,9 +503,9 @@ fn restricted_icc_recognizes_rgb_gray_and_separate_negative_cases() {
         assert_eq!(
             info.source_color.color_authority,
             if present {
-                zencodec::ColorAuthority::Icc
+                zencodec::decode::ColorAuthority::Icc
             } else {
-                zencodec::ColorAuthority::Cicp
+                zencodec::decode::ColorAuthority::Cicp
             }
         );
         if present && gray {
@@ -509,17 +516,17 @@ fn restricted_icc_recognizes_rgb_gray_and_separate_negative_cases() {
             )
             .unwrap();
             assert!(
-                matches!(spec.color, ColorSpace::Icc { color_channels: 1, profile, .. } if *profile == icc)
+                matches!(spec.color(), ColorSpace::Icc { color_channels: 1, profile, .. } if profile.as_ref() == icc.as_slice())
             );
         } else {
             let out = decode(&data, OrientationHint::Preserve, GainMapRender::BaseOnly);
             if present {
                 assert!(
-                    matches!(out.pixel_format().color, ColorSpace::Icc { color_channels: 3, ref profile, .. } if profile.as_ref() == icc.as_slice())
+                    matches!(out.pixel_format().color(), ColorSpace::Icc { color_channels: 3, profile, .. } if profile.as_ref() == icc.as_slice())
                 );
             } else {
                 assert!(matches!(
-                    out.pixel_format().color,
+                    out.pixel_format().color(),
                     ColorSpace::Rgb {
                         primaries: Primaries::Bt709,
                         ..
@@ -573,15 +580,15 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
     let correct = decode(&data, OrientationHint::Correct, GainMapRender::BaseOnly);
     assert_eq!(
         stored.info().source_color.color_authority,
-        zencodec::ColorAuthority::Icc
+        zencodec::decode::ColorAuthority::Icc
     );
     assert_eq!(
         stored.info().source_color.icc_profile.as_deref(),
         Some(icc.as_slice())
     );
     let origin = stored.pixels().origin().unwrap();
-    assert_eq!(origin.cicp, Some(Cicp::new(1, 1, 1, false)));
-    assert_eq!(origin.icc.as_deref(), Some(icc.as_slice()));
+    assert_eq!(origin.cicp(), Some(Cicp::new(1, 1, 1, false)));
+    assert_eq!(origin.icc().map(AsRef::as_ref), Some(icc.as_slice()));
     let hdr = stored.pixels().hdr();
     assert_eq!(
         hdr.content_light_level,
@@ -620,11 +627,11 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
     }
     let pq = tmap_case(false, false, false, true, true);
     let pq = decode(&pq, OrientationHint::Preserve, GainMapRender::BaseOnly);
-    let same = zenpixels_convert::convert_to_buf_with_peak(
+    let same = zenpixels_convert::ImagePlan::convert_with_peak(
         &pq.pixels(),
         pq.pixel_format(),
         &Default::default(),
-        zenpixels_convert::PeakSource::Declared,
+        zenpixels::PeakSource::Declared,
     )
     .unwrap();
     assert_eq!(
@@ -632,7 +639,7 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
         pq.pixels().as_contiguous_bytes()
     );
     assert_eq!(same.hdr(), hdr);
-    assert_eq!(same.origin().cicp, Some(Cicp::new(9, 16, 9, false)));
+    assert_eq!(same.origin().cicp(), Some(Cicp::new(9, 16, 9, false)));
 }
 
 #[test]
@@ -674,7 +681,7 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
     );
     let view = unity.pixels();
     assert!(matches!(
-        view.format().color,
+        view.format().color(),
         ColorSpace::Rgb {
             primaries: Primaries::Bt709,
             transfer: Transfer::Linear,
@@ -683,7 +690,10 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
             ..
         }
     ));
-    assert_eq!(view.format().color.white(), Some(DiffuseWhite::BT2408));
+    assert_eq!(
+        view.format().color().diffuse_white(),
+        Some(DiffuseWhite::BT2408)
+    );
     let mut peak = 0.0f64;
     let mut sum = 0.0f64;
     let stops = full
@@ -692,7 +702,8 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
         .info()
         .unwrap()
         .params
-        .alternate_hdr_headroom;
+        .alternate_hdr_headroom()
+        .to_f64();
     let factor = (80.0 / 255.0 * stops).exp2();
     for y in 0..H {
         let row = view.row_as::<f32>(y).unwrap().as_chunks::<4>().0;

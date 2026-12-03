@@ -940,7 +940,7 @@ fn infe_content_type_without_nul_is_not_consumed() {
 fn reconstruct_plus_extract_attaches_gain_map_xmp() {
     let data = fixture("apple-hdr/hdr-sample.heic");
     let cfg = HeicDecoderConfig::new().with_extract_gain_map(true);
-    let render = zencodec::GainMapRender::ReconstructHdr {
+    let render = zencodec::decode::GainMapRender::ReconstructHdr {
         target_headroom: None,
     };
     let out = cfg
@@ -994,7 +994,10 @@ fn policy_stripped_exif_still_feeds_gain_map_params() {
         .unwrap();
     assert!(info.embedded_metadata.exif.is_none());
     assert!(
-        matches!(info.gain_map, zencodec::GainMapPresence::Available(_)),
+        matches!(
+            info.gain_map,
+            zencodec::gainmap::GainMapPresence::Available(_)
+        ),
         "gain map params reported: {:?}",
         info.gain_map
     );
@@ -1249,18 +1252,18 @@ fn sample_entry_colr_is_the_reported_colour() {
 /// `tail` after the ISO 21496-1 payload.
 fn tmap_file(tail: &[u8]) -> Vec<u8> {
     let (hvcc, ispe, sample, _) = single_parts();
-    let mut params = zencodec::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 2.0;
     for ch in &mut params.channels {
         ch.max = 2.0;
     }
-    let iso = zencodec::gainmap::serialize_iso21496_fmt(
+    let iso = zenmeta::gainmap::serialize_iso21496_fmt(
         &params,
-        zencodec::gainmap::Iso21496Format::AvifTmap,
+        zenmeta::gainmap::Iso21496Format::AvifTmap,
     )
     .unwrap();
     assert!(
-        zencodec::gainmap::parse_iso21496_fmt(&iso, zencodec::gainmap::Iso21496Format::AvifTmap)
+        zenmeta::gainmap::parse_iso21496_fmt(&iso, zenmeta::gainmap::Iso21496Format::AvifTmap)
             .is_ok()
     );
     let tmap = [iso.as_slice(), tail].concat();
@@ -1351,7 +1354,10 @@ fn tmap_tail_reaches_the_caller_only_when_attached() {
     assert_unconsumed(&plain, r.clone(), "tmap tail, gain map only described");
     let info = HeicDecoderConfig::new().job().probe_full(&data).unwrap();
     assert!(
-        matches!(info.gain_map, zencodec::GainMapPresence::Available(_)),
+        matches!(
+            info.gain_map,
+            zencodec::gainmap::GainMapPresence::Available(_)
+        ),
         "{:?}",
         info.gain_map
     );

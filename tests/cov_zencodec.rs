@@ -111,7 +111,7 @@ impl DecodeRowSink for CollectSink {
         self.begin_w = width;
         self.begin_h = height;
         self.width = width;
-        self.bpp = descriptor.layout.bytes_per_pixel();
+        self.bpp = descriptor.layout().bytes_per_pixel();
         self.begin_desc = Some(descriptor);
         self.buf = vec![0u8; (width as usize * self.bpp + self.row_padding) * height as usize];
         self.began = true;
@@ -125,11 +125,11 @@ impl DecodeRowSink for CollectSink {
     fn provide_next_buffer(
         &mut self,
         strip: RowStrip,
-        format: PixelFormat,
+        format: &PixelFormat,
     ) -> Result<PixelViewMut<'_>, zencodec::decode::SinkError> {
         assert!(strip.height <= self.max_rows.get());
         self.strips += 1;
-        let bpp = format.layout.bytes_per_pixel();
+        let bpp = format.layout().bytes_per_pixel();
         let stride = strip.width as usize * bpp + self.row_padding;
         let start = strip.y as usize * (self.width as usize * self.bpp + self.row_padding);
         let len = strip.height as usize * stride;
@@ -140,7 +140,7 @@ impl DecodeRowSink for CollectSink {
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(format),
+            zenpixels::FormatCow::from_owned(format.clone()),
         )
         .expect("strip region sized correctly"))
     }
@@ -169,7 +169,6 @@ fn formats_and_descriptors_advertised() {
 
     let caps = <HeicDecoderConfig as DecoderConfig>::capabilities();
     assert!(caps.streaming(), "adapter advertises streaming");
-    assert!(caps.decode_into(), "adapter advertises decode_into / push");
     assert!(caps.gain_map(), "adapter advertises gain_map support");
 }
 
@@ -231,7 +230,7 @@ fn output_info_matches_probe_dims_and_buffer_size() {
     assert_eq!(oi.height, EXAMPLE_H);
     // example.heic has no alpha → native format is an RGB (3-byte) descriptor.
     assert!(!oi.has_alpha);
-    assert_eq!(oi.native_format.layout.bytes_per_pixel(), 3);
+    assert_eq!(oi.native_format.layout().bytes_per_pixel(), 3);
     assert_eq!(
         oi.buffer_size(),
         u64::from(EXAMPLE_W) * u64::from(EXAMPLE_H) * 3
@@ -260,7 +259,7 @@ fn adapter_decode_grid_matches_native_rgb() {
     let pixels = output.pixels();
     assert_eq!(pixels.width(), EXAMPLE_W);
     assert_eq!(pixels.height(), EXAMPLE_H);
-    assert_eq!(pixels.format().layout.bytes_per_pixel(), 3);
+    assert_eq!(pixels.format().layout().bytes_per_pixel(), 3);
     // Non-degenerate: a real photo has variation, not a flat buffer.
     let first = pixels.row(0);
     assert!(
@@ -298,7 +297,7 @@ fn adapter_decode_rgba_negotiation_adds_opaque_alpha() {
     let pixels = output.pixels();
     assert_eq!(pixels.width(), EXAMPLE_W);
     assert_eq!(pixels.height(), EXAMPLE_H);
-    assert_eq!(pixels.format().layout.bytes_per_pixel(), 4);
+    assert_eq!(pixels.format().layout().bytes_per_pixel(), 4);
     // Every 4th byte (alpha) should be fully opaque for a no-alpha source.
     let row = pixels.row(10);
     assert!(
@@ -361,7 +360,7 @@ fn streaming_grid_reassembles_to_one_shot() {
             EXAMPLE_W,
             "strip width must equal image width"
         );
-        assert_eq!(slice.format().layout.bytes_per_pixel(), 3);
+        assert_eq!(slice.format().layout().bytes_per_pixel(), 3);
         let h = slice.height();
         assert!(h > 0, "a strip must contain at least one row");
         assert!(y >= max_y_seen, "strips must arrive top-to-bottom");
@@ -411,7 +410,7 @@ fn streaming_nongrid_fallback_emits_full_image() {
         prev_end = y + slice.height();
         rows_seen += slice.height();
         // Sanity: each row carries the advertised number of bytes.
-        assert!(slice.row(0).len() >= w as usize * slice.format().layout.bytes_per_pixel());
+        assert!(slice.row(0).len() >= w as usize * slice.format().layout().bytes_per_pixel());
     }
     assert_eq!(rows_seen, h, "non-grid fallback must emit every row once");
 }
@@ -437,7 +436,7 @@ fn push_decoder_grid_reassembles_to_one_shot() {
     assert_eq!(sink.begin_w, EXAMPLE_W);
     assert_eq!(sink.begin_h, EXAMPLE_H);
     assert!(sink.strips >= 1, "at least one strip should be provided");
-    assert_eq!(sink.begin_desc.unwrap().layout.bytes_per_pixel(), 3);
+    assert_eq!(sink.begin_desc.unwrap().layout().bytes_per_pixel(), 3);
 
     // Compare the collected buffer row-by-row against the one-shot decode.
     for y in 0..EXAMPLE_H {
@@ -452,7 +451,8 @@ fn push_decoder_grid_reassembles_to_one_shot() {
 
 #[test]
 fn tight_max_input_bytes_rejected_at_decoder() {
-    use zencodec::{CategorizedError, ErrorCategory, LimitKind, ResourceError};
+    use zencodec::ErrorCategory;
+    use zencodec::errors::{CategorizedError, LimitKind, ResourceError};
 
     let data = read_fixture(EXAMPLE_REL);
     let limits = ResourceLimits::none().with_max_input_bytes(64);
@@ -561,7 +561,7 @@ fn negotiation_honors_bgra_preference_for_grid() {
         .expect("decoder");
     let output = decoder.decode().expect("bgra decode");
     let pixels = output.pixels();
-    assert_eq!(pixels.format().layout.bytes_per_pixel(), 4);
+    assert_eq!(pixels.format().layout().bytes_per_pixel(), 4);
 
     // Spot-check: BGRA pixel 0 must mirror RGB pixel 0 with B/R swapped and
     // alpha opaque.
@@ -718,7 +718,8 @@ fn crafted_grid_descriptor_garbage_rejected() {
 
 #[test]
 fn animation_unsupported() {
-    use zencodec::{CategorizedError, ErrorCategory, RequestError, UnsupportedOperation};
+    use zencodec::errors::{CategorizedError, RequestError};
+    use zencodec::{ErrorCategory, UnsupportedOperation};
 
     // HEIC has no animation; the adapter must report an invocation-origin
     // Unsupported (the caller asked for an operation this codec doesn't
@@ -950,7 +951,7 @@ fn gain_map_render_components_surfaces_decoded_gain_map() {
     let data = read_fixture("apple-hdr/hdr-sample.heic");
     let out = HeicDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::Components)
+        .with_gain_map_render(zencodec::decode::GainMapRender::Components)
         .decoder(Cow::Borrowed(&data), &[])
         .expect("decoder")
         .decode()
@@ -964,9 +965,9 @@ fn gain_map_render_components_surfaces_decoded_gain_map() {
     // headroom well above 1 stop. Defaulted params (the failure mode this
     // pins: metadata source silently missing) would read 0.0 here.
     assert!(
-        dgm.metadata.params.alternate_hdr_headroom > 0.5,
+        dgm.metadata.params.alternate_hdr_headroom().to_f64() > 0.5,
         "MakerNote headroom must populate the ISO 21496-1 params, got {}",
-        dgm.metadata.params.alternate_hdr_headroom
+        dgm.metadata.params.alternate_hdr_headroom().to_f64()
     );
     assert!(out.extras::<heic::HdrGainMap>().is_some());
 }
@@ -980,7 +981,7 @@ fn gain_map_render_reconstruct_applies_gain_map() {
     let data = read_fixture("apple-hdr/hdr-sample.heic");
     let out = HeicDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(Cow::Borrowed(&data), &[])
@@ -989,9 +990,9 @@ fn gain_map_render_reconstruct_applies_gain_map() {
         .expect("decode");
 
     let desc = out.pixel_format();
-    assert_eq!(desc.layout.sample, zenpixels::SampleType::F32);
+    assert_eq!(desc.layout().sample(), zenpixels::SampleType::F32);
     assert!(matches!(
-        desc.color,
+        desc.color(),
         zenpixels::ColorSpace::Rgb {
             transfer: zenpixels::Transfer::Linear,
             ..
@@ -1033,7 +1034,7 @@ fn gain_map_render_reconstruct_honors_target_headroom() {
     let data = read_fixture("apple-hdr/hdr-sample.heic");
     let out = HeicDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: Some(1.0),
         })
         .decoder(Cow::Borrowed(&data), &[])
@@ -1072,7 +1073,7 @@ fn reconstruct_hdr_on_plain_heic_decodes_base() {
         .expect("BaseOnly decode");
     let reconstruct = heic::HeicDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(data.as_slice().into(), &[])
@@ -1121,7 +1122,7 @@ fn apple_unspecified_nclx_plus_icc_resolves_to_display_p3_cicp() {
     );
     assert_eq!(
         sc.color_authority,
-        zencodec::ColorAuthority::Icc,
+        zencodec::decode::ColorAuthority::Icc,
         "ICC remains the CMS authority; CICP is the resolved convenience"
     );
 }
@@ -1129,9 +1130,9 @@ fn apple_unspecified_nclx_plus_icc_resolves_to_display_p3_cicp() {
 // ── AllocPreference: fallibility never changes the decoded pixels ─────────────
 
 /// Decode `data` through the zencodec adapter under the given
-/// [`zencodec::AllocPreference`] (or the unset / `CodecDefault` default when
+/// [`zencodec::resources::AllocPreference`] (or the unset / `CodecDefault` default when
 /// `None`) and return the decoded pixels as a tightly-packed byte vector.
-fn decode_rgb_bytes(data: &[u8], pref: Option<zencodec::AllocPreference>) -> Vec<u8> {
+fn decode_rgb_bytes(data: &[u8], pref: Option<zencodec::resources::AllocPreference>) -> Vec<u8> {
     let job = HeicDecoderConfig::new().job();
     let job = match pref {
         Some(p) => job.with_limits(ResourceLimits::none().with_prefer_fallible_allocations(p)),
@@ -1158,7 +1159,7 @@ fn decode_rgb_bytes(data: &[u8], pref: Option<zencodec::AllocPreference>) -> Vec
 /// choice, never a correctness or rounding change.
 #[test]
 fn fallible_alloc_decode_matches_default() {
-    use zencodec::AllocPreference;
+    use zencodec::resources::AllocPreference;
 
     // Both the grid path (multi-tile assembly, the `decode_iovl`/grid buffers)
     // and the single-image path must agree across all three modes.
@@ -1252,9 +1253,12 @@ fn ten_bit_primary_states_its_depth() {
         .decode()
         .unwrap();
     let pixels = output.pixels();
-    assert_eq!(pixels.format().layout.sample, zenpixels::SampleType::U16);
+    assert_eq!(
+        pixels.format().layout().sample(),
+        zenpixels::SampleType::U16
+    );
     assert_eq!(output.info().source_color.bit_depth, Some(10));
-    assert_eq!(pixels.facts().depth.unwrap().color_bits(), 10);
+    assert_eq!(pixels.attached_claims().depth.unwrap().color_bits(), 10);
     for y in 0..pixels.height() {
         for sample in pixels.row(y).as_chunks::<2>().0 {
             let sample = u32::from(u16::from_ne_bytes(*sample));
@@ -1269,5 +1273,5 @@ fn ten_bit_primary_states_its_depth() {
         .unwrap()
         .decode()
         .unwrap();
-    assert_eq!(narrowed.pixels().facts().depth, None);
+    assert_eq!(narrowed.pixels().attached_claims().depth, None);
 }

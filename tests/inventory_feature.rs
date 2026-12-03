@@ -34,7 +34,8 @@ fn capability_matches_compiled_inventory_and_both_dispatch_paths() {
 #[test]
 fn configured_limits_and_cancellation_survive_dispatch() {
     use zencodec::decode::DynDecoderConfig;
-    use zencodec::{CategorizedError, CodecErrorExt, ErrorCategory, LimitExceeded, ResourceLimits};
+    use zencodec::errors::CategorizedError;
+    use zencodec::{CodecErrorExt, ErrorCategory, LimitExceeded, ResourceLimits};
     let data = [0xff, 0xd8, 0xff, 0xd9];
     let config = HeicDecoderConfig::new();
     let limits = ResourceLimits::none().with_max_input_bytes(1);
@@ -82,7 +83,8 @@ fn configured_limits_and_cancellation_survive_dispatch() {
 #[test]
 fn mid_walk_timeout_preserves_first_reason_in_both_dispatch_paths() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use zencodec::{CategorizedError, ErrorCategory};
+    use zencodec::ErrorCategory;
+    use zencodec::errors::CategorizedError;
     struct TimeoutOnce(AtomicUsize);
     impl enough::Stop for TimeoutOnce {
         fn check(&self) -> Result<(), enough::StopReason> {

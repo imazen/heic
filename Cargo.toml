@@ -97,8 +97,8 @@ zencodec = [
     "dep:zenpixels-convert",
     "dep:rgb",
     "dep:imgref",
-    "dep:ultrahdr-core",
     "dep:zenmeta",
+    "dep:ultrahdr-core",
 ]
 inventory = ["zencodec"]
 av1 = ["std", "dep:rav1d-safe"]
@@ -122,7 +122,7 @@ memchr = { version = "2.8.3", default-features = false }
 rayon = { version = "1.12.0", optional = true }
 # Version-only edges let a downstream workspace select one coordinated family.
 zencodec = { version = ">=0.3.0, <0.5.0", optional = true }
-zenmeta = { version = "0.2.0", default-features = false, features = ["apple"], optional = true }
+zenmeta = { version = "0.2.0", default-features = false, features = ["apple", "gainmap"], optional = true }
 zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "imgref", "icc"], optional = true }
 zenpixels-convert = { version = "0.5.0", optional = true, default-features = false, features = ["std", "gainmap", "hdr-transfers"] }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
@@ -220,16 +220,15 @@ harness = false
 
 
 
-# Temporary integration pins for the coordinated zenpixels 0.5 family.
+# Use the refactored zencodec family until its registry release.
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
-linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25" }
+# zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "7ad382093408c9d5f137cd4f61cc780d0a2f4500" }
 
 [[example]]
 name = "gm20_probe"
