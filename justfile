@@ -247,7 +247,14 @@ beta-cohort-check:
     cargo clippy --locked -p heic -p heic-core --features std,backend-rust --lib -- -D warnings
     cargo test --locked -p heic -p heic-core --features std,backend-rust --lib --no-fail-fast
 
-# Source proposal controls; execute only under the serialized qualification grant.
+# Check zero-only HEVC allocations with both allocation policies.
+zeroed-hevc-check:
+    cargo test --locked -p heic-core --features std,fallible-alloc --lib
+    cargo test --locked -p heic-core --features std --lib
+    cargo clippy --locked -p heic -p heic-core --features backend-rust,fallible-alloc --lib -- -D warnings
+    cargo clippy --locked -p heic -p heic-core --features backend-rust --lib -- -D warnings
+
+# Verify native Pulse observation and retained job controls.
 pulse-migration-check:
     cargo test --features backend-rust,zencodec --lib observation::tests
     cargo test --features backend-rust,zencodec --test pulse_progress

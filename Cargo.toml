@@ -28,6 +28,7 @@ authors = ["Imazen LLC"]
 [workspace.dependencies]
 heic-core = { version = "0.2.0", path = "heic-core" }
 enough = "0.4.4"
+how-far = "0.1.0"
 whereat = "0.1.5"
 
 [package]
@@ -87,7 +88,7 @@ backend-d3d11va = ["std", "dep:heic-backend-d3d11va"]
 
 # ── Cross-cutting flags ──────────────────────────────────────────────────
 std = ["archmage/std", "heic-core/std", "ultrahdr-core?/std"]
-fallible-alloc = []
+fallible-alloc = ["heic-core/fallible-alloc"]
 parallel = ["std", "dep:rayon"]
 zencodec = [
     "std",
@@ -96,7 +97,6 @@ zencodec = [
     "dep:rgb",
     "dep:imgref",
     "dep:garb",
-    "dep:bytemuck",
     "dep:ultrahdr-core",
     "dep:zenmeta",
 ]
@@ -113,23 +113,28 @@ heic-backend-mediacodec = { version = "0.2.0", path = "heic-backend-mediacodec",
 heic-backend-vaapi = { version = "0.2.0", path = "heic-backend-vaapi", optional = true }
 heic-backend-d3d11va = { version = "0.2.0", path = "heic-backend-d3d11va", optional = true }
 enough = "0.4.4"
-how-far = { version = "0.1.0", default-features = false }
+how-far = "0.1.0"
 whereat = { version = "0.1.5"}
-archmage = { version = ">=0.9.29, <=0.9.31-beta.1", default-features = false, features = ["macros"] }
-magetypes = { version = ">=0.9.29, <=0.9.31-beta.1", default-features = false }
+archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
+magetypes = { version = "0.9.33", default-features = false }
 safe_unaligned_simd = "0.2.5"
 memchr = { version = "2.8.3", default-features = false }
 rayon = { version = "1.12.0", optional = true }
-zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
+# Version-only edges so the CONSUMER's [patch.crates-io] chooses the zencodec
+# family source — a hard `git+rev` dep would bypass every consumer patch and
+# split the graph into two zencodec copies (the zenpipe pulse-family stack
+# resolves the family at 79676215; this repo's own patch pins a51d411 for
+# standalone builds).
+zencodec = { version = ">=0.1.27, <0.3.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple"], optional = true }
-zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["rgb", "imgref"], optional = true }
+zenpixels = { version = ">=0.3.1, <0.4.0", default-features = false, features = ["rgb", "imgref", "icc"], optional = true }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
-bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"], optional = true }
+bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }
 garb = { version = "0.2.8", default-features = false, optional = true }
 rav1d-safe = { version = "0.6.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 zenflate = { version = "0.4.0", optional = true, default-features = false }
-ultrahdr-core = { version = "0.6.0", git = "https://github.com/imazen/ultrahdr", rev = "7e9d296c9e037e626234c9f0e8673d48278f83f0", optional = true, default-features = false, features = ["f16"] }
+ultrahdr-core = { version = "0.6.0", git = "https://github.com/imazen/ultrahdr", rev = "b7ec2894ca99398a285c1fd48dce89c2eeccc353", optional = true, default-features = false, features = ["f16"] }
 image = { version = "0.25.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -156,8 +161,13 @@ png = "0.18.1"
 # `check_decode_truncation_series` (a truncated input must categorize as an
 # incomplete-input ErrorCategory, never panic, never silently decode).
 #
-# Registry testkit 0.1.0 predates this core family. The root patch below selects
-# the matching unpublished testkit; keep it until a compatible release exists.
+# Unification caveat: the *published* `zencodec-testkit 0.1.0` manifest declares
+# `zencodec ^0.1.26` = `>=0.1.26, <0.2.0`. That intersects the `zencodec` dep
+# above on a single registry instance today, so no [patch.crates-io] is needed.
+# But once `zencodec 0.2.0` publishes, testkit 0.1.0's caret will NOT admit it
+# and this dev-dep graph would carry TWO zencodec copies. `zencodec-testkit`
+# must republish with the widened `>=0.1.26, <0.3.0` requirement (already in its
+# manifest, zencodec repo `4391021`) BEFORE zencodec 0.2.0 ships.
 zencodec-testkit = ">=0.1.0, <0.3.0"
 
 [lints.rust]
@@ -232,11 +242,13 @@ harness = false
 
 # Temporary metadata integration pins; replace with released versions before publication.
 [patch.crates-io]
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "feb09f9fd25e90e49a30d7161db8f3b558dfb2a6" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "283655c5424e0ad7ebc6d2acd94670fac1e29158" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "283655c5424e0ad7ebc6d2acd94670fac1e29158" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "feb09f9fd25e90e49a30d7161db8f3b558dfb2a6" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "feb09f9fd25e90e49a30d7161db8f3b558dfb2a6" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
+# zencodec 0.2.0 requires zenpixels >=0.2.17 (registry 0.3.0 is yanked); same
+# rev zenavif's table uses. Drop at the zenpixels 0.3.x publish.
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
 
 [[example]]
 name = "gm20_probe"
