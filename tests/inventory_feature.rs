@@ -34,7 +34,8 @@ fn capability_matches_compiled_inventory_and_both_dispatch_paths() {
 #[test]
 fn configured_limits_and_cancellation_survive_dispatch() {
     use zencodec::decode::DynDecoderConfig;
-    use zencodec::{CategorizedError, CodecErrorExt, ErrorCategory, LimitExceeded, ResourceLimits};
+    use zencodec::errors::CategorizedError;
+    use zencodec::{CodecErrorExt, ErrorCategory, LimitExceeded, ResourceLimits};
     let data = [0xff, 0xd8, 0xff, 0xd9];
     let config = HeicDecoderConfig::new();
     let limits = ResourceLimits::none().with_max_input_bytes(1);
@@ -61,15 +62,15 @@ fn configured_limits_and_cancellation_survive_dispatch() {
             Err(enough::StopReason::Cancelled)
         }
     }
-    let stop = zencodec::StopToken::new(Cancelled);
+    let pulse = how_far::SharedPulse::new(how_far::StopOnly::new(Cancelled));
     let native = config
         .clone()
         .job()
-        .with_stop(stop.clone())
+        .with_pulse(pulse.clone())
         .inventory(&data)
         .unwrap_err();
     let mut erased_job = dynamic.dyn_job();
-    erased_job.set_stop(stop);
+    erased_job.set_pulse(pulse);
     let erased = erased_job.inventory(&data).unwrap_err();
     assert_eq!(
         native.category(),
@@ -82,7 +83,8 @@ fn configured_limits_and_cancellation_survive_dispatch() {
 #[test]
 fn mid_walk_timeout_preserves_first_reason_in_both_dispatch_paths() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use zencodec::{CategorizedError, ErrorCategory};
+    use zencodec::ErrorCategory;
+    use zencodec::errors::CategorizedError;
     struct TimeoutOnce(AtomicUsize);
     impl enough::Stop for TimeoutOnce {
         fn check(&self) -> Result<(), enough::StopReason> {
@@ -98,12 +100,16 @@ fn mid_walk_timeout_preserves_first_reason_in_both_dispatch_paths() {
     let generic = config
         .clone()
         .job()
-        .with_stop(zencodec::StopToken::new(TimeoutOnce(AtomicUsize::new(0))))
+        .with_pulse(how_far::SharedPulse::new(how_far::StopOnly::new(
+            TimeoutOnce(AtomicUsize::new(0)),
+        )))
         .inventory(&data)
         .unwrap_err();
     let dynamic: &dyn DynDecoderConfig = &config;
     let mut job = dynamic.dyn_job();
-    job.set_stop(zencodec::StopToken::new(TimeoutOnce(AtomicUsize::new(0))));
+    job.set_pulse(how_far::SharedPulse::new(how_far::StopOnly::new(
+        TimeoutOnce(AtomicUsize::new(0)),
+    )));
     let erased = job.inventory(&data).unwrap_err();
     let expected = ErrorCategory::Stopped(enough::StopReason::TimedOut);
     assert_eq!(generic.category(), expected);

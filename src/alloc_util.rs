@@ -22,12 +22,12 @@
 //!
 //! ## Why a local enum
 //!
-//! The cross-codec policy type is [`zencodec::AllocPreference`], but `zencodec`
+//! The cross-codec policy type is [`zencodec::resources::AllocPreference`], but `zencodec`
 //! is an **optional** dependency of this crate — the core decode pipeline in
 //! [`crate::decode`] compiles without it. So the policy that travels with
 //! [`crate::Limits`] through that pipeline is this always-present mirror enum.
 //! The `zencodec` adapter ([`crate::codec`]) converts
-//! `zencodec::AllocPreference` into this at the decode boundary (see
+//! `zencodec::resources::AllocPreference` into this at the decode boundary (see
 //! [`AllocPreference::from_zencodec`]).
 
 use alloc::vec::Vec;
@@ -36,7 +36,7 @@ use whereat::{At, at};
 use crate::error::HeicError;
 
 /// Per-site allocation-fallibility policy (a local mirror of
-/// [`zencodec::AllocPreference`]).
+/// [`zencodec::resources::AllocPreference`]).
 ///
 /// Carried on [`crate::Limits`] so the policy travels with the rest of the
 /// resource governance the decoder already threads. `Copy` + `Default`
@@ -64,17 +64,17 @@ pub(crate) enum AllocPreference {
 }
 
 impl AllocPreference {
-    /// Map a [`zencodec::AllocPreference`] onto this crate's mirror enum.
+    /// Map a [`zencodec::resources::AllocPreference`] onto this crate's mirror enum.
     ///
     /// Used at the `zencodec` decode boundary; `#[cfg]`-gated to the same
     /// feature as the adapter so the core build never references `zencodec`.
     #[cfg(feature = "zencodec")]
     #[inline]
     #[must_use]
-    pub(crate) fn from_zencodec(pref: zencodec::AllocPreference) -> Self {
+    pub(crate) fn from_zencodec(pref: zencodec::resources::AllocPreference) -> Self {
         match pref {
-            zencodec::AllocPreference::Fallible => Self::Fallible,
-            zencodec::AllocPreference::Infallible => Self::Infallible,
+            zencodec::resources::AllocPreference::Fallible => Self::Fallible,
+            zencodec::resources::AllocPreference::Infallible => Self::Infallible,
             // CodecDefault and any future #[non_exhaustive] variant → default.
             _ => Self::CodecDefault,
         }
@@ -290,15 +290,15 @@ mod tests {
     #[test]
     fn from_zencodec_maps_all_three_modes() {
         assert_eq!(
-            AllocPreference::from_zencodec(zencodec::AllocPreference::Fallible),
+            AllocPreference::from_zencodec(zencodec::resources::AllocPreference::Fallible),
             AllocPreference::Fallible
         );
         assert_eq!(
-            AllocPreference::from_zencodec(zencodec::AllocPreference::Infallible),
+            AllocPreference::from_zencodec(zencodec::resources::AllocPreference::Infallible),
             AllocPreference::Infallible
         );
         assert_eq!(
-            AllocPreference::from_zencodec(zencodec::AllocPreference::CodecDefault),
+            AllocPreference::from_zencodec(zencodec::resources::AllocPreference::CodecDefault),
             AllocPreference::CodecDefault
         );
     }

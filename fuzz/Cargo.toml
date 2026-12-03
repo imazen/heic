@@ -19,7 +19,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
+zencodec = ">=0.3.0, <0.5.0"
 
 [dependencies.heic]
 path = ".."
@@ -77,12 +77,14 @@ test = false
 doc = false
 bench = false
 
+# Standalone roots must repeat the parent family pins.
 [patch.crates-io]
-# Standalone roots must repeat the parent family's patches.
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "a51d4119d363678273758f1f196062694175bb1a" }
+# zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "7ad382093408c9d5f137cd4f61cc780d0a2f4500" }
 
 [[bin]]
 name = "fuzz_inventory"
