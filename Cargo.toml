@@ -243,6 +243,11 @@ required-features = ["zencodec", "backend-rust"]
 name = "inventory"
 required-features = ["backend-rust", "inventory"]
 
+[[bench]]
+name = "rgb_decode"
+harness = false
+required-features = ["backend-rust", "parallel"]
+
 [[test]]
 name = "depth_bounded"
 required-features = ["depth-corpus"]

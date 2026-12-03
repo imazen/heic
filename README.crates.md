@@ -329,6 +329,9 @@ let gainmap = DecoderConfig::new().decode_gain_map(&data)?;
 
 ## Performance
 
+Enable `parallel` to decode independent HEIF grid tiles on Rayon workers.
+A HEIC with one coded picture uses one decode thread.
+
 
 SIMD-accelerated on x86-64 (AVX2 for color conversion, IDCT 8/16/32, residual add, dequantize; SSE4.1 for IDST 4x4) and AArch64 (NEON for color conversion, IDCT 8/16/32, IDST 4x4). Scalar fallback when SIMD is unavailable.
 
