@@ -73,21 +73,26 @@ pub static SE_COUNTER: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "std")]
 pub const SE_TRACE_LIMIT: u32 = 0;
 
+/// Get the next trace number, performing no shared write when disabled.
+#[cfg(feature = "std")]
+#[inline]
+pub(super) fn next_se_trace_number(limit: u32) -> Option<u32> {
+    if limit == 0 {
+        return None;
+    }
+    let number = SE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    (number < limit).then_some(number)
+}
+
 /// Log a syntax element decode for differential testing.
 /// Set SE_TRACE_LIMIT > 0 to enable tracing.
 #[inline]
 fn se_trace(name: &str, val: i64, cabac: &CabacDecoder) {
     #[cfg(feature = "std")]
-    if SE_TRACE_LIMIT != 0 {
-        let num = SE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if num < SE_TRACE_LIMIT {
-            let (range, _, _) = cabac.get_state_extended();
-            let (byte_pos, _, _) = cabac.get_position();
-            eprintln!(
-                "SE#{} {} val={} range={} byte={}",
-                num, name, val, range, byte_pos
-            );
-        }
+    if let Some(num) = next_se_trace_number(SE_TRACE_LIMIT) {
+        let (range, _, _) = cabac.get_state_extended();
+        let (byte_pos, _, _) = cabac.get_position();
+        eprintln!("SE#{num} {name} val={val} range={range} byte={byte_pos}");
     }
     let _ = (name, val, cabac);
 }

@@ -208,15 +208,12 @@ pub fn decode_residual(
     buffer: &mut CoeffBuffer,
 ) -> Result<bool> {
     #[cfg(feature = "std")]
-    if super::ctu::SE_TRACE_LIMIT != 0 {
-        let se_num = super::ctu::SE_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if se_num < super::ctu::SE_TRACE_LIMIT {
-            let (range, _, _) = cabac.get_state_extended();
-            let (byte_pos, _, _) = cabac.get_position();
-            eprintln!(
-                "SE#{se_num} residual_coding c_idx={c_idx} log2={log2_size} range={range} byte={byte_pos}"
-            );
-        }
+    if let Some(se_num) = super::ctu::next_se_trace_number(super::ctu::SE_TRACE_LIMIT) {
+        let (range, _, _) = cabac.get_state_extended();
+        let (byte_pos, _, _) = cabac.get_position();
+        eprintln!(
+            "SE#{se_num} residual_coding c_idx={c_idx} log2={log2_size} range={range} byte={byte_pos}"
+        );
     }
 
     // Trace disabled (enable for debugging via HEIC_RC_DBG)
