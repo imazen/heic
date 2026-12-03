@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-core.txt 210 lines (supported surface) | heic-core.features.txt 2 added (features: fallible-alloc,std) | heic-core.internal.txt 25 lines (25 hidden + 0 excluded-feature)
+# files: heic-core.txt 211 lines (supported surface) | heic-core.features.txt 4 added (features: fallible-alloc,std,zenpixels) | heic-core.internal.txt 25 lines (25 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -16,19 +16,19 @@
 #   free functions                              5
 #   inherent methods                           42
 #   struct fields                             133
-#   enum variants                               6
+#   enum variants                               7
 #   trait roster entries (type × trait)        23
 #   auto-trait-complete types                   8
 #
 # per-module pub lines:
 #   (root)                           53
 #   color_convert                     3
-#   error                             3
+#   error                             4
 #   frame                            53
 #   nal                               2
 #   sps                              89
 
-## items (202 lines)
+## items (203 lines)
 
 pub mod heic_core
 pub mod color_convert
@@ -39,6 +39,7 @@ pub mod error
 #[non_exhaustive] pub enum error::HevcError
 pub error::HevcError::AllocationFailed
 pub error::HevcError::DimensionOverflow
+pub error::HevcError::PlaneLayout
 pub mod frame
 pub frame::DecodedFrame::alpha_plane: core::option::Option<alloc::vec::Vec<u16>>
 pub frame::DecodedFrame::bit_depth: u8
