@@ -256,3 +256,8 @@ required-features = ["zencodec", "backend-rust"]
 [[example]]
 name = "inventory"
 required-features = ["backend-rust", "inventory"]
+
+[[bench]]
+name = "rgb_decode"
+harness = false
+required-features = ["backend-rust", "parallel"]

@@ -302,19 +302,30 @@ let gainmap = DecoderConfig::new().decode_gain_map(&data)?;
 
 ## Performance
 
-<!-- crates.io:skip-start -->
-Indicative decode timings on an AMD Ryzen 9 7950X (WSL2, Rust 1.93, release
-profile: thin LTO, codegen-units=1). The criterion benchmark (`cargo bench --bench
-decode`) reads its inputs from `$HEIC_TEST_DIR`, so reproduce against your own
-corpus.
+Enable `parallel` to decode independent HEIF grid tiles on Rayon workers.
+A HEIC with one coded picture uses one decode thread.
 
-| Image | Time |
-|-------|------|
-| 1280x854 (single tile) | 54 ms |
-| 3024x4032 (48-tile, sequential) | 451 ms |
-| 3024x4032 (48-tile, `parallel`) | 180 ms |
-| Probe (metadata only) | 1.3 µs |
-| EXIF extraction | 4.4 µs |
+<!-- crates.io:skip-start -->
+End-to-end RGB8 decode on a Ryzen 9 7900X with Rust 1.99.1, thin LTO and one
+codegen unit. Zenbench interleaved runs with one decode thread and a global
+Rayon pool configured for four workers. Inputs were already in memory and each
+run included container parsing, HEVC decode, and RGB conversion.
+
+| Fixture | One thread | Four workers |
+|---|---:|---:|
+| `example.heic`, 1280 × 854, single picture | 43.9 ms | 44.0 ms |
+| `grid.heic`, 96 × 96, 4 tiles | 672 µs | 236 µs |
+| `image1.heic`, 3992 × 2992, 48 tiles | 453 ms | 139 ms |
+
+The benchmark checks exact RGB8 equality between thread configurations before
+timing. Run it with the two bundled inputs, or append a colon-separated path
+to your own picture. The 48-tile photo is
+`heic-conformance/valid/dsoprea-exif/image1.heic` in the codec corpus.
+
+```sh
+HEIC_BENCH_INPUTS=testdata/libheif-examples/example.heic:testdata/features/grid.heic \
+RAYON_NUM_THREADS=4 cargo bench --features backend-rust,parallel --bench rgb_decode
+```
 <!-- crates.io:skip-end -->
 
 SIMD-accelerated on x86-64 (AVX2 for color conversion, IDCT 8/16/32, residual add, dequantize; SSE4.1 for IDST 4x4) and AArch64 (NEON for color conversion, IDCT 8/16/32, IDST 4x4). Scalar fallback when SIMD is unavailable.
