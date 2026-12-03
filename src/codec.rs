@@ -256,6 +256,7 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
             extract_gain_map,
             extract_depth,
             gain_map_render: zencodec::GainMapRender::default(),
+            pulse: None,
         }
     }
 }
@@ -280,6 +281,9 @@ pub struct HeicDecodeJob {
     /// additionally surfaces the decoded gain map as a
     /// [`zencodec::decode::DecodedGainMap`]. Default `BaseOnly`.
     gain_map_render: zencodec::GainMapRender,
+    /// Retained pulse (progress + cancellation). `stop` is derived from it so
+    /// every existing cancellation site sees pulse cancellation too.
+    pulse: Option<how_far::SharedPulse>,
 }
 
 /// Apply [`DecodePolicy`] to an [`ImageInfo`], stripping metadata fields
@@ -650,6 +654,12 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
         self
     }
 
+    fn with_pulse(mut self, pulse: how_far::SharedPulse) -> Self {
+        self.stop = Some(zencodec::StopToken::new(pulse.clone()));
+        self.pulse = Some(pulse);
+        self
+    }
+
     fn with_limits(mut self, limits: ResourceLimits) -> Self {
         self.limits = limits;
         self
@@ -955,7 +965,7 @@ impl HeicDecoder<'_> {
                     let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
                         .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
                         .with_descriptor(desc);
-                    (pb, w, h, true)
+                    (state_widened_depth(pb, frame.bit_depth), w, h, true)
                 } else {
                     let desc = cicp_descriptor(
                         PixelDescriptor::RGB16_SRGB,
@@ -967,7 +977,7 @@ impl HeicDecoder<'_> {
                     let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
                         .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
                         .with_descriptor(desc);
-                    (pb, w, h, false)
+                    (state_widened_depth(pb, frame.bit_depth), w, h, false)
                 }
             } else {
                 // 8-bit path: use negotiated layout for decode.
@@ -1279,9 +1289,10 @@ impl HeicStreamDecoder {
                     .collect();
                 let w = frame.cropped_width();
                 let h = frame.cropped_height();
-                PixelBuffer::from_pixels_erased(pixels, w, h)
+                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
                     .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc)
+                    .with_descriptor(desc);
+                state_widened_depth(widened, frame.bit_depth)
             } else {
                 let desc = cicp_descriptor(
                     PixelDescriptor::RGB16_SRGB,
@@ -1292,9 +1303,10 @@ impl HeicStreamDecoder {
                 let pixels = u16_vec_to_rgb(rgb_data);
                 let w = frame.cropped_width();
                 let h = frame.cropped_height();
-                PixelBuffer::from_pixels_erased(pixels, w, h)
+                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
                     .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc)
+                    .with_descriptor(desc);
+                state_widened_depth(widened, frame.bit_depth)
             }
         } else {
             let layout = descriptor_to_layout(negotiated);
@@ -1768,14 +1780,18 @@ fn build_image_info_lightweight(
 
     // Set CICP if we have non-default values
     if pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2 {
-        info = info
-            .with_cicp(Cicp::new(
-                pi.color_primaries as u8,
-                pi.transfer_characteristics as u8,
-                pi.matrix_coefficients as u8,
-                pi.video_full_range,
-            ))
-            .with_color_authority(zencodec::ColorAuthority::Cicp);
+        info = info.with_cicp(Cicp::new(
+            pi.color_primaries as u8,
+            pi.transfer_characteristics as u8,
+            pi.matrix_coefficients as u8,
+            pi.video_full_range,
+        ));
+        // ICC outranks nclx when both exist, as AVIF does and as every color-managed
+        // reader measured does, including ImageIO and WIC. nclx still supplies the
+        // matrix and range for the YUV step.
+        if !pi.has_icc_profile {
+            info = info.with_color_authority(zencodec::ColorAuthority::Cicp);
+        }
     }
 
     // Set gain map presence based on probe info
@@ -1826,14 +1842,18 @@ fn build_image_info_full(
 
     // Set CICP if we have non-default values
     if pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2 {
-        info = info
-            .with_cicp(Cicp::new(
-                pi.color_primaries as u8,
-                pi.transfer_characteristics as u8,
-                pi.matrix_coefficients as u8,
-                pi.video_full_range,
-            ))
-            .with_color_authority(zencodec::ColorAuthority::Cicp);
+        info = info.with_cicp(Cicp::new(
+            pi.color_primaries as u8,
+            pi.transfer_characteristics as u8,
+            pi.matrix_coefficients as u8,
+            pi.video_full_range,
+        ));
+        // ICC outranks nclx when both exist, as AVIF does and as every color-managed
+        // reader measured does, including ImageIO and WIC. nclx still supplies the
+        // matrix and range for the YUV step.
+        if !pi.has_icc_profile {
+            info = info.with_color_authority(zencodec::ColorAuthority::Cicp);
+        }
     }
 
     // Extract all metadata from the pre-parsed container
@@ -2173,6 +2193,17 @@ fn probe_error_to_heic(e: At<crate::ProbeError>) -> At<HeicError> {
 /// Reinterpret `Vec<u16>` as `Vec<Rgb<u16>>` via bytemuck.
 /// Zero-copy when alignment is compatible (always for u16→Rgb<u16>),
 /// falls back to a single memcpy otherwise.
+/// States that `to_rgb16` or `to_rgba16` widened these samples from `bits`-bit
+/// codes: both round to nearest full scale, and alpha uses the frame's depth.
+/// A refusal means no depth was stated, which only loses the evidence.
+fn state_widened_depth(mut buffer: PixelBuffer, bits: u8) -> PixelBuffer {
+    use zenpixels::{SignalRange, sample::ExactDepth};
+    if let Ok(exact) = ExactDepth::new(zenpixels::ChannelType::U16, SignalRange::Full, bits, bits) {
+        let _ = buffer.set_exact_depth(Some(exact));
+    }
+    buffer
+}
+
 fn u16_vec_to_rgb(data: alloc::vec::Vec<u16>) -> alloc::vec::Vec<Rgb<u16>> {
     match bytemuck::try_cast_vec(data) {
         Ok(pixels) => pixels,
@@ -2194,6 +2225,43 @@ fn u16_vec_to_rgba(data: alloc::vec::Vec<u16>) -> alloc::vec::Vec<Rgba<u16>> {
 
 #[cfg(test)]
 mod tests {
+    /// ICC outranks nclx when both exist. Readers measured in image-compat round 14
+    /// that use color at all do the same, and AVIF's adapter already does.
+    #[test]
+    fn icc_is_the_authority_when_nclx_and_a_profile_both_exist() {
+        let probe = |has_icc_profile| crate::ImageInfo {
+            width: 1,
+            height: 1,
+            has_alpha: false,
+            bit_depth: 8,
+            chroma_format: 1,
+            has_exif: false,
+            has_xmp: false,
+            has_thumbnail: false,
+            color_primaries: 1,
+            transfer_characteristics: 13,
+            matrix_coefficients: 6,
+            video_full_range: true,
+            has_icc_profile,
+            has_depth: false,
+            has_gain_map: false,
+            exif: None,
+            xmp: None,
+            icc_profile: None,
+        };
+        use zencodec::ColorAuthority::{Cicp, Icc};
+        for (has_icc, want) in [(true, Icc), (false, Cicp)] {
+            let pi = probe(has_icc);
+            let light =
+                super::build_image_info_lightweight(&pi, 1, 1, super::Orientation::Identity);
+            let full = super::build_image_info_full(&pi, None, 1, 1, super::Orientation::Identity);
+            for info in [light, full] {
+                assert_eq!(info.source_color.color_authority, want, "has_icc={has_icc}");
+                assert!(info.source_color.cicp.is_some(), "nclx stays available");
+            }
+        }
+    }
+
     use super::*;
 
     /// ISO 21496-1 tmap payload is the authoritative params source and

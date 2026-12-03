@@ -256,16 +256,25 @@ impl CabacTracker {
 #[cfg(feature = "std")]
 static TRACKER: std::sync::Mutex<Option<CabacTracker>> = std::sync::Mutex::new(None);
 
+#[cfg(feature = "std")]
+fn tracker() -> std::sync::MutexGuard<'static, Option<CabacTracker>> {
+    // A CTU is appended as one tuple. A count overflow leaves the old value
+    // intact, and printing only reads the tracker.
+    TRACKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Initialize global tracker
 #[cfg(feature = "std")]
 pub fn init_tracker() {
-    *TRACKER.lock().unwrap() = Some(CabacTracker::new());
+    *tracker() = Some(CabacTracker::new());
 }
 
 /// Record CTU start in global tracker
 #[cfg(feature = "std")]
 pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
-    if let Some(tracker) = TRACKER.lock().unwrap().as_mut() {
+    if let Some(tracker) = tracker().as_mut() {
         tracker.record_ctu_start(ctu_idx, byte_pos);
     }
 }
@@ -273,7 +282,7 @@ pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
 /// Record large coefficient in global tracker
 #[cfg(feature = "std")]
 pub fn track_large_coeff(byte_pos: usize) {
-    if let Some(tracker) = TRACKER.lock().unwrap().as_mut() {
+    if let Some(tracker) = tracker().as_mut() {
         tracker.record_large_coeff(byte_pos);
     }
 }
@@ -281,7 +290,7 @@ pub fn track_large_coeff(byte_pos: usize) {
 /// Print tracker summary
 #[cfg(feature = "std")]
 pub fn print_tracker_summary() {
-    if let Some(tracker) = TRACKER.lock().unwrap().as_ref() {
+    if let Some(tracker) = tracker().as_ref() {
         tracker.print_summary();
     }
 }
@@ -302,6 +311,27 @@ pub fn print_tracker_summary() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn tracker_keeps_completed_updates_after_unwind() {
+        init_tracker();
+        track_ctu_start(1, 4);
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = tracker();
+            panic!("interrupted tracker read");
+        });
+        assert!(unwind.is_err());
+        assert!(TRACKER.is_poisoned());
+
+        track_ctu_start(2, 12);
+        track_large_coeff(14);
+        let tracked = tracker().take().unwrap();
+        TRACKER.clear_poison();
+        assert_eq!(tracked.ctu_positions, [(1, 4), (2, 12)]);
+        assert_eq!(tracked.large_coeff_count, 1);
+        assert_eq!(tracked.first_large_coeff_byte, Some(14));
+    }
 
     #[test]
     fn test_checksum() {
