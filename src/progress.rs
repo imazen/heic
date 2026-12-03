@@ -24,7 +24,11 @@ impl<'a> Sequence<'a> {
     }
 
     pub(crate) fn run<T>(&mut self, work: impl FnOnce(&dyn Pulse) -> Result<T>) -> Result<T> {
-        let checked = |pulse: &dyn Pulse| {
+        let Some(stages) = &mut self.stages else {
+            // Stop-only requests use the decoder's cancellation checkpoints.
+            return work(self.pulse);
+        };
+        stages.run_classified(is_stopped, |pulse| {
             pulse
                 .check()
                 .map_err(|e| whereat::at!(HeicError::from(e)))?;
@@ -35,11 +39,7 @@ impl<'a> Sequence<'a> {
                 .check()
                 .map_err(|e| whereat::at!(HeicError::from(e)))?;
             Ok(value)
-        };
-        match &mut self.stages {
-            Some(stages) => stages.run_classified(is_stopped, checked),
-            None => checked(self.pulse),
-        }
+        })
     }
 
     pub(crate) fn skip(&mut self) {
