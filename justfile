@@ -254,6 +254,10 @@ zeroed-hevc-check:
     cargo clippy --locked -p heic -p heic-core --features backend-rust,fallible-alloc --lib -- -D warnings
     cargo clippy --locked -p heic -p heic-core --features backend-rust --lib -- -D warnings
 
+# Pinned real portrait, exact sample-code oracle and depth representation.
+depth-corpus *CARGO_ARGS:
+    cargo test {{CARGO_ARGS}} --no-default-features --features depth-corpus --test depth_bounded
+
 # Verify native Pulse observation and retained job controls.
 pulse-migration-check:
     cargo test --features backend-rust,zencodec --lib

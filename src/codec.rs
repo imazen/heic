@@ -1193,10 +1193,14 @@ impl HeicDecoder<'_> {
                     if self.extract_depth
                         && pi.has_depth
                         && let Some(depth_map) = crate::decode::optional_unless_stopped(
-                            crate::decode::decode_depth_with_stop(
+                            crate::decode::decode_depth_with_options(
                                 data,
                                 &[crate::Backend::Rust],
+                                self.limits
+                                    .as_ref()
+                                    .unwrap_or(&crate::decode::DEFAULT_LIMITS),
                                 pulse,
+                                false,
                             ),
                         )?
                     {
