@@ -807,6 +807,17 @@ d3d11va_vs_rust_corpus_diff` to see the full corpus output;
 
 ## Investigation Notes
 
+### Metadata consolidation (2026-10-12)
+
+The published-source comparison and reusable validation commands live in
+[docs/metadata-api-audit.md](docs/metadata-api-audit.md). Inventory reuses the
+container parser under a default-off feature. Apple gain-map interpretation
+delegates privately to zenmeta; ISO metadata remains authoritative. The
+`DecodedFrame` re-export needs manual API review: automated semver checking
+reports a removed struct, but its path exists and its conversion error type
+changed in the earlier heic-core extraction.
+
+
 ### Native grid decode (2026-12-03)
 
 VA-API queues four independent surfaces before readback when the memory
@@ -839,17 +850,6 @@ end-of-stream mode for subsequent compatible tiles. The emulator
 workflow checks the bundled HDR grid against Rust at every RGBA8 byte.
 The emulator's HEVC component rejects the synthetic grid's 48×48
 tiles on both revisions. The single-picture example remains at 316 ms.
-
-### Metadata consolidation (2026-10-12)
-
-The published-source comparison and reusable validation commands live in
-[docs/metadata-api-audit.md](docs/metadata-api-audit.md). Inventory reuses the
-container parser under a default-off feature. Apple gain-map interpretation
-delegates privately to zenmeta; ISO metadata remains authoritative. The
-`DecodedFrame` re-export needs manual API review: automated semver checking
-reports a removed struct, but its path exists and its conversion error type
-changed in the earlier heic-core extraction.
-
 
 ### UNINIT pixel triage (conformance vectors with negative PSNR)
 
