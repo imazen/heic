@@ -143,7 +143,7 @@ fast-ssim2 = { version = "0.8.2", features = ["imgref"] }
 imgref = "1.12.3"
 # Keep the pinned A-profile metric and classification API. The PNG/resize
 # reporting wrappers use an older pixel and codec dependency cohort.
-zensim = { version = "0.3.0", git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af", features = ["classification"] }
+zensim = { version = "0.3.0", git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af1ac8db2ba8537bb5c1a87108f16d", features = ["classification"] }
 # heic-wasm-rs: reference decoder for comparison tests
 # Uncomment + RUSTFLAGS='--cfg heic_reference' cargo test to enable
 # heic-wasm-rs = { path = "../../heic/heic-wasm-rs" }
