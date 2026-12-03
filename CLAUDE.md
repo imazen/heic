@@ -807,6 +807,23 @@ d3d11va_vs_rust_corpus_diff` to see the full corpus output;
 
 ## Investigation Notes
 
+
+### HEVC decode profile and real-image measurements (2026-12-03)
+
+A cycle profile on a 12-megapixel original attributed 37.2% of samples to
+residual reconstruction and 23.1% to regular CABAC bin decoding. Shift-based
+renormalization preserves the old per-bit refill state, including short
+substreams. Coefficient scratch storage is reused, and syntax-element counters
+perform writes only when tracing is enabled.
+
+Paired Zenbench runs on a Ryzen 9 7900X used the same release settings, RGB8
+output and one- and four-worker configurations. The suite included six
+training originals, six held-out originals, and four external photographs.
+Output matched byte for byte. Median latency fell 3.7% on one worker and
+2.1% on four. Single-worker results improved on 16/16 inputs. Four-worker
+results improved on 13/16 with the other three within 0.8%. The largest
+single-worker gain on a held-out photo was 513.7 ms to 475.2 ms.
+
 ### Metadata consolidation (2026-10-12)
 
 The published-source comparison and reusable validation commands live in

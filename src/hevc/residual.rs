@@ -153,14 +153,12 @@ impl Default for CoeffBuffer {
 }
 
 impl CoeffBuffer {
-    /// Create a new coefficient buffer
+    /// Clear the coefficients for the next transform unit.
     #[inline]
-    pub fn new(log2_size: u8) -> Self {
-        Self {
-            coeffs: [0; MAX_COEFF],
-            log2_size,
-            num_nonzero: 0,
-        }
+    pub fn reset(&mut self, log2_size: u8) {
+        self.log2_size = log2_size;
+        self.num_nonzero = 0;
+        self.coeffs[..1 << (2 * log2_size)].fill(0);
     }
 
     /// Get the transform size
@@ -195,10 +193,6 @@ impl CoeffBuffer {
 
 /// Decode residual coefficients into a freshly zeroed buffer for this transform unit.
 /// Returns whether transform skip is enabled.
-/// Debug counter to identify specific TU calls
-pub static DEBUG_RESIDUAL_COUNTER: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-
 #[allow(clippy::too_many_arguments)]
 pub fn decode_residual(
     cabac: &mut CabacDecoder<'_>,
@@ -213,20 +207,14 @@ pub fn decode_residual(
     _y0: u32,
     buffer: &mut CoeffBuffer,
 ) -> Result<bool> {
-    DEBUG_RESIDUAL_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-
-    // SE trace for differential testing against libde265
     #[cfg(feature = "std")]
-    {
-        let se_num =
-            crate::hevc::ctu::SE_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if se_num < crate::hevc::ctu::SE_TRACE_LIMIT {
-            let (_range, _, _) = cabac.get_state_extended();
-            let (_byte_pos, _, _) = cabac.get_position();
+    if super::ctu::SE_TRACE_LIMIT != 0 {
+        let se_num = super::ctu::SE_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if se_num < super::ctu::SE_TRACE_LIMIT {
+            let (range, _, _) = cabac.get_state_extended();
+            let (byte_pos, _, _) = cabac.get_position();
             eprintln!(
-                "SE#{} residual_coding c_idx={} log2={} range={} byte={}",
-                se_num, c_idx, log2_size, _range, _byte_pos
+                "SE#{se_num} residual_coding c_idx={c_idx} log2={log2_size} range={range} byte={byte_pos}"
             );
         }
     }

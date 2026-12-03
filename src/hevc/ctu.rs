@@ -8,7 +8,9 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
+#[cfg(feature = "std")]
+use core::sync::atomic::Ordering;
 
 /// Set to true to enable verbose debug tracing to stderr
 const DEBUG_TRACE: bool = false;
@@ -68,16 +70,17 @@ use whereat::at;
 
 /// Global SE counter for syntax element tracing
 pub static SE_COUNTER: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "std")]
 pub const SE_TRACE_LIMIT: u32 = 0;
 
 /// Log a syntax element decode for differential testing.
 /// Set SE_TRACE_LIMIT > 0 to enable tracing.
-#[allow(clippy::absurd_extreme_comparisons)]
+#[inline]
 fn se_trace(name: &str, val: i64, cabac: &CabacDecoder) {
-    let num = SE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    if num < SE_TRACE_LIMIT {
-        #[cfg(feature = "std")]
-        {
+    #[cfg(feature = "std")]
+    if SE_TRACE_LIMIT != 0 {
+        let num = SE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if num < SE_TRACE_LIMIT {
             let (range, _, _) = cabac.get_state_extended();
             let (byte_pos, _, _) = cabac.get_position();
             eprintln!(
@@ -290,6 +293,7 @@ pub struct SliceContext<'a> {
     pub sao_map: SaoMap,
     /// Reusable residual buffer (inverse transform writes all elements, no re-zeroing needed)
     residual_buf: [i16; 1024],
+    coeff_buf: residual::CoeffBuffer,
     /// Reusable scaling matrix buffer
     scaling_buf: [u8; 1024],
     /// Rice parameter initialization states (H.265 StatCoeff[0..3])
@@ -651,6 +655,7 @@ impl<'a> SliceContext<'a> {
             current_qg_y: -1,
             sao_map: SaoMap::new(sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs())?,
             residual_buf: [0i16; 1024],
+            coeff_buf: residual::CoeffBuffer::default(),
             scaling_buf: [16u8; 1024],
             stat_coeff: [0u8; 4],
             ep_byte_positions: Vec::new(),
@@ -2429,7 +2434,7 @@ impl<'a> SliceContext<'a> {
         frame: &mut DecodedFrame,
     ) -> Result<()> {
         // Decode coefficients via CABAC
-        let mut coeff_buf = residual::CoeffBuffer::new(log2_size);
+        self.coeff_buf.reset(log2_size);
         let transform_skip = residual::decode_residual(
             &mut self.cabac,
             &mut self.ctx,
@@ -2441,19 +2446,16 @@ impl<'a> SliceContext<'a> {
             self.pps.transform_skip_enabled_flag,
             x0,
             y0,
-            &mut coeff_buf,
+            &mut self.coeff_buf,
         )?;
 
-        if coeff_buf.is_zero() {
+        if self.coeff_buf.is_zero() {
             return Ok(());
         }
 
         let size = 1usize << log2_size;
         let num_coeffs = size * size;
         let is_intra_cu = self.get_pred_mode_at(x0, y0) == PredMode::Intra;
-
-        // Dequantize coefficients in-place
-        let coeffs = &mut coeff_buf.coeffs;
 
         let (qp, bit_depth) = match c_idx {
             0 => (self.qp_y, self.sps.bit_depth_y()),
@@ -2484,7 +2486,7 @@ impl<'a> SliceContext<'a> {
                 0u8
             };
             let residual = &mut self.residual_buf;
-            residual[..num_coeffs].copy_from_slice(&coeffs[..num_coeffs]);
+            residual[..num_coeffs].copy_from_slice(&self.coeff_buf.coeffs[..num_coeffs]);
             match rdpcm {
                 1 => {
                     for py in 0..size {
@@ -2523,6 +2525,7 @@ impl<'a> SliceContext<'a> {
             return Ok(());
         }
 
+        let coeffs = &mut self.coeff_buf.coeffs;
         let dequant_params = transform::DequantParams {
             qp,
             bit_depth,
