@@ -87,9 +87,9 @@ const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 
 #[derive(Default)]
 pub(super) struct Inner {
-    /// Cached codec + format keyed on (width, height, bit_depth). Rebuilt
-    /// when the next HvccParams doesn't match.
+    /// Codec, parameter sets, and last reported output layout for one stream.
     cached: Option<Cached>,
+    prefer_undrained: bool,
 }
 
 struct Cached {
@@ -97,6 +97,28 @@ struct Cached {
     height: u32,
     bit_depth: u8,
     codec: NonNull<ndk::AMediaCodec>,
+    codec_config: Vec<u8>,
+    color_format: i32,
+    stride: i32,
+    slice_height: i32,
+    requires_eos: bool,
+    timestamp_us: i64,
+}
+
+impl Cached {
+    fn has_parameter_sets(&self, nal_units: &[&[u8]]) -> bool {
+        let mut data = self.codec_config.as_slice();
+        for &nal in nal_units {
+            let Some(remaining) = data
+                .strip_prefix(&[0, 0, 0, 1])
+                .and_then(|d| d.strip_prefix(nal))
+            else {
+                return false;
+            };
+            data = remaining;
+        }
+        data.is_empty()
+    }
 }
 
 // SAFETY: AMediaCodec is documented safe to use across threads when the
@@ -116,29 +138,63 @@ impl Drop for Cached {
 }
 
 impl Inner {
+    pub(super) fn for_grid() -> Self {
+        Self {
+            prefer_undrained: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn decode(
         &mut self,
         config: &HvccParams<'_>,
         image_data: &[u8],
         stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
+        if stop.should_stop() {
+            return Err(BackendError::Cancelled);
+        }
         let coded_w = config.coded_width.max(config.width);
         let coded_h = config.coded_height.max(config.height);
         let bit_depth = config.bit_depth_luma;
 
-        let needs_reconfig = self
-            .cached
-            .as_ref()
-            .is_none_or(|c| c.width != coded_w || c.height != coded_h || c.bit_depth != bit_depth);
+        let needs_reconfig = self.cached.as_ref().is_none_or(|c| {
+            c.width != coded_w
+                || c.height != coded_h
+                || c.bit_depth != bit_depth
+                || !c.has_parameter_sets(config.nal_units)
+        });
         if needs_reconfig {
             self.cached = None; // drop the previous codec before creating a new one
-            self.cached = Some(build_codec(config, coded_w, coded_h, bit_depth)?);
+            self.cached = Some(build_codec(
+                config,
+                coded_w,
+                coded_h,
+                bit_depth,
+                !self.prefer_undrained,
+            )?);
         }
 
         let cached = self.cached.as_mut().expect("cached set above");
-        decode_one_frame(
-            cached, config, image_data, coded_w, coded_h, bit_depth, stop,
-        )
+        let result = decode_one_frame(cached, config, image_data, !needs_reconfig, stop);
+        let result = if matches!(result, Ok(None)) {
+            // Some codecs hold the picture until EOS. Recreate the codec
+            // to discard the pending input, then retain EOS mode for this grid.
+            self.cached = None;
+            let mut cached = build_codec(config, coded_w, coded_h, bit_depth, true)?;
+            let result = decode_one_frame(&mut cached, config, image_data, false, stop);
+            self.cached = Some(cached);
+            result
+        } else {
+            result
+        };
+        let result = result.and_then(|frame| {
+            frame.ok_or_else(|| BackendError::Decode("MediaCodec output timeout".into()))
+        });
+        if result.is_err() {
+            self.cached = None;
+        }
+        result
     }
 }
 
@@ -147,7 +203,12 @@ fn build_codec(
     coded_w: u32,
     coded_h: u32,
     bit_depth: u8,
+    requires_eos: bool,
 ) -> Result<Cached, BackendError> {
+    // Build the Annex-B CSD-0 (VPS+SPS+PPS).
+    let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
+    let format = build_format(coded_w, coded_h, bit_depth, &csd0)?;
+
     let mime = c"video/hevc";
     // SAFETY: mime is a valid NUL-terminated C string; the NDK copies
     // the bytes internally.
@@ -156,9 +217,6 @@ fn build_codec(
             "AMediaCodec_createDecoderByType(\"video/hevc\") returned null",
         ))?;
 
-    // Build the Annex-B CSD-0 (VPS+SPS+PPS).
-    let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
-    let format = build_format(coded_w, coded_h, bit_depth, &csd0)?;
     // SAFETY: codec + format are both valid handles. configure copies the
     // format's contents; we delete it after the call.
     let status = unsafe {
@@ -196,6 +254,12 @@ fn build_codec(
         height: coded_h,
         bit_depth,
         codec,
+        codec_config: csd0,
+        color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
+        stride: coded_w as i32,
+        slice_height: coded_h as i32,
+        requires_eos,
+        timestamp_us: 0,
     })
 }
 
@@ -257,12 +321,11 @@ fn decode_one_frame(
     cached: &mut Cached,
     config: &HvccParams<'_>,
     image_data: &[u8],
-    coded_w: u32,
-    coded_h: u32,
-    bit_depth: u8,
+    reuse: bool,
     stop: &dyn enough::Stop,
-) -> Result<DecodedFrame, BackendError> {
+) -> Result<Option<DecodedFrame>, BackendError> {
     let codec = cached.codec;
+    let bit_depth = cached.bit_depth;
 
     // The MediaCodec ByteBuffer output is ALWAYS 4:2:0 (NV12 / I420 / P010)
     // — there is no 4:2:2 / 4:4:4 ByteBuffer layout in this path, and the
@@ -292,6 +355,25 @@ fn decode_one_frame(
         BackendError::Decode("malformed hvcC length-prefixed slice data".into()),
     )?;
 
+    let parameter_sets = if reuse && cached.requires_eos {
+        // SAFETY: this synchronous codec is still started. Flush releases
+        // the previous picture's EOS and retains the configured media type.
+        let status = unsafe { ndk::AMediaCodec_flush(codec.as_ptr()) };
+        if status != ndk::media_status_t::AMEDIA_OK {
+            return Err(BackendError::Decode(format!(
+                "AMediaCodec_flush: {status:?}"
+            )));
+        }
+        // Supply the sets again so the picture is self-contained after flush.
+        cached.codec_config.as_slice()
+    } else {
+        &[]
+    };
+    let input_size = parameter_sets
+        .len()
+        .checked_add(slice_annexb.len())
+        .ok_or_else(|| BackendError::Decode("MediaCodec input size overflow".into()))?;
+
     // ── Input ──────────────────────────────────────────────────────────
     // dequeueInputBuffer with 100ms timeout — image decode is a one-shot
     // submit, so a single attempt is enough for any real decoder.
@@ -306,25 +388,38 @@ fn decode_one_frame(
     // SAFETY: in_idx is a valid input buffer index returned above.
     let buf_ptr =
         unsafe { ndk::AMediaCodec_getInputBuffer(codec.as_ptr(), in_idx as usize, &mut buf_size) };
-    if buf_ptr.is_null() || slice_annexb.len() > buf_size {
+    if buf_ptr.is_null() || input_size > buf_size {
         return Err(BackendError::Decode(format!(
-            "AMediaCodec_getInputBuffer null or undersized: ptr={buf_ptr:?} size={buf_size} need={}",
-            slice_annexb.len()
+            "AMediaCodec_getInputBuffer null or undersized: ptr={buf_ptr:?} size={buf_size} need={input_size}"
         )));
     }
     // SAFETY: buf_ptr is valid for buf_size bytes per the API contract.
     unsafe {
-        ptr::copy_nonoverlapping(slice_annexb.as_ptr(), buf_ptr, slice_annexb.len());
+        ptr::copy_nonoverlapping(parameter_sets.as_ptr(), buf_ptr, parameter_sets.len());
+        ptr::copy_nonoverlapping(
+            slice_annexb.as_ptr(),
+            buf_ptr.add(parameter_sets.len()),
+            slice_annexb.len(),
+        );
     }
-    // SAFETY: in_idx still valid; we're queueing the buffer back with EOS.
+    // Keep independent pictures in one stream when the codec can output
+    // them as they arrive. Associate output with the tile just submitted.
+    let timestamp_us = cached.timestamp_us;
+    cached.timestamp_us = timestamp_us.saturating_add(1);
+    let flags = if cached.requires_eos {
+        BUFFER_FLAG_END_OF_STREAM
+    } else {
+        0
+    };
+    // SAFETY: in_idx is the input buffer acquired above.
     let status = unsafe {
         ndk::AMediaCodec_queueInputBuffer(
             codec.as_ptr(),
             in_idx as usize,
             0,
-            slice_annexb.len(),
-            0,
-            BUFFER_FLAG_END_OF_STREAM,
+            input_size,
+            timestamp_us as u64,
+            flags,
         )
     };
     if status != ndk::media_status_t::AMEDIA_OK {
@@ -336,17 +431,14 @@ fn decode_one_frame(
     // ── Output ─────────────────────────────────────────────────────────
     // Loop on dequeueOutputBuffer handling INFO_OUTPUT_FORMAT_CHANGED and
     // INFO_TRY_AGAIN_LATER. We honor the Stop token between attempts.
-    let mut last_color_format: i32 = COLOR_FORMAT_YUV420_FLEXIBLE;
-    let mut stride: i32 = coded_w as i32;
-    let mut slice_height: i32 = coded_h as i32;
     let mut attempts = 0u32;
-    let max_attempts = 200; // ~20s at 100ms/attempt
+    let max_attempts = if cached.requires_eos { 200 } else { 5 };
     loop {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
         if attempts >= max_attempts {
-            return Err(BackendError::Decode("MediaCodec output timeout".into()));
+            return Ok(None);
         }
         attempts += 1;
 
@@ -367,11 +459,11 @@ fn decode_one_frame(
                 let fmt = unsafe { ndk::AMediaCodec_getOutputFormat(codec.as_ptr()) };
                 if !fmt.is_null() {
                     let format = FormatHandle(NonNull::new(fmt).unwrap());
-                    last_color_format =
-                        read_int(format.as_ptr(), b"color-format\0").unwrap_or(last_color_format);
-                    stride = read_int(format.as_ptr(), b"stride\0").unwrap_or(stride);
-                    slice_height =
-                        read_int(format.as_ptr(), b"slice-height\0").unwrap_or(slice_height);
+                    cached.color_format =
+                        read_int(format.as_ptr(), b"color-format\0").unwrap_or(cached.color_format);
+                    cached.stride = read_int(format.as_ptr(), b"stride\0").unwrap_or(cached.stride);
+                    cached.slice_height =
+                        read_int(format.as_ptr(), b"slice-height\0").unwrap_or(cached.slice_height);
                 }
                 continue;
             }
@@ -382,6 +474,13 @@ fn decode_one_frame(
             }
             i => {
                 let out_idx = i as usize;
+                if info.presentationTimeUs != timestamp_us {
+                    // SAFETY: out_idx was acquired from this codec.
+                    unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, false) };
+                    return Err(BackendError::Decode(
+                        "MediaCodec returned an unexpected presentation timestamp".into(),
+                    ));
+                }
                 let mut size: usize = 0;
                 // SAFETY: out_idx is a valid output buffer index.
                 let out_ptr =
@@ -404,19 +503,20 @@ fn decode_one_frame(
                 // already-cropped-vs-coded distinction.
                 let planes = unpack_planes(
                     bytes,
-                    last_color_format,
-                    stride.max(1) as u32,
-                    slice_height.max(1) as u32,
+                    cached.color_format,
+                    cached.stride.max(1) as u32,
+                    cached.slice_height.max(1) as u32,
                     config.width,
                     config.height,
                     config.crop_left,
                     config.crop_top,
                     bit_depth,
-                )?;
+                );
                 // SAFETY: out_idx is the buffer we just read.
                 unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, false) };
 
-                return Ok(DecodedFrame {
+                let planes = planes?;
+                return Ok(Some(DecodedFrame {
                     width: config.width,
                     height: config.height,
                     y_plane: planes.y,
@@ -441,7 +541,7 @@ fn decode_one_frame(
                     deblock_flags: Vec::new(),
                     deblock_stride: 0,
                     qp_map: Vec::new(),
-                });
+                }));
             }
         }
     }

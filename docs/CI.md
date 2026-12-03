@@ -128,8 +128,9 @@ real decode-capable GPU, e.g. an RTX 5070, and the HEVC Video Extensions):
 Run `just test-vaapi` on a Linux machine whose render node supports
 HEVC Main and Main10 through libva. The gate forces VA-API on every
 fixture, then compares decoded pixels with Rust. It covers the bundled
-six-image corpus, Main10/P010, and grid decoding into caller buffers
-and row sinks. The gate runs with `parallel` enabled so the same
+six-image corpus, Main10/P010, and grid decoding through planar output,
+caller buffers, and row sinks. It also decodes a grid under a memory
+budget that permits a single surface. The gate runs with `parallel` enabled so the same
 backend selection is tested in the parallel build.
 
 The `VA-API runtime decode` workflow uses the same command on a

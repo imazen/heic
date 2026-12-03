@@ -19,10 +19,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-    MFVideoInterlace_Progressive,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_INFO, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 
@@ -86,6 +86,7 @@ struct ConfiguredFor {
     width: u32,
     height: u32,
     bit_depth: u8,
+    parameter_sets: Vec<Vec<u8>>,
 }
 
 impl Inner {
@@ -110,36 +111,54 @@ impl Inner {
         let coded_h = config.coded_height.max(config.height);
         let bit_depth = config.bit_depth_luma;
 
-        let needs_reconfig = self
-            .configured
-            .as_ref()
-            .is_none_or(|c| c.width != coded_w || c.height != coded_h || c.bit_depth != bit_depth);
-
-        if self.transform.is_none() {
-            self.transform = Some(activate_hevc_decoder()?);
-        }
-        let transform = self
-            .transform
-            .as_ref()
-            .expect("transform initialized above");
+        let needs_reconfig = self.configured.as_ref().is_none_or(|cached| {
+            cached.width != coded_w
+                || cached.height != coded_h
+                || cached.bit_depth != bit_depth
+                || !cached
+                    .parameter_sets
+                    .iter()
+                    .map(Vec::as_slice)
+                    .eq(config.nal_units.iter().copied())
+        });
 
         if needs_reconfig {
-            configure_input_type(transform, config, coded_w, coded_h)?;
-            configure_output_type(transform, bit_depth)?;
-            // SAFETY: ProcessMessage with NOTIFY_BEGIN_STREAMING is the
-            // documented MFT lifecycle call; arguments are constants.
+            let transform = activate_hevc_decoder()?;
+            configure_input_type(&transform, config, coded_w, coded_h)?;
+            configure_output_type(&transform, bit_depth)?;
+            // SAFETY: the new transform has configured input and output types.
             unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
                 .map_err(decode_err("ProcessMessage(BEGIN_STREAMING)"))?;
             self.configured = Some(ConfiguredFor {
                 width: coded_w,
                 height: coded_h,
                 bit_depth,
+                parameter_sets: config.nal_units.iter().map(|nal| nal.to_vec()).collect(),
             });
+            self.transform = Some(transform);
         }
 
-        decode_one_frame(
-            transform, config, image_data, coded_w, coded_h, bit_depth, stop,
-        )
+        let transform = self.transform.as_ref().expect("configured transform");
+        let result = (|| {
+            // A still drains its transform to retrieve the output frame.
+            // Flush the previous stream before feeding another independent picture.
+            if !needs_reconfig {
+                // SAFETY: the configured transform remains alive between tiles.
+                unsafe { transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }
+                    .map_err(decode_err("ProcessMessage(FLUSH)"))?;
+            }
+            // SAFETY: the configured transform is ready for a fresh stream.
+            unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+                .map_err(decode_err("ProcessMessage(START_OF_STREAM)"))?;
+            decode_one_frame(
+                transform, config, image_data, coded_w, coded_h, bit_depth, stop,
+            )
+        })();
+        if result.is_err() {
+            self.transform = None;
+            self.configured = None;
+        }
+        result
     }
 }
 

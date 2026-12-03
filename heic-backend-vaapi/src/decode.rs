@@ -1,7 +1,7 @@
 //! VA-API runtime HEVC decode path.
 //!
 //! Owns the per-stream libva resources (`VADisplay`, `VAConfig`,
-//! `VAContext`, output `VASurface`) and drives the per-frame
+//! `VAContext`, output surfaces) and drives the per-frame
 //! `vaBeginPicture` → `vaRenderPicture` × N → `vaEndPicture` →
 //! `vaSyncSurface` → `vaDeriveImage` → `vaMapBuffer` → unpack
 //! sequence.
@@ -13,10 +13,9 @@
 //! D3D12 VideoDecode, Intel iHD, AMD VCN, etc. — this module
 //! doesn't care which.
 //!
-//! Per-tile teardown reuses the cached session when the next
-//! tile shares dimensions + bit-depth. For HEIC grids that means
-//! ONE `vaCreateConfig`/`vaCreateContext`/`vaCreateSurfaces` per
-//! image; subsequent tiles are just buffer-create + submit.
+//! A grid reuses the session across tiles with compatible dimensions
+//! and bit depth. Independent pictures use separate surfaces and can
+//! be submitted before the first surface is synchronized for readback.
 
 #![cfg(target_os = "linux")]
 // libloading + libva FFI: each call site has the same shape of
@@ -35,6 +34,7 @@ use std::vec::Vec;
 
 use heic_core::{BackendError, DecodedFrame, HvccParams};
 
+use crate::VaApiBackend;
 use crate::ffi::*;
 use crate::probe::Display;
 use crate::slice;
@@ -45,7 +45,8 @@ pub(crate) struct Session {
     va: Display,
     pub(crate) config: VaConfigId,
     pub(crate) context: VaContextId,
-    pub(crate) surface: VaSurfaceId,
+    surfaces: [VaSurfaceId; VaApiBackend::MAX_TILE_BATCH],
+    surface_count: usize,
     pub(crate) coded_width: u32,
     pub(crate) coded_height: u32,
     pub(crate) bit_depth: u8,
@@ -65,9 +66,10 @@ impl Drop for Session {
             if self.context != VA_INVALID_ID {
                 let _ = (self.va.sym.va_destroy_context)(self.va.handle, self.context);
             }
-            if self.surface != VA_INVALID_SURFACE {
-                let mut s = self.surface;
-                let _ = (self.va.sym.va_destroy_surfaces)(self.va.handle, &mut s, 1);
+            for surface in &mut self.surfaces[..self.surface_count] {
+                if *surface != VA_INVALID_SURFACE {
+                    let _ = (self.va.sym.va_destroy_surfaces)(self.va.handle, surface, 1);
+                }
             }
             if self.config != VA_INVALID_ID {
                 let _ = (self.va.sym.va_destroy_config)(self.va.handle, self.config);
@@ -80,7 +82,13 @@ impl Session {
     /// Build a session for the given coded dimensions + bit depth.
     /// Returns `Unavailable` if no usable VADisplay backend is found
     /// (no DRM + no X11), or `Decode` for libva errors.
-    pub(crate) fn new(coded_w: u32, coded_h: u32, bit_depth: u8) -> Result<Self, BackendError> {
+    pub(crate) fn new(
+        coded_w: u32,
+        coded_h: u32,
+        bit_depth: u8,
+        surface_count: usize,
+    ) -> Result<Self, BackendError> {
+        debug_assert!((1..=VaApiBackend::MAX_TILE_BATCH).contains(&surface_count));
         let (profile, rt_format) = if bit_depth >= 10 {
             (VA_PROFILE_HEVC_MAIN_10, VA_RT_FORMAT_YUV420_10)
         } else {
@@ -103,7 +111,8 @@ impl Session {
             va,
             config: VA_INVALID_ID,
             context: VA_INVALID_ID,
-            surface: VA_INVALID_SURFACE,
+            surfaces: [VA_INVALID_SURFACE; VaApiBackend::MAX_TILE_BATCH],
+            surface_count,
             coded_width: coded_w,
             coded_height: coded_h,
             bit_depth,
@@ -126,7 +135,7 @@ impl Session {
             )));
         }
 
-        // vaCreateSurfaces — single surface sized to the coded dims.
+        // Each queued tile gets a distinct surface of the coded size.
         // SAFETY: standard vaCreateSurfaces signature.
         let status = unsafe {
             (session.va.sym.va_create_surfaces)(
@@ -134,8 +143,8 @@ impl Session {
                 rt_format,
                 coded_w,
                 coded_h,
-                &mut session.surface,
-                1,
+                session.surfaces.as_mut_ptr(),
+                surface_count as _,
                 core::ptr::null_mut(),
                 0,
             )
@@ -155,8 +164,8 @@ impl Session {
                 coded_w as c_int,
                 coded_h as c_int,
                 VA_PROGRESSIVE,
-                &mut session.surface,
-                1,
+                session.surfaces.as_mut_ptr(),
+                surface_count as _,
                 &mut session.context,
             )
         };
@@ -169,19 +178,70 @@ impl Session {
         Ok(session)
     }
 
-    pub(crate) fn matches(&self, w: u32, h: u32, bd: u8) -> bool {
-        self.coded_width == w && self.coded_height == h && self.bit_depth == bd
+    pub(crate) fn matches(&self, w: u32, h: u32, bd: u8, surfaces: usize) -> bool {
+        self.coded_width == w
+            && self.coded_height == h
+            && self.bit_depth == bd
+            && self.surface_count >= surfaces
     }
 }
 
-/// Per-frame decode. Builds and submits the picture / IQ-matrix /
-/// slice-parameter / slice-data buffers, syncs the surface, and
-/// reads back planar `u16` YCbCr planes.
 pub(crate) fn decode_one_frame(
     session: &Session,
     config: &HvccParams<'_>,
     image_data: &[u8],
+    stop: &dyn enough::Stop,
 ) -> Result<DecodedFrame, BackendError> {
+    check_stop(stop)?;
+    let surface = session.surfaces[0];
+    submit(session, surface, config, image_data)?;
+    read_frame(session, surface, config)
+}
+
+pub(crate) fn decode_tiles(
+    session: &Session,
+    config: &HvccParams<'_>,
+    tiles: &[&[u8]],
+    stop: &dyn enough::Stop,
+) -> Result<Vec<DecodedFrame>, BackendError> {
+    let surfaces = &session.surfaces[..tiles.len()];
+    let mut pending = &surfaces[..0];
+    let result = (|| {
+        for (index, (&surface, tile)) in surfaces.iter().zip(tiles).enumerate() {
+            check_stop(stop)?;
+            submit(session, surface, config, tile)?;
+            pending = &surfaces[..=index];
+        }
+        let mut frames = Vec::with_capacity(tiles.len());
+        while let Some((&surface, remaining)) = pending.split_first() {
+            check_stop(stop)?;
+            let frame = read_frame(session, surface, config)?;
+            pending = remaining;
+            frames.push(frame);
+        }
+        Ok(frames)
+    })();
+    // A failed tile or cancellation may leave earlier submissions in flight.
+    // Wait for them before the caller drops the session and its surfaces.
+    for &surface in pending {
+        let _ = sync_surface(session, surface);
+    }
+    result
+}
+
+fn check_stop(stop: &dyn enough::Stop) -> Result<(), BackendError> {
+    if stop.should_stop() {
+        return Err(BackendError::Cancelled);
+    }
+    Ok(())
+}
+
+fn submit(
+    session: &Session,
+    surface: VaSurfaceId,
+    config: &HvccParams<'_>,
+    image_data: &[u8],
+) -> Result<(), BackendError> {
     let sps = config
         .sps
         .ok_or_else(|| BackendError::Decode("HvccParams.sps is None — parser didn't run".into()))?;
@@ -199,7 +259,6 @@ pub(crate) fn decode_one_frame(
     let s = &session.va.sym;
     let display = session.va.handle;
     let ctx = session.context;
-    let surface = session.surface;
 
     let mut buffers = PictureBuffers::new(s, display, ctx);
     let mut picture = from_sps_pps(sps, config.pps);
@@ -214,7 +273,7 @@ pub(crate) fn decode_one_frame(
 
     let slice_nal_len = u32::try_from(slice_nal.len())
         .map_err(|_| BackendError::Decode("VA-API slice exceeds 32-bit size".into()))?;
-    let slice_param = build_slice_param(sps, &slice_info, slice_nal_len);
+    let slice_param = build_slice_param(&slice_info, slice_nal_len);
     buffers.push(VaBufferType::SliceParameterBufferType, &slice_param)?;
     buffers.push(VaBufferType::SliceDataBufferType, slice_nal)?;
 
@@ -234,16 +293,28 @@ pub(crate) fn decode_one_frame(
     if end_status != VA_STATUS_SUCCESS {
         return Err(BackendError::Decode(format!("vaEndPicture: {end_status}")));
     }
-    drop(buffers);
+    Ok(())
+}
 
-    // 3. Wait for the surface to finish.
-    // SAFETY: surface is valid; vaSyncSurface blocks until decode done.
-    let status = unsafe { (s.va_sync_surface)(display, surface) };
+fn sync_surface(session: &Session, surface: VaSurfaceId) -> Result<(), BackendError> {
+    // SAFETY: the surface belongs to this live display.
+    let status = unsafe { (session.va.sym.va_sync_surface)(session.va.handle, surface) };
     if status != VA_STATUS_SUCCESS {
         return Err(BackendError::Decode(format!("vaSyncSurface: {status}")));
     }
+    Ok(())
+}
 
-    // 4. vaDeriveImage + vaMapBuffer to read back the pixels.
+fn read_frame(
+    session: &Session,
+    surface: VaSurfaceId,
+    config: &HvccParams<'_>,
+) -> Result<DecodedFrame, BackendError> {
+    sync_surface(session, surface)?;
+    let s = &session.va.sym;
+    let display = session.va.handle;
+
+    // Map the driver image only after its submission completes.
     let mut image: VaImage = VaImage::default();
     // SAFETY: standard vaDeriveImage signature.
     let status = unsafe { (s.va_derive_image)(display, surface, &mut image) };
@@ -367,11 +438,7 @@ fn raster_scaling_list<const N: usize>(list: &[u8; 64], scan: &[usize; N]) -> [u
     raster
 }
 
-fn build_slice_param(
-    sps: &heic_core::sps::ParsedSps,
-    si: &slice::SliceInfo,
-    slice_nal_len: u32,
-) -> VaSliceParameterBufferHevc {
+fn build_slice_param(si: &slice::SliceInfo, slice_nal_len: u32) -> VaSliceParameterBufferHevc {
     let mut p = VaSliceParameterBufferHevc::default();
     p.slice_data_size = slice_nal_len;
     p.slice_data_offset = 0;
@@ -391,9 +458,12 @@ fn build_slice_param(
     if si.slice_sao_chroma_flag {
         flags |= SLICE_SAO_CHROMA_FLAG;
     }
-    // mvd_l1_zero_flag = 0, cabac_init_flag = 0, temporal_mvp = 0,
-    // deblocking_filter_disabled per pps.
-    flags |= SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED_FLAG;
+    if si.deblocking_filter_disabled {
+        flags |= SLICE_DEBLOCKING_FILTER_DISABLED_FLAG;
+    }
+    if si.loop_filter_across_slices {
+        flags |= SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED_FLAG;
+    }
     p.LongSliceFlags = flags;
     p.collocated_ref_idx = 0xFF;
     p.num_ref_idx_l0_active_minus1 = 0;
@@ -401,8 +471,9 @@ fn build_slice_param(
     p.slice_qp_delta = si.slice_qp_delta;
     p.slice_cb_qp_offset = si.slice_cb_qp_offset;
     p.slice_cr_qp_offset = si.slice_cr_qp_offset;
+    p.slice_beta_offset_div2 = si.beta_offset_div2;
+    p.slice_tc_offset_div2 = si.tc_offset_div2;
     p.five_minus_max_num_merge_cand = 5;
-    let _ = sps; // sps consumed for future fields (e.g., wraparound).
     p
 }
 

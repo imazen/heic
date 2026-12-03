@@ -35,7 +35,7 @@ use crate::decoder::DecoderSession;
 pub(super) struct Inner {
     /// Cached decoder session — rebuilt when dimensions or bit depth
     /// change between calls.
-    cached: Option<DecoderSession>,
+    cached: Option<(DecoderSession, crate::dxva_read::Readback)>,
 }
 
 impl Inner {
@@ -43,8 +43,11 @@ impl Inner {
         &mut self,
         config: &HvccParams<'_>,
         image_data: &[u8],
-        _stop: &dyn enough::Stop,
+        stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
+        if stop.should_stop() {
+            return Err(BackendError::Cancelled);
+        }
         // ParsedSps is mandatory — without it we can't fill the
         // picture-parameter buffer correctly. Fail loud rather than
         // submitting garbage.
@@ -70,11 +73,13 @@ impl Inner {
         if self
             .cached
             .as_ref()
-            .is_none_or(|s| !s.matches(coded_w, coded_h, bit_depth))
+            .is_none_or(|(session, _)| !session.matches(coded_w, coded_h, bit_depth))
         {
-            self.cached = Some(DecoderSession::new(coded_w, coded_h, bit_depth)?);
+            let session = DecoderSession::new(coded_w, coded_h, bit_depth)?;
+            let readback = session.create_readback()?;
+            self.cached = Some((session, readback));
         }
-        let session = self.cached.as_ref().expect("cached set above");
+        let (session, readback) = self.cached.as_ref().expect("cached set above");
         let mut pic_params = crate::dxva::from_sps_pps(sps, config.pps);
         // Per-picture fields the SPS/PPS populator can't fill in:
         //
@@ -212,7 +217,8 @@ impl Inner {
         // handles BeginFrame → buffer Get/Release/Submit → EndFrame.
         session.submit_one_frame(&pic_params, &bitstream, &slices, iq_matrix.as_ref())?;
 
-        let planes = session.read_decoded_planes(
+        let planes = session.read_with(
+            readback,
             config.width,
             config.height,
             config.crop_left,

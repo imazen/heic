@@ -807,6 +807,39 @@ d3d11va_vs_rust_corpus_diff` to see the full corpus output;
 
 ## Investigation Notes
 
+### Native grid decode (2026-12-03)
+
+VA-API queues four independent surfaces before readback when the memory
+budget permits. The libva trace on a 48-tile photo shows 48 submissions
+and 48 successful synchronizations, with four pictures outstanding.
+The earlier trace reached one. An Intel iHD decode of the bundled Apple
+HDR grid failed during synchronization because the VA slice parser
+consumed an absent cross-slice filter flag before the wavefront entry
+points. The flag and deblocking fields now follow the PPS and slice
+header. The hardware gate reports exact RGB parity for all six corpus
+fixtures on Radeon and Intel iHD, plus the Main10 and grid regressions.
+
+Forced-backend Zenbench RGB8 measurements on the two 12 MP, 48-tile
+photos below compare with the single-surface VA-API fix as baseline.
+RGB8 digests before and after match within each backend. Android is an
+API 34 emulator measurement.
+
+| Backend | Photo A | Photo B |
+|---|---:|---:|
+| VA-API (Radeon) | 133 → 117 ms | 135 → 102 ms |
+| D3D11VA | 3,176 → 154 ms | 3,047 → 149 ms |
+| Media Foundation | 409 → 300 ms | 335 → 241 ms |
+| VideoToolbox | 243 → 61 ms | 239 → 60 ms |
+| MediaCodec | 7,362 → 287 ms | 7,354 → 357 ms |
+
+MediaCodec keeps compatible grid tiles in one stream and checks the
+presentation timestamp on output. If the decoder holds a picture until
+end-of-stream, it retries that tile in a fresh codec and retains the
+end-of-stream mode for subsequent compatible tiles. The emulator
+workflow checks the bundled HDR grid against Rust at every RGBA8 byte.
+The emulator's HEVC component rejects the synthetic grid's 48×48
+tiles on both revisions. The single-picture example remains at 316 ms.
+
 ### Metadata consolidation (2026-10-12)
 
 The published-source comparison and reusable validation commands live in

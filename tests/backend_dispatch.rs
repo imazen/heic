@@ -420,37 +420,78 @@ fn vaapi_grid_streaming_matches_full_decode() {
     if std::env::var_os("HEIC_VAAPI_HW").is_none() {
         return;
     }
-    let data = read_example();
+    let data = &include_bytes!("../testdata/features/grid.heic")[..];
+    let container = heic::heif::parse(data, &heic::Unstoppable).expect("grid container");
+    let primary = container.primary_item().expect("grid primary");
+    assert_eq!(primary.item_type, heic::heif::ItemType::Grid);
+    assert_eq!(
+        container
+            .get_item_references(primary.id, heic::heif::FourCC(*b"dimg"))
+            .len(),
+        4
+    );
     let config = DecoderConfig::new().with_backend(Backend::Vaapi);
-    let reference = DecoderConfig::new()
-        .with_backend(Backend::Rust)
-        .decode(&data, PixelLayout::Rgba8)
+    let rust = DecoderConfig::new().with_backend(Backend::Rust);
+    let reference = rust
+        .decode(data, PixelLayout::Rgba8)
         .expect("Rust reference");
+    let rust_frame = rust.decode_to_frame(data).expect("Rust planar reference");
+    let vaapi_frame = config.decode_to_frame(data).expect("VA-API grid frame");
+    assert_eq!(vaapi_frame.y_plane, rust_frame.y_plane);
+    assert_eq!(vaapi_frame.cb_plane, rust_frame.cb_plane);
+    assert_eq!(vaapi_frame.cr_plane, rust_frame.cr_plane);
+    let full = config
+        .decode(data, PixelLayout::Rgba8)
+        .expect("VA-API grid RGBA decode");
+    assert_eq!(
+        (full.width, full.height),
+        (reference.width, reference.height)
+    );
+    assert_eq!(full.data, reference.data);
     let mut pixels = vec![0; reference.data.len()];
     let dimensions = config
-        .decode_request(&data)
+        .decode_request(data)
         .with_output_layout(PixelLayout::Rgba8)
         .decode_into(&mut pixels)
         .expect("VA-API decode into caller buffer");
     assert_eq!(dimensions, (reference.width, reference.height));
     assert_eq!(pixels, reference.data);
 
-    struct StripSink(Vec<u8>);
+    // The 96×96 output fits, but the scratch budget allows only one
+    // 48×48 tile surface after applying the driver's alignment headroom.
+    let mut limits = heic::Limits::server_defaults();
+    limits.max_memory_bytes = Some(128 * 1024);
+    pixels.fill(0);
+    config
+        .decode_request(data)
+        .with_limits(&limits)
+        .with_output_layout(PixelLayout::Rgba8)
+        .decode_into(&mut pixels)
+        .expect("VA-API grid decode at the one-surface budget");
+    assert_eq!(pixels, reference.data);
+
+    #[derive(Default)]
+    struct StripSink {
+        bytes: Vec<u8>,
+        strips: usize,
+    }
     impl heic::RowSink for StripSink {
         fn demand(&mut self, _y: u32, _height: u32, min_bytes: usize) -> &mut [u8] {
-            let start = self.0.len();
-            self.0.resize(start + min_bytes, 0);
-            &mut self.0[start..]
+            self.strips += 1;
+            let start = self.bytes.len();
+            self.bytes.resize(start + min_bytes, 0);
+            &mut self.bytes[start..]
         }
     }
-    let mut sink = StripSink(Vec::new());
+    let mut sink = StripSink::default();
     let dimensions = config
-        .decode_request(&data)
+        .decode_request(data)
         .with_output_layout(PixelLayout::Rgba8)
         .decode_rows(&mut sink)
         .expect("VA-API decode rows");
     assert_eq!(dimensions, (reference.width, reference.height));
-    assert_eq!(sink.0, reference.data);
+    assert_eq!(sink.strips, 2);
+    assert_eq!(sink.bytes, reference.data);
 }
 
 /// VA-API vs Rust corpus diff via zensim-regress on the synthetic sub-corpus.
