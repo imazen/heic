@@ -3,19 +3,10 @@
 version = 4
 
 [[package]]
-name = "almost-enough"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2040cad221332dbe816267e6f2b55032f53a297ceb4d97f8e612df471aa6dbc"
-dependencies = [
- "enough",
-]
-
-[[package]]
 name = "archmage"
-version = "0.9.30"
+version = "0.9.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15785ee3576fbd41276a25f063b1e6b5bf323af9b4924632e25a8de6a3065f06"
+checksum = "2261f8722a6b01db495cddca47194ddcb293747025192ae189ab5412e724e358"
 dependencies = [
  "archmage-macros",
  "safe_unaligned_simd",
@@ -24,9 +15,9 @@ dependencies = [
 
 [[package]]
 name = "archmage-macros"
-version = "0.9.30"
+version = "0.9.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce7707714970d5cf476caccbae2d282000c6c14ca5aada878e722a10d8e1c153"
+checksum = "4cbd5e93a65bd3c08bc1f8fdddc1eff1f42a39bf2b4395f11281eb939d097ba8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -85,13 +76,13 @@ checksum = "877362cb7b70d1c617f0cd3c67708bd58d894a86af5104018e2c10ebaee3c02f"
 
 [[package]]
 name = "garb"
-version = "0.2.8"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b968bb36272be4662f264fd123e96915e7dd51c8ca529c2d35f621817ff4207"
+checksum = "e0734bf365f566a14a7a4898f9907c3292030fa0c6bbc68ec85c57f9d2eddee5"
 dependencies = [
  "archmage",
- "bytemuck",
- "paste",
+ "magetypes",
+ "pastey",
 ]
 
 [[package]]
@@ -112,7 +103,6 @@ dependencies = [
  "archmage",
  "bytemuck",
  "enough",
- "garb",
  "heic-core",
  "how-far",
  "imgref",
@@ -125,6 +115,7 @@ dependencies = [
  "zencodec",
  "zenmeta",
  "zenpixels",
+ "zenpixels-convert",
 ]
 
 [[package]]
@@ -132,6 +123,7 @@ name = "heic-core"
 version = "0.2.0"
 dependencies = [
  "archmage",
+ "bytemuck",
  "enough",
  "magetypes",
  "safe_unaligned_simd",
@@ -184,24 +176,33 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linear-srgb"
-version = "0.6.12"
+version = "0.6.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0e61c33d85bc56dcaf27cdf48ca32b8e34af7236584eb1d8a47316c49e0be1"
+checksum = "d4ffe3af448af69d23b698e29a3dbdff509161a13916b6c95a4c1d3cee308a0b"
 dependencies = [
  "archmage",
- "bytemuck",
+ "magemath",
  "magetypes",
  "num-traits",
 ]
 
 [[package]]
-name = "magetypes"
-version = "0.9.30"
+name = "magemath"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5726fd3335b1d2814036c420a5c8d105abcc0e0b43eebb477e48f8c725fc8fb2"
+checksum = "62f25cb4021b6804927a86171a7263361f19bfce90440967c712c042ce444780"
 dependencies = [
  "archmage",
- "libm",
+ "magetypes",
+]
+
+[[package]]
+name = "magetypes"
+version = "0.9.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c97530899f0a93eebffd5e8a9ce8e733e35236e7349ada63ad4126142014bf45"
+dependencies = [
+ "archmage",
  "rustversion",
 ]
 
@@ -228,10 +229,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "paste"
-version = "1.0.15"
+name = "pastey"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "proc-macro2"
@@ -323,7 +324,7 @@ dependencies = [
 [[package]]
 name = "ultrahdr-core"
 version = "0.6.0"
-source = "git+https://github.com/imazen/ultrahdr?rev=7e9d296c9e037e626234c9f0e8673d48278f83f0#7e9d296c9e037e626234c9f0e8673d48278f83f0"
+source = "git+https://github.com/imazen/ultrahdr?rev=7ad382093408c9d5f137cd4f61cc780d0a2f4500#7ad382093408c9d5f137cd4f61cc780d0a2f4500"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -331,6 +332,7 @@ dependencies = [
  "half",
  "linear-srgb",
  "magetypes",
+ "num-traits",
  "thiserror",
  "whereat",
  "zencodec",
@@ -360,10 +362,10 @@ checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
 
 [[package]]
 name = "zencodec"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=feb09f9fd25e90e49a30d7161db8f3b558dfb2a6#feb09f9fd25e90e49a30d7161db8f3b558dfb2a6"
+version = "0.3.0"
+source = "git+https://github.com/imazen/zencodec?rev=ee9264a261ba13bb26d8d17199ed01c45f10b80d#ee9264a261ba13bb26d8d17199ed01c45f10b80d"
 dependencies = [
- "almost-enough",
+ "bytemuck",
  "enough",
  "how-far",
  "spin",
@@ -373,8 +375,8 @@ dependencies = [
 
 [[package]]
 name = "zenmeta"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=feb09f9fd25e90e49a30d7161db8f3b558dfb2a6#feb09f9fd25e90e49a30d7161db8f3b558dfb2a6"
+version = "0.2.0"
+source = "git+https://github.com/imazen/zencodec?rev=ee9264a261ba13bb26d8d17199ed01c45f10b80d#ee9264a261ba13bb26d8d17199ed01c45f10b80d"
 dependencies = [
  "zencodec",
  "zenpixels",
@@ -382,8 +384,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels"
-version = "0.2.17"
-source = "git+https://github.com/imazen/zenpixels?rev=283655c5424e0ad7ebc6d2acd94670fac1e29158#283655c5424e0ad7ebc6d2acd94670fac1e29158"
+version = "0.5.0"
+source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
 dependencies = [
  "bytemuck",
  "imgref",
@@ -393,17 +395,19 @@ dependencies = [
 
 [[package]]
 name = "zenpixels-convert"
-version = "0.2.17"
-source = "git+https://github.com/imazen/zenpixels?rev=283655c5424e0ad7ebc6d2acd94670fac1e29158#283655c5424e0ad7ebc6d2acd94670fac1e29158"
+version = "0.5.0"
+source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
 dependencies = [
  "archmage",
  "bytemuck",
+ "enough",
  "garb",
+ "how-far",
  "libm",
  "linear-srgb",
+ "magemath",
  "magetypes",
  "once_cell",
- "paste",
  "whereat",
  "zenpixels",
 ]

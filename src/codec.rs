@@ -15,25 +15,26 @@
 
 use alloc::borrow::Cow;
 
-use rgb::{Rgb, Rgba};
+use zencodec::advanced::Supplements;
+use zencodec::decode::Unsupported;
 use zencodec::decode::{
     DecodeCapabilities, DecodeOutput, DecodePolicy, DecodeRowSink, OutputInfo,
     negotiate_pixel_format,
 };
+use zencodec::gainmap::{GainMapInfo, GainMapPresence};
 use zencodec::{
-    ContentLightLevel, GainMapInfo, GainMapPresence, ImageFormat, ImageInfo, ImageSequence,
-    MasteringDisplay, Orientation, ResourceLimits, Supplements, ThreadingPolicy, Unsupported,
+    ContentLightLevel, ImageFormat, ImageInfo, ImageSequence, MasteringDisplay, Orientation,
+    ResourceLimits, ThreadingPolicy,
 };
-use zenpixels::{Cicp, ColorPrimaries, PixelBuffer, PixelDescriptor, TransferFunction};
+use zenpixels::{
+    Cicp, ColorOrigin, HdrMetadata, PixelBuf, PixelFormat, PixelView, SampleLayout, SampleType,
+};
 
-use how_far::{Pulse as _, Report as _};
+use how_far::Pulse;
 use whereat::{At, ResultAtExt, at};
 
 use crate::auxiliary::AuxiliaryImageType;
 use crate::error::HeicError;
-
-// Retain the complete observer and combine the legacy explicit stop policy.
-use crate::observation::observation;
 
 /// Metadata about auxiliary images in a HEIC file.
 ///
@@ -41,6 +42,7 @@ use crate::observation::observation;
 /// decoded HEIC file contains auxiliary images (depth maps, gain maps, etc.).
 ///
 /// Access via `output.extensions().get::<HeicAuxiliaryInfo>()`.
+/// The original HEIF orientation is available as a separate `Orientation` extension.
 #[derive(Debug, Clone)]
 pub struct HeicAuxiliaryInfo {
     /// Whether the file contains a depth auxiliary image.
@@ -58,7 +60,7 @@ pub struct HeicAuxiliaryInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct HeicSourceEncoding;
 
-impl zencodec::SourceEncodingDetails for HeicSourceEncoding {
+impl zencodec::decode::SourceEncodingDetails for HeicSourceEncoding {
     fn source_generic_quality(&self) -> Option<f32> {
         None // Cannot recover quality from HEVC headers
     }
@@ -85,7 +87,6 @@ static HEIC_DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
     .with_cicp(true)
     .with_stop(true)
     .with_cheap_probe(true)
-    .with_decode_into(true)
     .with_streaming(true)
     .with_hdr(true)
     .with_native_16bit(true)
@@ -101,12 +102,12 @@ static HEIC_DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
 // ── Supported descriptors ──────────────────────────────────────────────────
 
 /// Pixel formats this decoder can produce natively (8-bit and 16-bit).
-static DECODE_DESCRIPTORS: &[PixelDescriptor] = &[
-    PixelDescriptor::RGB8_SRGB,
-    PixelDescriptor::RGBA8_SRGB,
-    PixelDescriptor::BGRA8_SRGB,
-    PixelDescriptor::RGB16_SRGB,
-    PixelDescriptor::RGBA16_SRGB,
+static DECODE_DESCRIPTORS: &[PixelFormat] = &[
+    PixelFormat::RGB8_SRGB,
+    PixelFormat::RGBA8_SRGB,
+    PixelFormat::BGRA8_SRGB,
+    PixelFormat::RGB16_SRGB,
+    PixelFormat::RGBA16_SRGB,
 ];
 
 // ── Decoder Config ─────────────────────────────────────────────────────────
@@ -208,7 +209,7 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
         &[ImageFormat::Heic]
     }
 
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
         DECODE_DESCRIPTORS
     }
 
@@ -230,7 +231,7 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
         // the output strip-by-strip), so it is a safe upper bound. The HEVC
         // AV1-tile/grid assembly buffers it covers are heic's own; the inner
         // HEVC decoder's transient per-CTU scratch is bounded and not modelled.
-        let layout = layout_for_descriptor(image.descriptor());
+        let layout = layout_for_descriptor(image.pixel_format());
         let peak = crate::DecoderConfig::estimate_memory(image.width(), image.height(), layout);
 
         // Wall time: HEVC intra decode is heavy. Measured single-thread on this
@@ -253,13 +254,12 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
         let extract_depth = self.extract_depth;
         HeicDecodeJob {
             config: self,
-            stop: None,
             pulse: None,
             limits: ResourceLimits::none(),
             policy: None,
             extract_gain_map,
             extract_depth,
-            gain_map_render: zencodec::GainMapRender::default(),
+            gain_map_render: zencodec::decode::GainMapRender::default(),
         }
     }
 }
@@ -272,7 +272,6 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
 /// inherited from [`HeicDecoderConfig`] and can be overridden per-job.
 pub struct HeicDecodeJob {
     config: HeicDecoderConfig,
-    stop: Option<zencodec::StopToken>,
     pulse: Option<how_far::SharedPulse>,
     limits: ResourceLimits,
     policy: Option<DecodePolicy>,
@@ -280,11 +279,9 @@ pub struct HeicDecodeJob {
     pub extract_gain_map: bool,
     /// Whether to decode the depth map when present (default: `false`).
     pub extract_depth: bool,
-    /// Gain-map rendition intent (zencodec 0.1.21). `Components` (and
-    /// `ReconstructHdr`, downgraded — heic surfaces, it does not apply)
-    /// additionally surfaces the decoded gain map as a
-    /// [`zencodec::decode::DecodedGainMap`]. Default `BaseOnly`.
-    gain_map_render: zencodec::GainMapRender,
+    /// Select the base, registered gain-map components, or HDR reconstruction.
+    /// The default is `BaseOnly`.
+    gain_map_render: zencodec::decode::GainMapRender,
 }
 
 /// Apply [`DecodePolicy`] to an [`ImageInfo`], stripping metadata fields
@@ -339,7 +336,11 @@ impl HeicDecodeJob {
     // line per method.
 
     fn probe_inner(&self, data: &[u8]) -> Result<ImageInfo, At<HeicError>> {
-        crate::error::check_stop(&observation(self.pulse.as_ref(), self.stop.as_ref()))?;
+        let pulse = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
@@ -358,19 +359,21 @@ impl HeicDecodeJob {
     }
 
     fn probe_full_inner(&self, data: &[u8]) -> Result<ImageInfo, At<HeicError>> {
+        let pulse = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
         let native = crate::ImageInfo::from_bytes(data).map_err(probe_error_to_heic)?;
         // Parse the HEIF container once and extract all metadata from it
-        let observation = observation(self.pulse.as_ref(), self.stop.as_ref());
-        crate::error::check_stop(&observation)?;
-        let stop_ref: &dyn enough::Stop = &observation;
-        let container = crate::decode::optional_unless_stopped(crate::heif::parse(data, stop_ref))?;
+        let container = crate::decode::optional_unless_stopped(crate::heif::parse(data, pulse))?;
         let apply = will_auto_orient(self.config.orientation);
         let intrinsic = container
             .as_ref()
-            .and_then(|c| c.primary_item())
+            .and_then(|c| c.base_rendition_item())
             .map(|it| compose_orientation(&it.transforms))
             .unwrap_or(Orientation::Identity);
         let (w, h, orientation) =
@@ -390,18 +393,22 @@ impl HeicDecodeJob {
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
-        let observation = observation(self.pulse.as_ref(), self.stop.as_ref());
-        crate::error::check_stop(&observation)?;
-        let stop_ref: &dyn enough::Stop = &observation;
+        let stop_ref = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
         // Mirrors `HeicDecoder::decode_inner`: ReconstructHdr applies the gain
         // map; Components or `extract_gain_map` decode and attach it, whatever
         // the render mode (both can hold at once).
         let render = self.gain_map_render;
         let policy = self.policy.as_ref();
         let opts = Options {
-            apply_gain_map: matches!(render, zencodec::GainMapRender::ReconstructHdr { .. }),
+            apply_gain_map: matches!(
+                render,
+                zencodec::decode::GainMapRender::ReconstructHdr { .. }
+            ),
             attach_gain_map: self.extract_gain_map
-                || matches!(render, zencodec::GainMapRender::Components),
+                || matches!(render, zencodec::decode::GainMapRender::Components),
             decode_depth: self.extract_depth,
             keep_icc: policy.is_none_or(|p| p.resolve_icc(true)),
             keep_exif: policy.is_none_or(|p| p.resolve_exif(true)),
@@ -411,49 +418,53 @@ impl HeicDecodeJob {
     }
 
     fn output_info_inner(&self, data: &[u8]) -> Result<OutputInfo, At<HeicError>> {
-        crate::error::check_stop(&observation(self.pulse.as_ref(), self.stop.as_ref()))?;
+        let pulse = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
         let native = crate::ImageInfo::from_bytes(data).map_err(probe_error_to_heic)?;
-        let available = available_descriptors(native.has_alpha, native.bit_depth);
-        let base_desc = available[0]; // default for this image
-        let desc = cicp_descriptor(
-            base_desc,
-            native.color_primaries,
-            native.transfer_characteristics,
-        );
-        // Report the post-orientation output dims + what the decoder applies:
-        // `Correct` bakes the intrinsic orientation (output = display dims);
-        // `Preserve` applies nothing (output = stored dims, caller orients).
+        let container = crate::heif::parse(data, pulse)?;
+        let primary = container.base_rendition_item();
+        let intrinsic = primary.as_ref().map_or(Orientation::Identity, |item| {
+            compose_orientation(&item.transforms)
+        });
         let apply = will_auto_orient(self.config.orientation);
-        let intrinsic = primary_orientation(data);
-        let (w, h, _) =
+        let (w, h, pending) =
             reported_dims_and_orientation(native.width, native.height, intrinsic, apply);
-        let orientation_applied = if apply {
-            intrinsic
-        } else {
-            Orientation::Identity
-        };
-        Ok(OutputInfo::full_decode(w, h, desc).with_orientation_applied(orientation_applied))
+        let info = build_image_info_lightweight(&native, w, h, pending);
+        let info = apply_policy(
+            self.policy.as_ref(),
+            with_container_color(info, &native, &container, primary.as_ref()),
+        );
+        let available = available_descriptors(native.has_alpha, native.bit_depth);
+        let spec = decoded_spec(available[0].layout(), &info)?;
+        Ok(
+            OutputInfo::full_decode(w, h, spec).with_orientation_applied(if apply {
+                intrinsic
+            } else {
+                Orientation::Identity
+            }),
+        )
     }
 
     fn decoder_inner<'a>(
-        mut self,
+        self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<HeicDecoder<'a>, At<HeicError>> {
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
         let thread_count = policy_to_threads(self.limits.threading());
-        let stop = self.stop.take();
         let limits = self.native_limits();
         Ok(HeicDecoder {
             config: self.config,
             data,
             preferred: preferred.to_vec(),
-            stop,
             pulse: self.pulse,
             limits,
             thread_count,
@@ -468,75 +479,89 @@ impl HeicDecodeJob {
         self,
         data: Cow<'a, [u8]>,
         sink: &mut dyn DecodeRowSink,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<OutputInfo, At<HeicError>> {
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
-        crate::error::check_stop(&observation(self.pulse.as_ref(), self.stop.as_ref()))?;
-        let pulse = self.pulse.clone();
-        let stop = self.stop.clone();
-        let observation = observation(pulse.as_ref(), stop.as_ref());
-        crate::error::check_stop(&observation)?;
+        let retained_pulse = self.pulse.clone();
+        let pulse = retained_pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
+        let pi = crate::ImageInfo::from_bytes(&data).map_err(probe_error_to_heic)?;
+        let container = crate::heif::parse(&data, pulse)?;
+        let primary = container.base_rendition_item();
+        let intrinsic = primary.as_ref().map_or(Orientation::Identity, |item| {
+            compose_orientation(&item.transforms)
+        });
+        let reconstructing =
+            if let zencodec::decode::GainMapRender::ReconstructHdr { target_headroom } =
+                self.gain_map_render
+                && pi.has_gain_map
+            {
+                reconstruction_request(&container, target_headroom)?.is_some()
+            } else {
+                false
+            };
+        let applied = if will_auto_orient(self.config.orientation) || reconstructing {
+            intrinsic
+        } else {
+            Orientation::Identity
+        };
 
-        // Probe for image properties
-        let probe_info = crate::ImageInfo::from_bytes(&data).ok();
-        let has_alpha = probe_info.as_ref().is_some_and(|pi| pi.has_alpha);
-        let bit_depth = probe_info.as_ref().map_or(8, |pi| pi.bit_depth);
-
-        // Negotiate output format
-        let available = available_descriptors(has_alpha, bit_depth);
+        let available = available_descriptors(pi.has_alpha, pi.bit_depth);
         let negotiated = negotiate_pixel_format(preferred, &available).ok_or_else(|| {
             at!(HeicError::UnsupportedOperation(
                 zencodec::UnsupportedOperation::PixelFormat
             ))
         })?;
-
-        if is_16bit(negotiated) {
-            // 16-bit: full decode, then push rows
-            let dec = self.decoder_inner(data, preferred)?;
-            let output = dec.decode_inner()?;
-            let ps = output.pixels();
-            let desc = ps.descriptor();
-            let w = ps.width();
-            let h = ps.rows();
-            crate::error::check_stop(&observation)?;
-            sink.begin(w, h, desc)
+        if is_16bit(&negotiated)
+            || primary
+                .as_ref()
+                .is_some_and(|item| !item.transforms.is_empty())
+            || !matches!(
+                self.gain_map_render,
+                zencodec::decode::GainMapRender::BaseOnly
+            )
+        {
+            let output = self.decoder_inner(data, preferred)?.decode_inner()?;
+            let pixels = output.pixels();
+            let (width, height) = (pixels.width(), pixels.height());
+            let desc = pixels.format().clone();
+            crate::error::check_stop(pulse)?;
+            sink.begin(width, height, desc.clone())
                 .map_err(|e| at!(HeicError::Sink(e)))?;
-            crate::error::check_stop(&observation)?;
-            let mut dst = sink
-                .provide_next_buffer(0, h, w, desc)
+            crate::error::check_stop(pulse)?;
+            sink.push_rows(zencodec::decode::BatchMeta::final_rows(0), pixels)
                 .map_err(|e| at!(HeicError::Sink(e)))?;
-            for row in 0..h {
-                crate::error::check_stop(&observation)?;
-                dst.row_mut(row).copy_from_slice(ps.row(row));
-            }
-            drop(dst);
-            crate::error::check_stop(&observation)?;
+            crate::error::check_stop(pulse)?;
             sink.finish().map_err(|e| at!(HeicError::Sink(e)))?;
-            crate::error::check_stop(&observation)?;
-            let info = output.info();
-            return Ok(OutputInfo::full_decode(info.width, info.height, desc));
+            return Ok(
+                OutputInfo::full_decode(width, height, desc).with_orientation_applied(applied)
+            );
         }
 
         // 8-bit: use native decode_rows for grid streaming
-        let layout = descriptor_to_layout(negotiated);
-        let desc = if let Some(ref pi) = probe_info {
-            cicp_descriptor(
-                layout_to_descriptor(layout),
-                pi.color_primaries,
-                pi.transfer_characteristics,
-            )
-        } else {
-            layout_to_descriptor(layout)
-        };
+        let layout = descriptor_to_layout(&negotiated);
+        let info = build_image_info_lightweight(&pi, pi.width, pi.height, Orientation::Identity);
+        let info = apply_policy(
+            self.policy.as_ref(),
+            with_item_hdr(
+                with_container_color(info, &pi, &container, primary.as_ref()),
+                primary.as_ref(),
+            ),
+        );
+        let desc = decoded_spec(layout_to_descriptor(layout).layout(), &info)?;
 
-        // Stream decode via native decode_rows, adapting to zencodec sink
-        let probe_width = probe_info.as_ref().map_or(0, |pi| pi.width);
+        // Stream decode via native decode_rows, adapting to zencodec sink.
         let mut adapter = RowSinkAdapter {
             inner: sink,
-            descriptor: desc,
-            width: probe_width,
+            pulse,
+            descriptor: desc.clone(),
+            origin: color_origin(&info, native_cicp(&pi, Some(&container))),
+            hdr: hdr_metadata(&info),
+            width: pi.width,
             strip_buf: alloc::vec::Vec::new(),
             pending_y: None,
             pending_height: 0,
@@ -553,83 +578,69 @@ impl HeicDecodeJob {
         if let Some(ref limits) = native_limits {
             req = req.with_limits(limits);
         }
-        req = req.with_pulse(Some(&observation));
+        req = req.with_pulse(Some(pulse));
         if thread_count > 0 {
             req = req.with_max_threads(thread_count);
         }
 
-        // Call begin with probe dimensions if available
-        let probe_height = probe_info.as_ref().map_or(0, |pi| pi.height);
         adapter
             .inner
-            .begin(probe_width, probe_height, desc)
+            .begin(pi.width, pi.height, desc.clone())
             .map_err(|e| at!(HeicError::Sink(e)))?;
 
-        crate::error::check_stop(&observation)?;
+        crate::error::check_stop(pulse)?;
         let (w, h) = req.decode_rows(&mut adapter)?;
         // Check for deferred sink errors from demand() calls
         adapter.take_deferred_error()?;
         // Flush the last strip that was written by the native decoder
-        crate::error::check_stop(&observation)?;
         adapter.flush_pending()?;
+        crate::error::check_stop(pulse)?;
         adapter
             .inner
             .finish()
             .map_err(|e| at!(HeicError::Sink(e)))?;
-        crate::error::check_stop(&observation)?;
         Ok(OutputInfo::full_decode(w, h, desc))
     }
 
     fn streaming_decoder_inner<'a>(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<HeicStreamDecoder, At<HeicError>> {
-        self.limits
-            .check_input_size(data.len() as u64)
-            .map_err(|e| at!(HeicError::ResourceLimit(e)))?;
-        let thread_count = policy_to_threads(self.limits.threading());
-        HeicStreamDecoder::new(
-            &data,
-            preferred,
-            self.native_limits().as_ref(),
-            self.stop,
-            self.pulse,
-            thread_count,
-        )
+        HeicStreamDecoder::new(self.decoder_inner(data, preferred)?)
     }
 }
 
 /// Build the "available descriptors" list for format negotiation based on
 /// image properties (alpha, bit depth).
-fn available_descriptors(has_alpha: bool, bit_depth: u8) -> alloc::vec::Vec<PixelDescriptor> {
+fn available_descriptors(has_alpha: bool, bit_depth: u8) -> alloc::vec::Vec<PixelFormat> {
     let mut available = alloc::vec::Vec::with_capacity(5);
     if bit_depth > 8 {
         // 16-bit formats first when source is >8-bit
         if has_alpha {
-            available.push(PixelDescriptor::RGBA16_SRGB);
-            available.push(PixelDescriptor::RGB16_SRGB);
+            available.push(PixelFormat::RGBA16_SRGB);
+            available.push(PixelFormat::RGB16_SRGB);
         } else {
-            available.push(PixelDescriptor::RGB16_SRGB);
-            available.push(PixelDescriptor::RGBA16_SRGB);
+            available.push(PixelFormat::RGB16_SRGB);
+            available.push(PixelFormat::RGBA16_SRGB);
         }
     }
     // 8-bit formats
     if has_alpha {
-        available.push(PixelDescriptor::RGBA8_SRGB);
-        available.push(PixelDescriptor::BGRA8_SRGB);
-        available.push(PixelDescriptor::RGB8_SRGB);
+        available.push(PixelFormat::RGBA8_SRGB);
+        available.push(PixelFormat::BGRA8_SRGB);
+        available.push(PixelFormat::RGB8_SRGB);
     } else {
-        available.push(PixelDescriptor::RGB8_SRGB);
-        available.push(PixelDescriptor::RGBA8_SRGB);
-        available.push(PixelDescriptor::BGRA8_SRGB);
+        available.push(PixelFormat::RGB8_SRGB);
+        available.push(PixelFormat::RGBA8_SRGB);
+        available.push(PixelFormat::BGRA8_SRGB);
     }
     available
 }
 
 /// Check whether a negotiated descriptor is a 16-bit format.
-fn is_16bit(desc: PixelDescriptor) -> bool {
-    desc == PixelDescriptor::RGB16_SRGB || desc == PixelDescriptor::RGBA16_SRGB
+fn is_16bit(desc: &PixelFormat) -> bool {
+    desc.layout().sample() == SampleType::U16
 }
 
 /// Pick the native [`crate::PixelLayout`] that best bounds the output buffer
@@ -639,19 +650,19 @@ fn is_16bit(desc: PixelDescriptor) -> bool {
 /// representable here — but the estimate's dominant term is the u16 YCbCr
 /// working set from `estimate_memory`, which already scales with bit depth, so
 /// an alpha-presence choice (Rgb8 vs Rgba8) is a sound conservative bound.
-fn layout_for_descriptor(desc: &PixelDescriptor) -> crate::PixelLayout {
-    if desc.has_alpha() {
+fn layout_for_descriptor(desc: &PixelFormat) -> crate::PixelLayout {
+    if desc.layout().order().has_alpha_slot() {
         crate::PixelLayout::Rgba8
     } else {
         crate::PixelLayout::Rgb8
     }
 }
 
-/// Map a negotiated PixelDescriptor to a native PixelLayout for 8-bit decode.
-fn descriptor_to_layout(desc: PixelDescriptor) -> crate::PixelLayout {
-    if desc.pixel_format() == PixelDescriptor::BGRA8_SRGB.pixel_format() {
+/// Map a negotiated PixelFormat to a native PixelLayout for 8-bit decode.
+fn descriptor_to_layout(desc: &PixelFormat) -> crate::PixelLayout {
+    if desc.layout() == SampleLayout::BGRA8 {
         crate::PixelLayout::Bgra8
-    } else if desc.pixel_format() == PixelDescriptor::RGBA8_SRGB.pixel_format() {
+    } else if desc.layout() == SampleLayout::RGBA8 {
         crate::PixelLayout::Rgba8
     } else {
         crate::PixelLayout::Rgb8
@@ -664,14 +675,13 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     type StreamDec = HeicStreamDecoder;
     type AnimationFrameDec = Unsupported<At<zencodec::CodecError>>;
 
-    fn with_stop(mut self, stop: zencodec::StopToken) -> Self {
-        self.stop = Some(stop);
-        self
-    }
-
     fn with_pulse(mut self, pulse: how_far::SharedPulse) -> Self {
         self.pulse = Some(pulse);
         self
+    }
+
+    fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
+        HeicError::Sink(err).into()
     }
 
     fn with_limits(mut self, limits: ResourceLimits) -> Self {
@@ -680,17 +690,26 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     }
 
     /// heic applies gain maps natively (`reconstructs_hdr()` is `true`):
-    /// `ReconstructHdr` decodes the SDR base, applies the Apple HDR gain map
-    /// via ultrahdr-core, and returns linear f32/f16 HDR pixels with the
-    /// content-light-level / mastering-display envelope populated.
-    fn with_gain_map_render(mut self, render: zencodec::GainMapRender) -> Self {
+    /// `ReconstructHdr` applies the Apple or ISO gain map and delivers
+    /// linear floating-point samples with measured content-light levels.
+    fn with_gain_map_render(mut self, render: zencodec::decode::GainMapRender) -> Self {
         self.gain_map_render = render;
         self
     }
 
-    fn with_policy(mut self, policy: DecodePolicy) -> Self {
+    fn try_set_policy(
+        &mut self,
+        policy: DecodePolicy,
+    ) -> Result<(), zencodec::UnsupportedOperation> {
+        let mut unsupported = policy;
+        unsupported.allow_icc = None;
+        unsupported.allow_exif = None;
+        unsupported.allow_xmp = None;
+        if unsupported != DecodePolicy::none() {
+            return Err(zencodec::UnsupportedOperation::DecodePolicy);
+        }
         self.policy = Some(policy);
-        self
+        Ok(())
     }
 
     fn with_orientation(mut self, hint: zencodec::OrientationHint) -> Self {
@@ -726,7 +745,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     fn decoder(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<HeicDecoder<'a>, At<zencodec::CodecError>> {
         self.decoder_inner(data, preferred)
             .map_err(zencodec::CodecError::of)
@@ -736,7 +755,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
         self,
         data: Cow<'a, [u8]>,
         sink: &mut dyn DecodeRowSink,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<OutputInfo, At<zencodec::CodecError>> {
         self.push_decoder_inner(data, sink, preferred)
             .map_err(zencodec::CodecError::of)
@@ -745,7 +764,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     fn streaming_decoder(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<HeicStreamDecoder, At<zencodec::CodecError>> {
         self.streaming_decoder_inner(data, preferred)
             .map_err(zencodec::CodecError::of)
@@ -754,7 +773,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     fn animation_frame_decoder(
         self,
         _data: Cow<'a, [u8]>,
-        _preferred: &[PixelDescriptor],
+        _preferred: &[PixelFormat],
     ) -> Result<Unsupported<At<zencodec::CodecError>>, At<zencodec::CodecError>> {
         // Invocation-origin, not image-bytes-origin: HEIC has no concept of
         // an animation at all, so this is "the caller asked for an
@@ -771,7 +790,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
     /// the items a decode needs is a follow-up.
     fn dyn_incremental_decoder(
         self,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<
         alloc::boxed::Box<zencodec::decode::DynIncrementalDecoder>,
         zencodec::decode::BoxedError,
@@ -791,7 +810,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for HeicDecodeJob {
 /// flushes it to the zencodec sink on the next `demand()` call.
 struct RowSinkAdapter<'a> {
     inner: &'a mut dyn DecodeRowSink,
-    descriptor: PixelDescriptor,
+    pulse: &'a dyn Pulse,
+    descriptor: PixelFormat,
+    origin: ColorOrigin,
+    hdr: HdrMetadata,
     width: u32,
     strip_buf: alloc::vec::Vec<u8>,
     /// Pending strip that was written by the native decoder but not yet
@@ -806,17 +828,19 @@ impl RowSinkAdapter<'_> {
     /// Flush any pending strip data to the zencodec sink.
     fn flush_pending(&mut self) -> Result<(), At<HeicError>> {
         if let Some(y) = self.pending_y.take() {
-            let bpp = self.descriptor.bytes_per_pixel();
-            let row_bytes = self.width as usize * bpp;
-            let mut dst = self
-                .inner
-                .provide_next_buffer(y, self.pending_height, self.width, self.descriptor)
+            crate::error::check_stop(self.pulse)?;
+            let pixels = PixelView::from_bytes(
+                &self.strip_buf,
+                self.width,
+                self.pending_height,
+                &self.descriptor,
+            )
+            .map_err_at(|_| HeicError::InvalidData("invalid decoded strip"))?
+            .with_hdr(self.hdr)
+            .with_origin(&self.origin);
+            self.inner
+                .push_rows(zencodec::decode::BatchMeta::final_rows(y), pixels)
                 .map_err(|e| at!(HeicError::Sink(e)))?;
-            for row in 0..self.pending_height {
-                let src_start = row as usize * row_bytes;
-                dst.row_mut(row)
-                    .copy_from_slice(&self.strip_buf[src_start..src_start + row_bytes]);
-            }
         }
         Ok(())
     }
@@ -824,8 +848,8 @@ impl RowSinkAdapter<'_> {
     /// Flush pending strip, storing any error for later propagation.
     /// Used inside `demand()` which cannot return `Result`.
     fn flush_pending_deferred(&mut self) {
-        if let Err(e) = self.flush_pending() {
-            self.deferred_error = Some(e);
+        if self.deferred_error.is_none() {
+            self.deferred_error = self.flush_pending().err();
         }
     }
 
@@ -840,14 +864,6 @@ impl RowSinkAdapter<'_> {
 
 impl crate::RowSink for RowSinkAdapter<'_> {
     fn demand(&mut self, y: u32, height: u32, min_bytes: usize) -> &mut [u8] {
-        // Infer width if not set from probe
-        if self.width == 0 {
-            let bpp = self.descriptor.bytes_per_pixel();
-            if height > 0 && bpp > 0 {
-                self.width = (min_bytes / height as usize / bpp) as u32;
-            }
-        }
-
         // Flush the previous strip to the zencodec sink
         self.flush_pending_deferred();
 
@@ -867,8 +883,7 @@ impl crate::RowSink for RowSinkAdapter<'_> {
 pub struct HeicDecoder<'a> {
     config: HeicDecoderConfig,
     data: Cow<'a, [u8]>,
-    preferred: alloc::vec::Vec<PixelDescriptor>,
-    stop: Option<zencodec::StopToken>,
+    preferred: alloc::vec::Vec<PixelFormat>,
     pulse: Option<how_far::SharedPulse>,
     limits: Option<crate::Limits>,
     /// Thread count from threading policy (0 = unlimited/default).
@@ -878,7 +893,7 @@ pub struct HeicDecoder<'a> {
     extract_gain_map: bool,
     /// Whether to decode the depth map when present.
     extract_depth: bool,
-    gain_map_render: zencodec::GainMapRender,
+    gain_map_render: zencodec::decode::GainMapRender,
 }
 
 impl zencodec::decode::Decode for HeicDecoder<'_> {
@@ -894,10 +909,12 @@ impl HeicDecoder<'_> {
     /// returning the native `At<HeicError>` unchanged — see the `*_inner`
     /// comment on `impl HeicDecodeJob` for the rationale.
     fn decode_inner(self) -> Result<DecodeOutput, At<HeicError>> {
-        let observation = observation(self.pulse.as_ref(), self.stop.as_ref());
-        crate::error::check_stop(&observation)?;
-        let mut progress =
-            crate::progress::Sequence::new(&observation, &["Base pixels", "Supplements"]);
+        let pulse = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
+        let mut progress = crate::progress::Sequence::new(pulse, &["Base pixels", "Supplements"]);
         let result = (|| {
             let data: &[u8] = &self.data;
             let preferred = &self.preferred;
@@ -925,9 +942,9 @@ impl HeicDecoder<'_> {
             // base; ReconstructHdr applies the gain map natively. Unknown future
             // modes are refused, never mis-rendered.
             let (surface_components, reconstruct_target) = match self.gain_map_render {
-                zencodec::GainMapRender::BaseOnly => (false, None),
-                zencodec::GainMapRender::Components => (true, None),
-                zencodec::GainMapRender::ReconstructHdr { target_headroom } => {
+                zencodec::decode::GainMapRender::BaseOnly => (false, None),
+                zencodec::decode::GainMapRender::Components => (true, None),
+                zencodec::decode::GainMapRender::ReconstructHdr { target_headroom } => {
                     (false, Some(target_headroom))
                 }
                 _ => {
@@ -941,270 +958,253 @@ impl HeicDecoder<'_> {
                     )));
                 }
             };
-            let reconstructing = reconstruct_target.is_some()
-                && probe_info.as_ref().is_some_and(|pi| pi.has_gain_map);
-            // HEIC gain-map items are stored display-oriented (they carry no
-            // irot/imir of their own), while the primary may. Reconstruct in
-            // display space so the gain map and the base align — otherwise the
-            // apply would stretch a portrait gain map across a landscape base.
-            // `report_orientation` below then correctly reports Identity.
+            let container =
+                crate::decode::optional_unless_stopped(crate::heif::parse(data, pulse))?;
+            let reconstruction = if let Some(target) = reconstruct_target
+                && probe_info.as_ref().is_some_and(|pi| pi.has_gain_map)
+            {
+                let container = container
+                    .as_ref()
+                    .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
+                reconstruction_request(container, target)?
+            } else {
+                None
+            };
+            let reconstructing = reconstruction.is_some();
+            let use_wide_base = bit_depth > 8
+                && reconstructing
+                && container
+                    .as_ref()
+                    .and_then(crate::decode::find_tmap_gain_map)
+                    .is_some();
+            // Reconstruction runs in the display coordinate space of the gain image.
             let apply_orientation = apply_orientation || reconstructing;
 
-            let (buf, width, height, has_alpha): (PixelBuffer, u32, u32, bool) =
-                progress.run(|pulse| {
-                    Ok(if is_16bit(negotiated) && !reconstructing {
-                        // 16-bit path: decode to YCbCr frame, then convert at full precision.
-                        let mut req = self
-                            .config
-                            .inner
-                            .decode_request(data)
-                            .with_apply_orientation(apply_orientation);
-                        if let Some(ref limits) = self.limits {
-                            req = req.with_limits(limits);
-                        }
-                        req = req.with_pulse(Some(pulse));
-                        if self.thread_count > 0 {
-                            req = req.with_max_threads(self.thread_count);
-                        }
-                        let frame = req.decode_yuv()?;
+            let (buf, width, height, has_alpha) = progress.run(|pulse| {
+                let result: (PixelBuf, u32, u32, bool) = if use_wide_base
+                    || (is_16bit(&negotiated) && !reconstructing)
+                {
+                    // 16-bit path: decode to YCbCr frame, then convert at full precision.
+                    let mut req = self
+                        .config
+                        .inner
+                        .decode_request(data)
+                        .with_apply_orientation(apply_orientation);
+                    if let Some(ref limits) = self.limits {
+                        req = req.with_limits(limits);
+                    }
+                    req = req.with_pulse(Some(pulse));
+                    if self.thread_count > 0 {
+                        req = req.with_max_threads(self.thread_count);
+                    }
+                    let frame = req.decode_yuv()?;
 
-                        let has_alpha = frame.alpha_plane.is_some();
-                        let w = frame.cropped_width();
-                        let h = frame.cropped_height();
+                    let has_alpha = frame.alpha_plane.is_some();
+                    let w = frame.cropped_width();
+                    let h = frame.cropped_height();
 
-                        let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
-                        if has_alpha || wants_alpha {
-                            let desc = cicp_descriptor(
-                                PixelDescriptor::RGBA16_SRGB,
-                                frame.color_primaries as u16,
-                                frame.transfer_characteristics as u16,
-                            );
-                            let rgba_data = frame.to_rgba16().map_err(crate::error::at_core)?;
-                            let pixels = u16_vec_to_rgba(rgba_data);
-                            let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
-                                .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                                .with_descriptor(desc);
-                            (pb, w, h, true)
-                        } else {
-                            let desc = cicp_descriptor(
-                                PixelDescriptor::RGB16_SRGB,
-                                frame.color_primaries as u16,
-                                frame.transfer_characteristics as u16,
-                            );
-                            let rgb_data = frame.to_rgb16().map_err(crate::error::at_core)?;
-                            let pixels = u16_vec_to_rgb(rgb_data);
-                            let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
-                                .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                                .with_descriptor(desc);
-                            (pb, w, h, false)
-                        }
+                    let wants_alpha = use_wide_base || negotiated.layout() == SampleLayout::RGBA16;
+                    let (samples, spec) = if has_alpha || wants_alpha {
+                        (frame.to_rgba16(), PixelFormat::RGBA16_SRGB)
                     } else {
-                        // 8-bit path: use negotiated layout for decode.
-                        // ReconstructHdr forces RGBA8 — `apply_gainmap` consumes 8-bit
-                        // SDR input (gain-map HEICs carry an 8-bit SDR base by design).
-                        let layout = if reconstructing {
-                            crate::PixelLayout::Rgba8
-                        } else {
-                            descriptor_to_layout(negotiated)
-                        };
-                        let mut req = self
-                            .config
-                            .inner
-                            .decode_request(data)
-                            .with_output_layout(layout)
-                            .with_apply_orientation(apply_orientation);
-                        if let Some(ref limits) = self.limits {
-                            req = req.with_limits(limits);
-                        }
-                        req = req.with_pulse(Some(pulse));
-                        if self.thread_count > 0 {
-                            req = req.with_max_threads(self.thread_count);
-                        }
-                        let native_output = req.decode()?;
-                        let has_alpha = layout == crate::PixelLayout::Rgba8
-                            || layout == crate::PixelLayout::Bgra8;
-                        let w = native_output.width;
-                        let h = native_output.height;
-                        let mut pb =
-                            raw_to_pixel_buffer(native_output.data, w, h, native_output.layout)?;
-                        // Apply CICP from probe
-                        if let Some(ref pi) = probe_info {
-                            let desc = cicp_descriptor(
-                                pb.descriptor(),
-                                pi.color_primaries,
-                                pi.transfer_characteristics,
-                            );
-                            pb = pb.with_descriptor(desc);
-                        }
-                        (pb, w, h, has_alpha)
-                    })
-                })?;
+                        (frame.to_rgb16(), PixelFormat::RGB16_SRGB)
+                    };
+                    let pb =
+                        PixelBuf::from_samples(samples.map_err(crate::error::at_core)?, w, h, spec)
+                            .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))?;
+                    (
+                        state_widened_depth(
+                            pb,
+                            frame.bit_depth,
+                            frame.alpha_bit_depth.unwrap_or(frame.bit_depth),
+                        ),
+                        w,
+                        h,
+                        has_alpha || wants_alpha,
+                    )
+                } else {
+                    // 8-bit path: use negotiated layout for decode.
+                    // ReconstructHdr forces RGBA8 — `apply_gainmap` consumes 8-bit
+                    // SDR input (gain-map HEICs carry an 8-bit SDR base by design).
+                    let layout = if reconstructing {
+                        crate::PixelLayout::Rgba8
+                    } else {
+                        descriptor_to_layout(&negotiated)
+                    };
+                    let mut req = self
+                        .config
+                        .inner
+                        .decode_request(data)
+                        .with_output_layout(layout)
+                        .with_apply_orientation(apply_orientation);
+                    if let Some(ref limits) = self.limits {
+                        req = req.with_limits(limits);
+                    }
+                    req = req.with_pulse(Some(pulse));
+                    if self.thread_count > 0 {
+                        req = req.with_max_threads(self.thread_count);
+                    }
+                    let native_output = req.decode()?;
+                    let has_alpha =
+                        layout == crate::PixelLayout::Rgba8 || layout == crate::PixelLayout::Bgra8;
+                    let w = native_output.width;
+                    let h = native_output.height;
+                    let pb = raw_to_pixel_buffer(native_output.data, w, h, native_output.layout)?;
+                    (pb, w, h, has_alpha)
+                };
 
-            // Build ImageInfo with all available metadata.
-            // Parse the HEIF container once for all metadata extraction.
-            let stop_ref: &dyn enough::Stop = &observation;
-            let container =
-                crate::decode::optional_unless_stopped(crate::heif::parse(data, stop_ref))?;
-            let fallback_info = crate::ImageInfo {
-                width,
-                height,
-                has_alpha,
-                bit_depth: 8,
-                chroma_format: 1,
-                has_exif: false,
-                has_xmp: false,
-                has_thumbnail: false,
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 2,
-                video_full_range: false,
-                has_icc_profile: false,
-                has_depth: false,
-                has_gain_map: false,
-                exif: None,
-                xmp: None,
-                icc_profile: None,
-            };
-            let pi_ref = probe_info.as_ref().unwrap_or(&fallback_info);
-            // `width`/`height` are the decoded frame's dims — stored orientation when
-            // `Preserve` (not baked), display orientation when `Correct` (baked) —
-            // so they ARE the dims to report. Tag with the intrinsic orientation
-            // unless it was baked in.
-            let report_orientation = if apply_orientation {
-                Orientation::Identity
-            } else {
-                container
-                    .as_ref()
-                    .and_then(|c| c.primary_item())
-                    .map(|it| compose_orientation(&it.transforms))
-                    .unwrap_or(Orientation::Identity)
-            };
-            let info = apply_policy(
-                self.policy.as_ref(),
-                build_image_info_full(
-                    pi_ref,
-                    container.as_ref(),
+                Ok(result)
+            })?;
+
+            progress.run(|pulse| {
+                let fallback_info = crate::ImageInfo {
                     width,
                     height,
-                    report_orientation,
-                ),
-            );
-            progress.run(|pulse| {
-                let mut supplements = crate::progress::Sequence::new(
-                    pulse,
-                    &["HDR rendition", "Gain-map attachment", "Depth attachment"],
+                    has_alpha,
+                    bit_depth: 8,
+                    chroma_format: 1,
+                    has_exif: false,
+                    has_xmp: false,
+                    has_thumbnail: false,
+                    color_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    video_full_range: false,
+                    has_icc_profile: false,
+                    has_depth: false,
+                    has_gain_map: false,
+                    exif: None,
+                    xmp: None,
+                    icc_profile: None,
+                };
+                let pi_ref = probe_info.as_ref().unwrap_or(&fallback_info);
+                // `width`/`height` are the decoded frame's dims — stored orientation when
+                // `Preserve` (not baked), display orientation when `Correct` (baked) —
+                // so they ARE the dims to report. Tag with the intrinsic orientation
+                // unless it was baked in.
+                let source_orientation = container
+                    .as_ref()
+                    .and_then(|c| c.base_rendition_item())
+                    .map_or(Orientation::Identity, |it| {
+                        compose_orientation(&it.transforms)
+                    });
+                let report_orientation = if apply_orientation {
+                    Orientation::Identity
+                } else {
+                    source_orientation
+                };
+                let info = apply_policy(
+                    self.policy.as_ref(),
+                    build_image_info_full(
+                        pi_ref,
+                        container.as_ref(),
+                        width,
+                        height,
+                        report_orientation,
+                    ),
                 );
-                let result = (|| {
-                    // Native HDR reconstruction: apply the gain map to the SDR base
-                    // before packaging the output.
-                    let (buf, info) = if reconstructing {
-                        supplements.run(|pulse| {
-                            reconstruct_hdr_base(
-                                buf,
-                                info,
-                                data,
-                                container.as_ref(),
-                                reconstruct_target.flatten(),
-                                preferred,
-                                pulse,
-                            )
-                        })?
+                let origin = color_origin(&info, native_cicp(pi_ref, container.as_ref()));
+                let spec = decoded_spec(buf.format().layout(), &info)?;
+                let facts = buf.attached_claims();
+                let mut buf = buf
+                    .relabel_color(spec.color().clone())
+                    .map_err_at(|_| HeicError::InvalidData("invalid decoded image spec"))?;
+                buf.assume_claims(facts);
+                let buf = buf.with_origin(origin).with_hdr(hdr_metadata(&info));
+                let (buf, info) = if let Some((gain_info, target)) = reconstruction {
+                    reconstruct_hdr_base(buf, info, data, gain_info, target, preferred, pulse)?
+                } else {
+                    (buf, info)
+                };
+
+                let mut output =
+                    DecodeOutput::new(buf, info).with_source_encoding_details(HeicSourceEncoding);
+
+                // This is the source transform even when output pixels are upright.
+                output.extensions_mut().insert(source_orientation);
+
+                // Attach auxiliary image metadata as an extension if available.
+                if let Some(ref pi) = probe_info {
+                    let aux_types = if let Some(ref c) = container {
+                        let primary_id = c.primary_item_id;
+                        c.find_all_auxiliary_items(primary_id)
+                            .into_iter()
+                            .map(|(_id, urn)| AuxiliaryImageType::from_urn(&urn))
+                            .collect()
                     } else {
-                        supplements.skip();
-                        (buf, info)
+                        alloc::vec::Vec::new()
                     };
+                    output.extensions_mut().insert(HeicAuxiliaryInfo {
+                        has_depth: pi.has_depth,
+                        has_gain_map: pi.has_gain_map,
+                        auxiliary_types: aux_types,
+                    });
 
-                    let mut output = DecodeOutput::new(buf, info)
-                        .with_source_encoding_details(HeicSourceEncoding);
-
-                    // Attach auxiliary image metadata as an extension if available.
-                    if let Some(ref pi) = probe_info {
-                        let aux_types = if let Some(ref c) = container {
-                            let primary_id = c.primary_item_id;
-                            c.find_all_auxiliary_items(primary_id)
-                                .into_iter()
-                                .map(|(_id, urn)| AuxiliaryImageType::from_urn(&urn))
-                                .collect()
-                        } else {
-                            alloc::vec::Vec::new()
-                        };
-                        output.extensions_mut().insert(HeicAuxiliaryInfo {
-                            has_depth: pi.has_depth,
-                            has_gain_map: pi.has_gain_map,
-                            auxiliary_types: aux_types,
-                        });
-
-                        // Decode and attach the HDR gain map if requested and present.
-                        // (ReconstructHdr consumed the gain map above — `reconstructing`
-                        // and `surface_components` are never both true.)
-                        if (self.extract_gain_map || surface_components) && pi.has_gain_map {
-                            let gain_map = supplements.run(|pulse| {
-                                crate::decode::decode_gain_map_observed(
-                                    data,
-                                    &[crate::Backend::Rust],
-                                    pulse,
-                                )
-                            })?;
-                            if surface_components {
-                                // heic surfaces gain maps as luma-only gray8; params come
-                                // from the ISO 21496-1 tmap payload when present, else
-                                // the Apple EXIF MakerNote headroom.
-                                let params = gain_map_params_from(&gain_map, container.as_ref())
+                    // Decode and attach the HDR gain map if requested and present.
+                    // (ReconstructHdr consumed the gain map above — `reconstructing`
+                    // and `surface_components` are never both true.)
+                    if (self.extract_gain_map || surface_components) && pi.has_gain_map {
+                        let gain_map = crate::decode::decode_gain_map_observed(
+                            data,
+                            &[crate::Backend::Rust],
+                            pulse,
+                        )?;
+                        if surface_components {
+                            let c = container
+                                .as_ref()
+                                .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
+                            let gain_info = extract_gain_map_info(c, c.primary_item_id)
                                 .ok_or_else(|| {
                                     at!(HeicError::InvalidData(
-                                        "Components: missing or invalid gain-map rendering metadata"
+                                        "missing or invalid gain-map metadata"
                                     ))
                                 })?;
-                                let gm_info = zencodec::gainmap::GainMapInfo::new(
-                                    params,
-                                    gain_map.width,
-                                    gain_map.height,
-                                    1,
-                                );
-                                let pixels = zenpixels::PixelBuffer::from_vec(
-                                    gain_map.data.clone(),
-                                    gain_map.width,
-                                    gain_map.height,
-                                    zenpixels::PixelDescriptor::GRAY8_SRGB,
+                            gain_map_alternate_space(&gain_info)?;
+                            let mut pixels = gain_map_pixels(
+                                gain_map.data.clone(),
+                                gain_map.width,
+                                gain_map.height,
+                                gain_map.channels,
+                            )?;
+                            // The native gain item is in display coordinates. Register the
+                            // generic component to the delivered base's stored coordinates.
+                            let (w, h) = report_orientation.output_dimensions(width, height);
+                            validate_gain_registration(w, h, pixels.width(), pixels.height())?;
+                            if !report_orientation.is_identity() {
+                                pixels = zenpixels_convert::orient::apply_orientation(
+                                    &pixels.as_view(),
+                                    report_orientation.inverse(),
                                 )
-                                .map_err(|_| {
-                                    at!(HeicError::InvalidData(
-                                        "Components: invalid gain-map pixel buffer"
-                                    ))
+                                .map_err_at(|_| {
+                                    HeicError::InvalidData("gain-map registration failed")
                                 })?;
-                                output
-                                    .extensions_mut()
-                                    .insert(zencodec::decode::DecodedGainMap::new(pixels, gm_info));
                             }
-                            output.extensions_mut().insert(gain_map);
-                        } else {
-                            supplements.skip();
+                            let components =
+                                zencodec::decode::DecodedGainMap::try_new(pixels, gain_info)
+                                    .map_err(|_| {
+                                        at!(HeicError::InvalidData("invalid gain-map components"))
+                                    })?;
+                            output.extensions_mut().insert(components);
                         }
-
-                        // Decode and attach the depth map if requested and present.
-                        if self.extract_depth && pi.has_depth {
-                            match supplements.run(|pulse| {
-                                crate::decode::decode_depth_with_stop(
-                                    data,
-                                    &[crate::Backend::Rust],
-                                    pulse,
-                                )
-                            }) {
-                                Ok(depth_map) => {
-                                    output.extensions_mut().insert(depth_map);
-                                }
-                                Err(error) if matches!(error.error(), HeicError::Cancelled(_)) => {
-                                    return Err(error);
-                                }
-                                Err(_) => {} // Preserve existing best-effort depth extraction.
-                            }
-                        }
+                        output.extensions_mut().insert(gain_map);
                     }
 
-                    crate::error::check_stop(pulse)?;
-                    Ok(output)
-                })();
-                supplements.complete(result)
+                    // Decode and attach the depth map if requested and present.
+                    if self.extract_depth
+                        && pi.has_depth
+                        && let Some(depth_map) = crate::decode::optional_unless_stopped(
+                            crate::decode::decode_depth_with_stop(
+                                data,
+                                &[crate::Backend::Rust],
+                                pulse,
+                            ),
+                        )?
+                    {
+                        output.extensions_mut().insert(depth_map);
+                    }
+                }
+
+                Ok(output)
             })
         })();
         progress.complete(result)
@@ -1232,13 +1232,13 @@ struct GridState {
 /// single strip for non-grid images.
 pub struct HeicStreamDecoder {
     info: ImageInfo,
-    descriptor: PixelDescriptor,
+    descriptor: PixelFormat,
+    origin: ColorOrigin,
     y_offset: u32,
     grid: Option<GridState>,
     current_grid_row: u32,
     strip_buffer: alloc::vec::Vec<u8>,
-    full_pixels: Option<PixelBuffer>,
-    stop: Option<zencodec::StopToken>,
+    full_pixels: Option<PixelBuf>,
     pulse: Option<how_far::SharedPulse>,
 }
 
@@ -1247,157 +1247,66 @@ impl HeicStreamDecoder {
     const FALLBACK_STRIP_HEIGHT: u32 = 64;
 
     /// Construct a streaming decoder for the given HEIC data.
-    fn new(
-        data: &[u8],
-        preferred: &[PixelDescriptor],
-        limits: Option<&crate::Limits>,
-        owned_stop: Option<zencodec::StopToken>,
-        owned_pulse: Option<how_far::SharedPulse>,
-        thread_count: usize,
-    ) -> Result<Self, At<HeicError>> {
-        let observation = observation(owned_pulse.as_ref(), owned_stop.as_ref());
-        crate::error::check_stop(&observation)?;
-        let stop_ref: &dyn enough::Stop = &observation;
-
-        // Probe for metadata
-        let probe_info = crate::ImageInfo::from_bytes(data).ok();
-
-        let config = crate::DecoderConfig::new();
-        let pi = probe_info
+    fn new(decoder: HeicDecoder<'_>) -> Result<Self, At<HeicError>> {
+        let pulse = decoder.pulse.clone();
+        let stop_ref = pulse
             .as_ref()
-            .ok_or_else(|| at!(HeicError::InvalidData("cannot probe HEIC header")))?;
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(stop_ref)?;
+        let data = &decoder.data;
+        let pi = crate::ImageInfo::from_bytes(data).map_err(probe_error_to_heic)?;
 
-        // Parse container once for metadata extraction and grid init
-        let container = crate::decode::optional_unless_stopped(crate::heif::parse(data, stop_ref))?;
-
-        // Build ImageInfo for the trait (uses pre-parsed container). The
-        // streaming path only handles transform-free grid images (grid
-        // eligibility bails on any `irot`/`imir`/`clap`), so the intrinsic
-        // orientation is always Identity here and stored == display dims.
-        let info = build_image_info_full(
-            pi,
-            container.as_ref(),
-            pi.width,
-            pi.height,
-            Orientation::Identity,
-        );
-
-        // Try grid path for 8-bit, no-alpha images
+        // Tile strips are available for untransformed 8-bit HEVC grids.
+        // Other requests reuse one-shot decode so orientation, color and
+        // rendition policy follow the same path.
         if pi.bit_depth <= 8
             && !pi.has_alpha
-            && let Some(grid_state) =
-                Self::try_init_grid(container.as_ref(), data, preferred, limits, stop_ref, pi)?
+            && matches!(
+                decoder.gain_map_render,
+                zencodec::decode::GainMapRender::BaseOnly
+            )
         {
-            let descriptor = cicp_descriptor(
-                layout_to_descriptor(grid_state.layout),
-                pi.color_primaries,
-                pi.transfer_characteristics,
-            );
-            if observation.may_report()
-                && let Err(e) = observation.set_total(how_far::Total::Exact(u64::from(info.height)))
-            {
-                observation.record_issue(e);
+            let container = crate::heif::parse(data, stop_ref)?;
+            if let Some(grid_state) = Self::try_init_grid(
+                &container,
+                &decoder.preferred,
+                decoder.limits.as_ref(),
+                stop_ref,
+            )? {
+                let info = apply_policy(
+                    decoder.policy.as_ref(),
+                    build_image_info_full(
+                        &pi,
+                        Some(&container),
+                        pi.width,
+                        pi.height,
+                        Orientation::Identity,
+                    ),
+                );
+                let descriptor =
+                    decoded_spec(layout_to_descriptor(grid_state.layout).layout(), &info)?;
+                crate::progress::total(stop_ref, info.height as usize);
+                crate::error::check_stop(stop_ref)?;
+                return Ok(Self {
+                    origin: color_origin(&info, native_cicp(&pi, Some(&container))),
+                    info,
+                    descriptor,
+                    y_offset: 0,
+                    grid: Some(grid_state),
+                    current_grid_row: 0,
+                    strip_buffer: alloc::vec::Vec::new(),
+                    full_pixels: None,
+                    pulse,
+                });
             }
-            crate::error::check_stop(&observation)?;
-            drop(observation);
-            return Ok(Self {
-                info,
-                descriptor,
-                y_offset: 0,
-                grid: Some(grid_state),
-                current_grid_row: 0,
-                strip_buffer: alloc::vec::Vec::new(),
-                full_pixels: None,
-                stop: owned_stop,
-                pulse: owned_pulse,
-            });
         }
 
-        // Non-grid fallback: full decode upfront
-        let available = available_descriptors(pi.has_alpha, pi.bit_depth);
-        let negotiated = negotiate_pixel_format(preferred, &available).ok_or_else(|| {
-            at!(HeicError::UnsupportedOperation(
-                zencodec::UnsupportedOperation::PixelFormat
-            ))
-        })?;
-
-        let pixels: PixelBuffer = if is_16bit(negotiated) {
-            let mut req = config.decode_request(data);
-            if let Some(lim) = limits {
-                req = req.with_limits(lim);
-            }
-            req = req.with_pulse(Some(&observation));
-            if thread_count > 0 {
-                req = req.with_max_threads(thread_count);
-            }
-            let frame = req.decode_yuv()?;
-            let has_alpha = frame.alpha_plane.is_some();
-
-            let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
-            if has_alpha || wants_alpha {
-                let desc = cicp_descriptor(
-                    PixelDescriptor::RGBA16_SRGB,
-                    frame.color_primaries as u16,
-                    frame.transfer_characteristics as u16,
-                );
-                let rgba_data = frame.to_rgba16().map_err(crate::error::at_core)?;
-                let pixels: alloc::vec::Vec<Rgba<u16>> = rgba_data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&[r, g, b, a]| Rgba { r, g, b, a })
-                    .collect();
-                let w = frame.cropped_width();
-                let h = frame.cropped_height();
-                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
-                    .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc);
-                state_widened_depth(widened, frame.bit_depth)
-            } else {
-                let desc = cicp_descriptor(
-                    PixelDescriptor::RGB16_SRGB,
-                    frame.color_primaries as u16,
-                    frame.transfer_characteristics as u16,
-                );
-                let rgb_data = frame.to_rgb16().map_err(crate::error::at_core)?;
-                let pixels = u16_vec_to_rgb(rgb_data);
-                let w = frame.cropped_width();
-                let h = frame.cropped_height();
-                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
-                    .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc);
-                state_widened_depth(widened, frame.bit_depth)
-            }
-        } else {
-            let layout = descriptor_to_layout(negotiated);
-            let mut req = config.decode_request(data).with_output_layout(layout);
-            if let Some(lim) = limits {
-                req = req.with_limits(lim);
-            }
-            req = req.with_pulse(Some(&observation));
-            if thread_count > 0 {
-                req = req.with_max_threads(thread_count);
-            }
-            let native_output = req.decode()?;
-            let mut pb = raw_to_pixel_buffer(
-                native_output.data,
-                native_output.width,
-                native_output.height,
-                native_output.layout,
-            )?;
-            let desc = cicp_descriptor(
-                pb.descriptor(),
-                pi.color_primaries,
-                pi.transfer_characteristics,
-            );
-            pb = pb.with_descriptor(desc);
-            pb
-        };
-
-        let descriptor = pixels.descriptor();
-        crate::error::check_stop(&observation)?;
-        drop(observation);
+        let output = decoder.decode_inner()?;
+        let (pixels, details) = output.into_parts();
+        let info = details.info;
+        let descriptor = pixels.format().clone();
         Ok(Self {
+            origin: ColorOrigin::assumed(),
             info,
             descriptor,
             y_offset: 0,
@@ -1405,37 +1314,23 @@ impl HeicStreamDecoder {
             current_grid_row: 0,
             strip_buffer: alloc::vec::Vec::new(),
             full_pixels: Some(pixels),
-            stop: owned_stop,
-            pulse: owned_pulse,
+            pulse,
         })
     }
 
     /// Try to initialize grid streaming state. Returns None if not eligible.
-    ///
-    /// Accepts a pre-parsed container if available, otherwise parses from `data`.
     fn try_init_grid(
-        pre_parsed: Option<&crate::heif::HeifContainer<'_>>,
-        data: &[u8],
-        preferred: &[PixelDescriptor],
+        container: &crate::heif::HeifContainer<'_>,
+        preferred: &[PixelFormat],
         limits: Option<&crate::Limits>,
         stop: &dyn enough::Stop,
-        _probe_info: &crate::ImageInfo,
     ) -> Result<Option<GridState>, At<HeicError>> {
-        use crate::heif::{self, ColorInfo, FourCC, ItemType};
+        use crate::heif::{ColorInfo, FourCC, ItemType};
 
         stop.check().map_err(|r| at!(HeicError::Cancelled(r)))?;
 
-        // Use pre-parsed container or parse now
-        let owned;
-        let container: &heif::HeifContainer<'_> = match pre_parsed {
-            Some(c) => c,
-            None => {
-                owned = heif::parse(data, stop)?;
-                &owned
-            }
-        };
         let primary_item = container
-            .primary_item()
+            .base_rendition_item()
             .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
 
         // Must be a grid with no transforms and no alpha
@@ -1537,7 +1432,7 @@ impl HeicStreamDecoder {
                 zencodec::UnsupportedOperation::PixelFormat
             ))
         })?;
-        let layout = descriptor_to_layout(negotiated);
+        let layout = descriptor_to_layout(&negotiated);
 
         Ok(Some(GridState {
             tile_data,
@@ -1555,10 +1450,11 @@ impl HeicStreamDecoder {
 
     /// Decode one grid tile-row into `self.strip_buffer`.
     fn decode_grid_row(&mut self) -> Result<Option<(u32, u32, u32)>, At<HeicError>> {
-        let pulse = self.pulse.clone();
-        let stop = self.stop.clone();
-        let observation = observation(pulse.as_ref(), stop.as_ref());
-        crate::error::check_stop(&observation)?;
+        let pulse = self
+            .pulse
+            .as_ref()
+            .map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
+        crate::error::check_stop(pulse)?;
 
         let grid = self.grid.as_ref().ok_or_else(|| {
             at!(HeicError::InvalidData(
@@ -1600,7 +1496,7 @@ impl HeicStreamDecoder {
             let mut tile_frame = crate::hevc::decode_with_config_stop(
                 &grid.tile_config,
                 &grid.tile_data[tile_idx],
-                &observation,
+                pulse,
             )
             .map_err(crate::error::hevc_at)
             .at()?;
@@ -1628,8 +1524,8 @@ impl HeicStreamDecoder {
             );
         }
 
-        observation.advance(u64::from(strip_h));
-        crate::error::check_stop(&observation)?;
+        pulse.advance(u64::from(strip_h));
+        crate::error::check_stop(pulse)?;
         self.current_grid_row += 1;
         Ok(Some((y_offset, grid.output_width, strip_h)))
     }
@@ -1637,25 +1533,26 @@ impl HeicStreamDecoder {
     /// Pattern B: the exact pre-migration `next_batch()` trait-method body,
     /// returning the native `At<HeicError>` unchanged — see the `*_inner`
     /// comment on `impl HeicDecodeJob` for the rationale.
-    fn next_batch_inner(
-        &mut self,
-    ) -> Result<Option<(u32, zenpixels::PixelSlice<'_>)>, At<HeicError>> {
-        crate::error::check_stop(&observation(self.pulse.as_ref(), self.stop.as_ref()))?;
+    fn next_batch_inner(&mut self) -> Result<Option<(u32, PixelView<'_>)>, At<HeicError>> {
+        if let Some(pulse) = &self.pulse {
+            crate::error::check_stop(pulse)?;
+        }
         if self.grid.is_some() {
             let result = self.decode_grid_row()?;
             match result {
                 None => Ok(None),
                 Some((y, width, height)) => {
-                    let bpp = self.descriptor.bytes_per_pixel();
+                    let bpp = self.descriptor.layout().bytes_per_pixel();
                     let stride = width as usize * bpp;
-                    let slice = zenpixels::PixelSlice::new(
-                        &self.strip_buffer,
-                        width,
-                        height,
-                        stride,
-                        self.descriptor,
-                    )
-                    .map_err(|_| at!(HeicError::InvalidData("failed to create pixel slice")))?;
+                    let slice =
+                        PixelView::new(&self.strip_buffer, width, height, stride, &self.descriptor)
+                            .map(|view| {
+                                view.with_hdr(hdr_metadata(&self.info))
+                                    .with_origin(&self.origin)
+                            })
+                            .map_err(|_| {
+                                at!(HeicError::InvalidData("failed to create pixel slice"))
+                            })?;
                     Ok(Some((y, slice)))
                 }
             }
@@ -1665,7 +1562,10 @@ impl HeicStreamDecoder {
                 return Ok(None);
             }
             let h = Self::FALLBACK_STRIP_HEIGHT.min(height - self.y_offset);
-            let slice = pixels.rows(self.y_offset, h).erase();
+            let slice = pixels
+                .as_view()
+                .sub_rows(self.y_offset, h)
+                .map_err_at(|_| HeicError::InvalidData("invalid decoded strip"))?;
             let y = self.y_offset;
             self.y_offset += h;
             Ok(Some((y, slice)))
@@ -1678,9 +1578,7 @@ impl HeicStreamDecoder {
 impl zencodec::decode::StreamingDecode for HeicStreamDecoder {
     type Error = At<zencodec::CodecError>;
 
-    fn next_batch(
-        &mut self,
-    ) -> Result<Option<(u32, zenpixels::PixelSlice<'_>)>, At<zencodec::CodecError>> {
+    fn next_batch(&mut self) -> Result<Option<(u32, PixelView<'_>)>, At<zencodec::CodecError>> {
         self.next_batch_inner().map_err(zencodec::CodecError::of)
     }
 
@@ -1691,44 +1589,26 @@ impl zencodec::decode::StreamingDecode for HeicStreamDecoder {
 
 // ── Pixel conversion helpers ───────────────────────────────────────────────
 
-/// Convert raw `Vec<u8>` pixel data from the native decoder into a [`PixelBuffer`].
+/// Convert raw `Vec<u8>` pixel data from the native decoder into a [`PixelBuf`].
 ///
-/// Uses `PixelBuffer::from_vec()` for zero-copy when possible.
-/// For BGR8 layout, uses garb for SIMD-accelerated in-place BGR→RGB swizzle.
+/// Adopts the existing byte allocation, swapping BGR8 channels in place.
 fn raw_to_pixel_buffer(
     mut raw: alloc::vec::Vec<u8>,
     w: u32,
     h: u32,
     layout: crate::PixelLayout,
-) -> Result<PixelBuffer, At<HeicError>> {
-    match layout {
-        crate::PixelLayout::Rgb8 => {
-            // Zero-copy: Vec<u8> → PixelBuffer with RGB8 descriptor
-            Ok(PixelBuffer::from_vec(raw, w, h, PixelDescriptor::RGB8_SRGB)
-                .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))?)
+) -> Result<PixelBuf, At<HeicError>> {
+    if layout == crate::PixelLayout::Bgr8 {
+        let (pixels, remainder) = raw.as_chunks_mut::<3>();
+        if !remainder.is_empty() {
+            return Err(at!(HeicError::InvalidData("BGR swizzle size mismatch")));
         }
-        crate::PixelLayout::Rgba8 => {
-            // Zero-copy: Vec<u8> → PixelBuffer with RGBA8 descriptor
-            Ok(
-                PixelBuffer::from_vec(raw, w, h, PixelDescriptor::RGBA8_SRGB)
-                    .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))?,
-            )
-        }
-        crate::PixelLayout::Bgr8 => {
-            // In-place BGR→RGB swizzle via garb, then zero-copy wrap
-            garb::bytes::rgb_to_bgr_inplace(&mut raw)
-                .map_err(|_| at!(HeicError::InvalidData("BGR swizzle size mismatch")))?;
-            Ok(PixelBuffer::from_vec(raw, w, h, PixelDescriptor::RGB8_SRGB)
-                .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))?)
-        }
-        crate::PixelLayout::Bgra8 => {
-            // Zero-copy: Vec<u8> → PixelBuffer with BGRA8 descriptor
-            Ok(
-                PixelBuffer::from_vec(raw, w, h, PixelDescriptor::BGRA8_SRGB)
-                    .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))?,
-            )
+        for pixel in pixels {
+            pixel.swap(0, 2);
         }
     }
+    PixelBuf::from_bytes(raw, w, h, layout_to_descriptor(layout))
+        .map_err_at(|_| HeicError::InvalidData("pixel buffer size mismatch"))
 }
 
 // ── Orientation handling ────────────────────────────────────────────────────
@@ -1786,7 +1666,7 @@ fn primary_orientation(data: &[u8]) -> Orientation {
     crate::heif::parse(data, &enough::Unstoppable)
         .ok()
         .and_then(|c| {
-            c.primary_item()
+            c.base_rendition_item()
                 .map(|it| compose_orientation(&it.transforms))
         })
         .unwrap_or(Orientation::Identity)
@@ -1847,21 +1727,7 @@ fn build_image_info_lightweight(
             s
         });
 
-    // Set CICP if we have non-default values
-    if pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2 {
-        info = info.with_cicp(Cicp::new(
-            pi.color_primaries as u8,
-            pi.transfer_characteristics as u8,
-            pi.matrix_coefficients as u8,
-            pi.video_full_range,
-        ));
-        // ICC outranks nclx when both exist, as AVIF does and as every color-managed
-        // reader measured does, including ImageIO and WIC. nclx still supplies the
-        // matrix and range for the YUV step.
-        if !pi.has_icc_profile {
-            info = info.with_color_authority(zencodec::ColorAuthority::Cicp);
-        }
-    }
+    info = with_source_cicp(info, pi, native_cicp(pi, None));
 
     // Set gain map presence based on probe info
     if pi.has_gain_map {
@@ -1909,25 +1775,11 @@ fn build_image_info_full(
         info.gain_map = GainMapPresence::Absent;
     }
 
-    // Set CICP if we have non-default values
-    if pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2 {
-        info = info.with_cicp(Cicp::new(
-            pi.color_primaries as u8,
-            pi.transfer_characteristics as u8,
-            pi.matrix_coefficients as u8,
-            pi.video_full_range,
-        ));
-        // ICC outranks nclx when both exist, as AVIF does and as every color-managed
-        // reader measured does, including ImageIO and WIC. nclx still supplies the
-        // matrix and range for the YUV step.
-        if !pi.has_icc_profile {
-            info = info.with_color_authority(zencodec::ColorAuthority::Cicp);
-        }
-    }
+    info = with_source_cicp(info, pi, native_cicp(pi, None));
 
     // Extract all metadata from the pre-parsed container
     if let Some(container) = container {
-        let primary_item = container.primary_item();
+        let primary_item = container.base_rendition_item();
 
         // Upgrade gain map presence from Unknown to Available when the
         // container yields real parameters (ISO 21496-1 tmap payload, else
@@ -1940,24 +1792,7 @@ fn build_image_info_full(
             info.gain_map = GainMapPresence::Available(alloc::boxed::Box::new(gm_info));
         }
 
-        // ICC profile from colr box
-        if pi.has_icc_profile
-            && let Some(ref item) = primary_item
-            && let Some(icc) = container.item_icc(item.id)
-        {
-            info = info.with_icc_profile(icc.to_vec());
-            // When nclx primaries are unspecified, recognize the ICC and
-            // surface its CICP so lenient consumers get resolved color
-            // without re-parsing the profile — Apple HEICs leave nclx
-            // unspecified and carry the gamut (typically Display P3) only in
-            // the ICC. The ICC stays the CMS authority (`with_cicp` does not
-            // change `color_authority`); this just fills the convenience CICP.
-            if pi.color_primaries == 2
-                && let Some(cicp) = zenpixels::icc::identify_common(icc).and_then(|id| id.to_cicp())
-            {
-                info = info.with_cicp(cicp);
-            }
-        }
+        info = with_container_color(info, pi, container, primary_item.as_ref());
 
         // EXIF extraction
         if let Some(exif) = extract_exif_from_container(container) {
@@ -1969,40 +1804,126 @@ fn build_image_info_full(
             info = info.with_xmp(xmp);
         }
 
-        // Extract Content Light Level (cLLi) from primary item properties
-        if let Some(ref item) = primary_item
-            && let Some(clli) = &item.content_light_level
-        {
-            info = info.with_content_light_level(ContentLightLevel::new(
-                clli.max_content_light_level,
-                clli.max_frame_average_light_level,
-            ));
-        }
-
-        // Extract Mastering Display Colour Volume (mDCv) from primary item properties
-        if let Some(ref item) = primary_item
-            && let Some(mdcv) = &item.mastering_display
-        {
-            // Convert from 0.00002 units to float CIE xy (divide by 50000)
-            let xy = |v: u16| v as f32 / 50_000.0;
-            let primaries_xy = [
-                [xy(mdcv.primaries_xy[0].0), xy(mdcv.primaries_xy[0].1)],
-                [xy(mdcv.primaries_xy[1].0), xy(mdcv.primaries_xy[1].1)],
-                [xy(mdcv.primaries_xy[2].0), xy(mdcv.primaries_xy[2].1)],
-            ];
-            let white_point_xy = [xy(mdcv.white_point_xy.0), xy(mdcv.white_point_xy.1)];
-            // Convert from 0.0001 cd/m² units to float (divide by 10000)
-            let max_luminance = mdcv.max_luminance as f32 / 10_000.0;
-            let min_luminance = mdcv.min_luminance as f32 / 10_000.0;
-            info = info.with_mastering_display(MasteringDisplay::new(
-                primaries_xy,
-                white_point_xy,
-                max_luminance,
-                min_luminance,
-            ));
-        }
+        info = with_item_hdr(info, primary_item.as_ref());
     }
 
+    info
+}
+
+fn with_item_hdr(mut info: ImageInfo, item: Option<&crate::heif::Item>) -> ImageInfo {
+    // Extract Content Light Level (cLLi) from primary item properties
+    if let Some(item) = item
+        && let Some(clli) = &item.content_light_level
+    {
+        info = info.with_content_light_level(ContentLightLevel::new(
+            clli.max_content_light_level,
+            clli.max_frame_average_light_level,
+        ));
+    }
+
+    // Extract Mastering Display Colour Volume (mDCv) from primary item properties
+    if let Some(item) = item
+        && let Some(mdcv) = &item.mastering_display
+    {
+        // Convert from 0.00002 units to float CIE xy (divide by 50000)
+        let xy = |v: u16| v as f32 / 50_000.0;
+        let primaries_xy = [
+            [xy(mdcv.primaries_xy[0].0), xy(mdcv.primaries_xy[0].1)],
+            [xy(mdcv.primaries_xy[1].0), xy(mdcv.primaries_xy[1].1)],
+            [xy(mdcv.primaries_xy[2].0), xy(mdcv.primaries_xy[2].1)],
+        ];
+        let white_point_xy = [xy(mdcv.white_point_xy.0), xy(mdcv.white_point_xy.1)];
+        // Convert from 0.0001 cd/m² units to float (divide by 10000)
+        let max_luminance = mdcv.max_luminance as f32 / 10_000.0;
+        let min_luminance = mdcv.min_luminance as f32 / 10_000.0;
+        info = info.with_mastering_display(MasteringDisplay::new(
+            primaries_xy,
+            white_point_xy,
+            max_luminance,
+            min_luminance,
+        ));
+    }
+    info
+}
+
+fn with_container_color(
+    mut info: ImageInfo,
+    pi: &crate::ImageInfo,
+    container: &crate::heif::HeifContainer<'_>,
+    primary_item: Option<&crate::heif::Item>,
+) -> ImageInfo {
+    info = with_source_cicp(info, pi, native_cicp(pi, Some(container)));
+    if let Some(item) = primary_item
+        && let Some(icc) = container.item_icc(item.id)
+    {
+        info = info
+            .with_icc_profile(icc.to_vec())
+            .with_color_authority(zencodec::decode::ColorAuthority::Icc);
+        // Keep the resolved convenience fields for callers of ImageInfo.
+        // The pixel owner's ColorOrigin records the original declaration.
+        if pi.color_primaries == 2
+            && let Some(id) = zenpixels::icc::IccIdentification::from_icc(icc)
+            && let Some(mut cicp) = id.to_cicp()
+        {
+            if let Some(source) = info.source_color.cicp {
+                cicp.matrix_coefficients = source.matrix_coefficients;
+                cicp.full_range = source.full_range;
+            }
+            info = info.with_cicp(cicp);
+        }
+    }
+    info
+}
+
+fn native_cicp(
+    pi: &crate::ImageInfo,
+    container: Option<&crate::heif::HeifContainer<'_>>,
+) -> Option<Cicp> {
+    if let Some(cicp) = container.and_then(|c| item_cicp(c, c.base_rendition_item()?.id)) {
+        return Some(cicp);
+    }
+    (pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2)
+        .then(|| {
+            Cicp::new(
+                pi.color_primaries as u8,
+                pi.transfer_characteristics as u8,
+                pi.matrix_coefficients as u8,
+                pi.video_full_range,
+            )
+        })
+}
+
+fn item_cicp(container: &crate::heif::HeifContainer<'_>, item: u32) -> Option<Cicp> {
+    let crate::heif::ColorInfo::Nclx {
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    } = container.item_nclx(item)?
+    else {
+        return None;
+    };
+    Cicp::try_from_bytes([
+        (*color_primaries).try_into().ok()?,
+        (*transfer_characteristics).try_into().ok()?,
+        (*matrix_coefficients).try_into().ok()?,
+        u8::from(*full_range),
+    ])
+    .ok()
+}
+
+fn color_origin(info: &ImageInfo, raw_cicp: Option<Cicp>) -> ColorOrigin {
+    ColorOrigin::from_icc_cicp(info.source_color.icc_profile.clone(), raw_cicp)
+        .unwrap_or_else(ColorOrigin::assumed)
+}
+
+fn with_source_cicp(mut info: ImageInfo, pi: &crate::ImageInfo, cicp: Option<Cicp>) -> ImageInfo {
+    if let Some(cicp) = cicp {
+        info = info.with_cicp(cicp);
+        if !pi.has_icc_profile {
+            info = info.with_color_authority(zencodec::decode::ColorAuthority::Cicp);
+        }
+    }
     info
 }
 
@@ -2058,7 +1979,7 @@ fn extract_xmp_from_container(
 /// or headroom is absent.
 pub(crate) fn apple_gain_map_params(
     container: &crate::heif::HeifContainer<'_>,
-) -> Option<zencodec::GainMapParams> {
+) -> Option<zenpixels::GainMapMetadata> {
     let exif = extract_exif_from_container(container)?;
     let info = zenmeta::apple::parse_exif_for_apple_hdr(&exif)?;
     zenmeta::apple::from_apple_headroom(&info)
@@ -2073,15 +1994,15 @@ pub(crate) fn apple_gain_map_params(
 /// the scalar headroom. Legacy Apple aux-item files have no ISO payload and
 /// use the MakerNote.
 fn gain_map_params_from(
-    gain_map: &crate::HdrGainMap,
+    iso: Option<&[u8]>,
     container: Option<&crate::heif::HeifContainer<'_>>,
-) -> Option<zencodec::GainMapParams> {
-    if let Some(iso) = gain_map.iso21496.as_deref() {
-        let params =
-            zencodec::gainmap::parse_iso21496_fmt(iso, zencodec::gainmap::Iso21496Format::AvifTmap)
-                .ok()?;
-        params.validate().ok()?;
-        return Some(params);
+) -> Option<zenpixels::GainMapMetadata> {
+    if let Some(iso) = iso {
+        return zenmeta::gainmap::parse_iso21496_metadata(
+            iso,
+            zenmeta::gainmap::Iso21496Format::AvifTmap,
+        )
+        .ok();
     }
     container.and_then(apple_gain_map_params)
 }
@@ -2098,17 +2019,30 @@ fn extract_gain_map_info(
     container: &crate::heif::HeifContainer<'_>,
     primary_id: u32,
 ) -> Option<GainMapInfo> {
-    if let Some((_tmap_id, gainmap_id, iso)) = crate::decode::find_tmap_gain_map(container) {
+    if let Some((tmap_id, gainmap_id, iso)) = crate::decode::find_tmap_gain_map(container) {
         // Present ISO metadata is authoritative. Never hide corruption by
         // substituting a guessed Apple curve.
-        let params = zencodec::gainmap::parse_iso21496_fmt(
-            &iso,
-            zencodec::gainmap::Iso21496Format::AvifTmap,
-        )
-        .ok()?;
-        params.validate().ok()?;
-        let (width, height) = container.get_item(gainmap_id)?.dimensions?;
-        return Some(GainMapInfo::new(params, width, height, 1));
+        let params = gain_map_params_from(Some(&iso), Some(container))?;
+        let item = container.get_item(gainmap_id)?;
+        let (width, height) = item.dimensions?;
+        let channels = if item
+            .hevc_config
+            .as_ref()
+            .is_some_and(|c| c.chroma_format == 0)
+            || item.av1_config.as_ref().is_some_and(|c| c.monochrome)
+        {
+            1
+        } else {
+            3
+        };
+        let mut info = GainMapInfo::new(params, width, height, channels);
+        if let Some(cicp) = item_cicp(container, tmap_id) {
+            info = info.with_alternate_cicp(cicp);
+        }
+        if let Some(icc) = container.item_icc(tmap_id) {
+            info = info.with_alternate_icc(icc);
+        }
+        return Some(info);
     }
 
     let aux_ids =
@@ -2116,130 +2050,251 @@ fn extract_gain_map_info(
     let &gainmap_id = aux_ids.first()?;
     let aux_item = container.get_item(gainmap_id)?;
     let (width, height) = aux_item.dimensions?;
-    let params = apple_gain_map_params(container)?;
+    let params = gain_map_params_from(None, Some(container))?;
     // Apple HDR gain maps are luma-only (single channel).
     Some(GainMapInfo::new(params, width, height, 1))
 }
 
-/// Apply the HDR gain map to the decoded SDR base (`GainMapRender::ReconstructHdr`).
-///
-/// The caller forced the base decode to RGBA8 (`apply_gainmap` consumes 8-bit
-/// SDR input). `None` target reconstructs at the gain map's encoded maximum
-/// (`alternate_hdr_headroom` is log2 of the alternate/SDR peak ratio). A
-/// present-but-undecodable gain map or missing headroom metadata is an error —
-/// the caller asked for an HDR rendition, and silently returning SDR would
-/// misrepresent the image.
-fn reconstruct_hdr_base(
-    sdr: PixelBuffer,
-    mut info: ImageInfo,
-    data: &[u8],
-    container: Option<&crate::heif::HeifContainer<'_>>,
-    target_headroom: Option<f32>,
-    preferred: &[PixelDescriptor],
-    pulse: &dyn how_far::Pulse,
-) -> Result<(PixelBuffer, ImageInfo), At<HeicError>> {
-    use ultrahdr_core::gainmap::{HdrOutputFormat, apply_gainmap};
-
-    /// SDR reference white (cd/m²) — 1.0 in the linear output maps here.
-    const SDR_WHITE_NITS: f32 = 203.0;
-
-    let stop: &dyn enough::Stop = pulse;
-    let gain_map = crate::decode::decode_gain_map_observed(data, &[crate::Backend::Rust], pulse)?;
-    let params = gain_map_params_from(&gain_map, container).ok_or_else(|| {
-        at!(HeicError::InvalidData(
-            "ReconstructHdr: no gain-map parameters (neither ISO 21496-1 tmap \
-             metadata nor Apple EXIF MakerNote headroom)"
-        ))
-    })?;
-
-    if params.direction() == zencodec::gainmap::GainMapDirection::BaseIsHdr {
-        // The base image IS the HDR rendition (alternate is SDR) — nothing
-        // to apply; the base decode already carries the HDR signaling.
-        return Ok((sdr, info));
-    }
-
-    let gm = ultrahdr_core::GainMap {
-        width: gain_map.width,
-        height: gain_map.height,
-        channels: 1, // heic decodes gain maps luma-only (both origins)
-        data: gain_map.data,
-    };
-
-    // Both buffers are display-oriented (the caller decoded the base with
-    // orientation applied; gain-map items are stored display-oriented).
-    // Refuse a producer whose aspects still disagree rather than silently
-    // stretching gain across the wrong axis.
-    let transposed = (sdr.width() > sdr.height()) != (gm.width > gm.height);
-    if transposed && sdr.width() != sdr.height() && gm.width != gm.height {
-        return Err(at!(HeicError::InvalidData(
-            "ReconstructHdr: gain map and base orientation mismatch"
+fn reconstruction_request(
+    container: &crate::heif::HeifContainer<'_>,
+    target: Option<f32>,
+) -> Result<Option<(GainMapInfo, Option<f32>)>, At<HeicError>> {
+    if target.is_some_and(|value| !value.is_finite() || value < 1.0) {
+        return Err(at!(HeicError::InvalidRequest(
+            "gain-map target must be a finite boost >= 1"
         )));
     }
-
-    // Output form: honor an f16 preference; default linear f32 RGBA.
-    let wants_f16 = preferred
-        .iter()
-        .any(|d| d.channel_type() == zenpixels::ChannelType::F16);
-    let format = if wants_f16 {
-        HdrOutputFormat::LinearF16
-    } else {
-        HdrOutputFormat::LinearFloat
-    };
-
-    // `None` = full reconstruction at the gain map's encoded maximum, via
-    // the canonical rounding route shared across adapters (heic#20).
-    let capacity_max = ultrahdr_core::full_reconstruction_boost(&params);
-    let display_boost = target_headroom.unwrap_or(capacity_max).max(1.0);
-
-    let hdr = apply_gainmap(&sdr, &gm, &params, display_boost, format, stop).map_err(|_| {
+    let gain = extract_gain_map_info(container, container.primary_item_id).ok_or_else(|| {
         at!(HeicError::InvalidData(
-            "ReconstructHdr: gain-map apply failed"
+            "missing or invalid gain-map metadata"
         ))
     })?;
+    if gain.params.direction() == Some(zenpixels::GainMapDirection::Reverse) {
+        if target
+            .is_some_and(|boost| boost < gain.params.base_hdr_headroom().to_f64().exp2() as f32)
+        {
+            // Lower-rendition output needs an explicit transfer/gamut delivery
+            // contract. Refuse it before choosing or delivering a pixel layout.
+            return Err(at!(HeicError::UnsupportedOperation(
+                zencodec::UnsupportedOperation::PixelFormat
+            )));
+        }
+        return Ok(None);
+    }
+    gain_map_alternate_space(&gain)?;
+    Ok(Some((gain, target)))
+}
 
-    // Envelope: derived peak (capped at the reconstruction boost) + mastering
-    // display matching the base image's primaries (`apply_gainmap` preserves
-    // them; Apple HEIC bases are typically Display P3).
-    let peak_nits = SDR_WHITE_NITS * capacity_max.min(display_boost);
-    let primaries = match info.source_color.cicp.map(|c| c.color_primaries) {
-        Some(12) => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]], // Display P3
-        Some(9) => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],  // BT.2020
-        _ => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],        // BT.709/sRGB
+fn gain_map_pixels(
+    data: alloc::vec::Vec<u8>,
+    width: u32,
+    height: u32,
+    channels: u8,
+) -> Result<PixelBuf, At<HeicError>> {
+    let layout = match channels {
+        1 => SampleLayout::GRAY8,
+        3 => SampleLayout::RGB8,
+        _ => {
+            return Err(at!(HeicError::InvalidData(
+                "invalid gain-map channel count"
+            )));
+        }
     };
-    info.source_color.content_light_level = Some(ContentLightLevel::new(peak_nits as u16, 0));
-    info.source_color.mastering_display = Some(zencodec::MasteringDisplay::new(
-        primaries,
-        [0.3127, 0.3290],
-        peak_nits,
-        0.005,
-    ));
+    let spec = PixelFormat::new_const(
+        layout,
+        zenpixels::ColorSpace::Untagged {
+            total_channels: channels,
+            alpha: zenpixels::AlphaMode::None,
+        },
+    );
+    PixelBuf::from_bytes(data, width, height, spec)
+        .map_err_at(|_| HeicError::InvalidData("invalid gain-map pixel buffer"))
+}
+
+fn gain_map_alternate_space(
+    info: &GainMapInfo,
+) -> Result<Option<zenpixels::ColorSpace>, At<HeicError>> {
+    use zenpixels::{AlphaMode, ColorSpace, Primaries, SignalRange, Transfer};
+    let alternate = if let Some(profile) = &info.alternate_icc {
+        match zenpixels::IccColorSpace::from_icc(profile) {
+            Some(zenpixels::IccColorSpace::Rgb | zenpixels::IccColorSpace::Gray) => {
+                ColorSpace::from_icc(
+                    profile.clone(),
+                    AlphaMode::None,
+                    zenpixels::RenderingIntent::RelativeColorimetric,
+                )
+                .ok()
+            }
+            _ => None,
+        }
+    } else {
+        info.alternate_cicp.and_then(|cicp| {
+            Some(ColorSpace::Rgb {
+                primaries: Primaries::from_cicp(cicp.color_primaries)?,
+                transfer: Transfer::from_cicp(cicp.transfer_characteristics)?,
+                range: SignalRange::Full,
+                alpha: AlphaMode::None,
+                diffuse_white: None,
+            })
+        })
+    };
+    if info.params.application_space() == zenpixels::GainMapColorSpace::Alternate
+        && alternate.is_none()
+    {
+        return Err(at!(HeicError::UnsupportedOperation(
+            zencodec::UnsupportedOperation::PixelFormat
+        )));
+    }
+    Ok(alternate)
+}
+
+fn validate_gain_registration(w: u32, h: u32, mw: u32, mh: u32) -> Result<(), At<HeicError>> {
+    if w != h && mw != mh && (w > h) != (mw > mh) {
+        return Err(at!(HeicError::InvalidData(
+            "gain map and base orientation mismatch"
+        )));
+    }
+    Ok(())
+}
+
+fn reconstruct_hdr_base(
+    base: PixelBuf,
+    mut info: ImageInfo,
+    data: &[u8],
+    gain_info: GainMapInfo,
+    target: Option<f32>,
+    preferred: &[PixelFormat],
+    pulse: &dyn Pulse,
+) -> Result<(PixelBuf, ImageInfo), At<HeicError>> {
+    use ultrahdr_core::gainmap::{HdrOutputFormat, apply_gainmap};
+    use zenpixels::{ColorSpace, DiffuseWhite, Primaries, Transfer};
+    use zenpixels_convert::gainmap::{GainMapApplyConfig, apply_gain_map_with};
+
+    let gain = crate::decode::decode_gain_map_observed(data, &[crate::Backend::Rust], pulse)?;
+    validate_gain_registration(base.width(), base.height(), gain.width, gain.height)?;
+    let wants_f16 = preferred
+        .iter()
+        .any(|d| d.layout().sample() == SampleType::F16);
+    let params = &gain_info.params;
+    let boost = target.unwrap_or_else(|| ultrahdr_core::full_reconstruction_boost(params));
+    let origin = base.origin().clone();
+    let mut hdr = if gain.origin == crate::GainMapOrigin::HeifTmap {
+        let pixels = gain_map_pixels(gain.data, gain.width, gain.height, gain.channels)?;
+        let alternate = gain_map_alternate_space(&gain_info)?;
+        let dual = zenpixels::DualLayerHdrView::new(
+            base.as_view(),
+            pixels.as_view(),
+            *params,
+            alternate.as_ref(),
+            Orientation::Identity,
+        )
+        .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
+        let mut config = target.map_or_else(
+            GainMapApplyConfig::alternate_rendition,
+            GainMapApplyConfig::from_display_boost_linear,
+        );
+        if wants_f16 {
+            let applier = zenpixels_convert::gainmap::GainMapApplier::for_view(&dual, &config)
+                .map_err_at(|_| {
+                    HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
+                })?;
+            let format = PixelFormat::new(
+                SampleLayout::RGBAF16,
+                applier.destination_format().color().clone(),
+            )
+            .map_err_at(|_| HeicError::InvalidData("invalid gain-map output format"))?;
+            config = config.with_destination_format(format);
+        }
+        apply_gain_map_with(&dual, &config, Some(pulse)).map_err_at(|_| {
+            HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
+        })?
+    } else {
+        // UltraHDR accepts sRGB-coded RGB. Use the recognized ICC gamut
+        // for Apple images, while keeping the original profile as provenance.
+        let primaries = match &base.format().color() {
+            ColorSpace::Icc { profile, .. } => zenpixels::icc::IccIdentification::from_icc(profile)
+                .filter(|id| id.transfer() == Transfer::Srgb)
+                .map(|id| id.primaries()),
+            ColorSpace::Rgb { primaries, .. } => Some(*primaries),
+            _ => None,
+        }
+        .unwrap_or(Primaries::Bt709);
+        let color = ColorSpace::SRGB_ALPHA.with_primaries(primaries);
+        let base = base
+            .relabel_color(color)
+            .map_err_at(|_| HeicError::InvalidData("invalid Apple gain-map base color"))?;
+        let gain = ultrahdr_core::GainMap {
+            width: gain.width,
+            height: gain.height,
+            channels: gain.channels,
+            data: gain.data,
+        };
+        let format = if wants_f16 {
+            HdrOutputFormat::LinearF16
+        } else {
+            HdrOutputFormat::LinearFloat
+        };
+        apply_gainmap(&base, &gain, params, boost, format, pulse)
+            .map_err_at(|_| HeicError::InvalidData("Apple gain-map apply failed"))?
+    };
+    crate::error::check_stop(pulse)?;
+    let cll = zenpixels_convert::measure_content_light_level(
+        &hdr.as_view(),
+        DiffuseWhite::BT2408,
+        None,
+        zenpixels_convert::LightLevelMethod::MaxRgb,
+    )
+    .map_err_at(|_| HeicError::InvalidData("cannot measure reconstructed HDR light levels"))?;
+    // Source mastering information remains descriptive. Nominal capacity
+    // remains on GainMapInfo; content-light levels come from the output pixels.
+    info.source_color.content_light_level = Some(cll);
+    info.source_color.diffuse_white = Some(DiffuseWhite::BT2408);
+    if info.source_color.mastering_display.is_none()
+        && let ColorSpace::Rgb { primaries, .. } = hdr.format().color()
+        && let Some((r, g, b)) = primaries.chromaticity()
+        && let Some(white) = primaries.white_point()
+    {
+        let [r, g, b, white] = [r, g, b, white].map(|(x, y)| [x, y]);
+        // The nominal alternate capacity describes the mastering envelope.
+        // It is independent of the requested display boost and measured CLL.
+        info.source_color.mastering_display = Some(MasteringDisplay::new(
+            [r, g, b],
+            white,
+            203.0 * ultrahdr_core::full_reconstruction_boost(params),
+            0.0,
+        ));
+    }
+    hdr = hdr.with_origin(origin).with_hdr(hdr_metadata(&info));
     Ok((hdr, info))
 }
 
-/// Derive TransferFunction and ColorPrimaries from native CICP values.
-fn cicp_descriptor(
-    base: PixelDescriptor,
-    color_primaries: u16,
-    transfer_characteristics: u16,
-) -> PixelDescriptor {
-    let tf = TransferFunction::from_cicp(transfer_characteristics as u8).unwrap_or(base.transfer());
-    let primaries = ColorPrimaries::from_cicp(color_primaries as u8).unwrap_or(base.primaries);
-    base.with_transfer(tf).with_primaries(primaries)
+/// Declare the full-range RGB samples after native YUV matrix/range conversion.
+fn decoded_spec(layout: SampleLayout, info: &ImageInfo) -> Result<PixelFormat, At<HeicError>> {
+    zencodec::helpers::pixel_format_for_decoded_pixels(layout, &info.source_color, None).map_err_at(
+        |_| HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat),
+    )
 }
 
-/// Map a native `PixelLayout` to a `PixelDescriptor`.
-fn layout_to_descriptor(layout: crate::PixelLayout) -> PixelDescriptor {
+fn hdr_metadata(info: &ImageInfo) -> HdrMetadata {
+    HdrMetadata::new(
+        info.source_color.content_light_level,
+        info.source_color.mastering_display,
+    )
+}
+
+/// Map a native `PixelLayout` to a `PixelFormat`.
+fn layout_to_descriptor(layout: crate::PixelLayout) -> PixelFormat {
     match layout {
-        crate::PixelLayout::Rgb8 => PixelDescriptor::RGB8_SRGB,
-        crate::PixelLayout::Rgba8 => PixelDescriptor::RGBA8_SRGB,
-        crate::PixelLayout::Bgr8 => PixelDescriptor::RGB8_SRGB,
-        crate::PixelLayout::Bgra8 => PixelDescriptor::BGRA8_SRGB,
+        crate::PixelLayout::Rgb8 => PixelFormat::RGB8_SRGB,
+        crate::PixelLayout::Rgba8 => PixelFormat::RGBA8_SRGB,
+        crate::PixelLayout::Bgr8 => PixelFormat::RGB8_SRGB,
+        crate::PixelLayout::Bgra8 => PixelFormat::BGRA8_SRGB,
     }
 }
 
 /// Convert `ProbeError` to `At<HeicError>` for trait compatibility.
 ///
-/// `ProbeError` has its own `zencodec::CategorizedError` impl that maps
+/// `ProbeError` has its own `zencodec::errors::CategorizedError` impl that maps
 /// `NeedMoreData` -> `Image(UnexpectedEof)` and `InvalidFormat` ->
 /// `Image(Unsupported(Type))` (see `error.rs`), but callers here go through
 /// `HeicError`'s categorization instead (the zencodec trait boundary
@@ -2260,41 +2315,24 @@ fn probe_error_to_heic(e: At<crate::ProbeError>) -> At<HeicError> {
     })
 }
 
-/// Reinterpret `Vec<u16>` as `Vec<Rgb<u16>>` via bytemuck.
-/// Zero-copy when alignment is compatible (always for u16→Rgb<u16>),
-/// falls back to a single memcpy otherwise.
-/// States that `to_rgb16` or `to_rgba16` widened these samples from `bits`-bit
-/// codes: both round to nearest full scale, and alpha uses the frame's depth.
-/// A refusal means no depth was stated, which only loses the evidence.
-fn state_widened_depth(mut buffer: PixelBuffer, bits: u8) -> PixelBuffer {
-    use zenpixels::{SignalRange, sample::ExactDepth};
-    if let Ok(exact) = ExactDepth::new(zenpixels::ChannelType::U16, SignalRange::Full, bits, bits) {
-        let _ = buffer.set_exact_depth(Some(exact));
-    }
+/// RGB conversion rounds to the source-depth code grid before widening to U16.
+fn state_widened_depth(mut buffer: PixelBuf, color: u8, alpha: u8) -> PixelBuf {
+    let depth = zenpixels::sample::ExactDepth::new(
+        SampleType::U16,
+        zenpixels::SignalRange::Full,
+        color,
+        alpha,
+    )
+    .ok();
+    buffer.assume_claims(buffer.attached_claims().with_depth(depth));
     buffer
-}
-
-fn u16_vec_to_rgb(data: alloc::vec::Vec<u16>) -> alloc::vec::Vec<Rgb<u16>> {
-    match bytemuck::try_cast_vec(data) {
-        Ok(pixels) => pixels,
-        Err((_err, data)) => bytemuck::cast_slice::<u16, Rgb<u16>>(&data).to_vec(),
-    }
-}
-
-/// Reinterpret `Vec<u16>` as `Vec<Rgba<u16>>` via bytemuck.
-/// Zero-copy when alignment is compatible (always for u16→Rgba<u16>),
-/// falls back to a single memcpy otherwise.
-fn u16_vec_to_rgba(data: alloc::vec::Vec<u16>) -> alloc::vec::Vec<Rgba<u16>> {
-    match bytemuck::try_cast_vec(data) {
-        Ok(pixels) => pixels,
-        Err((_err, data)) => bytemuck::cast_slice::<u16, Rgba<u16>>(&data).to_vec(),
-    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    use rgb::{Rgb, Rgba};
     /// ICC outranks nclx when both exist. Readers measured in image-compat round 14
     /// that use color at all do the same, and AVIF's adapter already does.
     #[test]
@@ -2319,7 +2357,7 @@ mod tests {
             xmp: None,
             icc_profile: None,
         };
-        use zencodec::ColorAuthority::{Cicp, Icc};
+        use zencodec::decode::ColorAuthority::{Cicp, Icc};
         for (has_icc, want) in [(true, Icc), (false, Cicp)] {
             let pi = probe(has_icc);
             let light =
@@ -2338,15 +2376,32 @@ mod tests {
     /// round-trips through `gain_map_params_from`.
     #[test]
     fn gain_map_params_prefer_iso21496() {
-        let mut expected = zencodec::GainMapParams::default();
-        expected.alternate_hdr_headroom = 1.5;
-        expected.channels[0].max = 1.5;
-        expected.channels[0].gamma = 0.7;
-        let iso = zencodec::gainmap::serialize_iso21496_fmt(
+        use zenpixels::{
+            GainMapChannels, GainMapColorSpace, GainMapComponent, GainMapMetadata, SignedFraction,
+            UnsignedFraction,
+        };
+        let component = GainMapComponent::new(
+            SignedFraction::ZERO,
+            SignedFraction::new(3, core::num::NonZeroU32::new(2).unwrap()),
+            UnsignedFraction::new(7, core::num::NonZeroU32::new(10).unwrap()),
+            SignedFraction::ZERO,
+            SignedFraction::ZERO,
+        )
+        .unwrap();
+        let expected = GainMapMetadata::new(
+            GainMapChannels::Shared(component),
+            UnsignedFraction::ZERO,
+            UnsignedFraction::new(3, core::num::NonZeroU32::new(2).unwrap()),
+            GainMapColorSpace::Base,
+        )
+        .unwrap();
+        let iso = zenmeta::gainmap::serialize_iso21496_metadata(
             &expected,
-            zencodec::gainmap::Iso21496Format::AvifTmap,
-        );
+            zenmeta::gainmap::Iso21496Format::AvifTmap,
+        )
+        .unwrap();
         let gm = crate::HdrGainMap {
+            channels: 1,
             data: vec![0u8; 4],
             width: 2,
             height: 2,
@@ -2357,12 +2412,13 @@ mod tests {
         };
         // No container: the MakerNote fallback is unavailable, so success
         // proves the ISO payload alone supplies the params.
-        let params = gain_map_params_from(&gm, None).expect("ISO payload parses");
-        assert!((params.alternate_hdr_headroom - 1.5).abs() < 1e-3);
-        assert!((params.channels[0].gamma - 0.7).abs() < 1e-3);
+        let params =
+            gain_map_params_from(gm.iso21496.as_deref(), None).expect("ISO payload parses");
+        assert!((params.alternate_hdr_headroom().to_f64() - 1.5).abs() < 1e-3);
+        assert!((params.channel(0).gamma().to_f64() - 0.7).abs() < 1e-3);
         assert_eq!(
             params.direction(),
-            zencodec::gainmap::GainMapDirection::BaseIsSdr
+            Some(zenpixels::GainMapDirection::Forward)
         );
     }
 
@@ -2371,6 +2427,7 @@ mod tests {
     #[test]
     fn gain_map_params_none_without_sources() {
         let gm = crate::HdrGainMap {
+            channels: 1,
             data: vec![0u8; 4],
             width: 2,
             height: 2,
@@ -2379,7 +2436,7 @@ mod tests {
             iso21496: None,
             origin: crate::GainMapOrigin::AppleAuxItem,
         };
-        assert!(gain_map_params_from(&gm, None).is_none());
+        assert!(gain_map_params_from(gm.iso21496.as_deref(), None).is_none());
     }
 
     #[test]
@@ -2391,6 +2448,7 @@ mod tests {
             "fixture supplies the legacy fallback"
         );
         let gm = crate::HdrGainMap {
+            channels: 1,
             data: vec![0u8; 4],
             width: 2,
             height: 2,
@@ -2399,7 +2457,7 @@ mod tests {
             iso21496: Some(vec![0xff]),
             origin: crate::GainMapOrigin::HeifTmap,
         };
-        assert!(gain_map_params_from(&gm, Some(&container)).is_none());
+        assert!(gain_map_params_from(gm.iso21496.as_deref(), Some(&container)).is_none());
     }
 
     #[test]
@@ -2410,11 +2468,11 @@ mod tests {
             &[ImageFormat::Heic]
         );
         let descriptors =
-            <HeicDecoderConfig as zencodec::decode::DecoderConfig>::supported_descriptors();
+            <HeicDecoderConfig as zencodec::decode::DecoderConfig>::supported_pixel_formats();
         assert!(!descriptors.is_empty());
-        assert!(descriptors.contains(&PixelDescriptor::RGB8_SRGB));
-        assert!(descriptors.contains(&PixelDescriptor::RGBA8_SRGB));
-        assert!(descriptors.contains(&PixelDescriptor::BGRA8_SRGB));
+        assert!(descriptors.contains(&PixelFormat::RGB8_SRGB));
+        assert!(descriptors.contains(&PixelFormat::RGBA8_SRGB));
+        assert!(descriptors.contains(&PixelFormat::BGRA8_SRGB));
         let _ = config;
     }
 
@@ -2472,28 +2530,28 @@ mod tests {
     fn negotiate_no_preference_no_alpha() {
         let available = available_descriptors(false, 8);
         let desc = negotiate_pixel_format(&[], &available);
-        assert_eq!(desc, Some(PixelDescriptor::RGB8_SRGB));
+        assert_eq!(desc, Some(PixelFormat::RGB8_SRGB));
     }
 
     #[test]
     fn negotiate_no_preference_with_alpha() {
         let available = available_descriptors(true, 8);
         let desc = negotiate_pixel_format(&[], &available);
-        assert_eq!(desc, Some(PixelDescriptor::RGBA8_SRGB));
+        assert_eq!(desc, Some(PixelFormat::RGBA8_SRGB));
     }
 
     #[test]
     fn negotiate_rgba_preference() {
         let available = available_descriptors(false, 8);
-        let desc = negotiate_pixel_format(&[PixelDescriptor::RGBA8_SRGB], &available);
-        assert_eq!(desc, Some(PixelDescriptor::RGBA8_SRGB));
+        let desc = negotiate_pixel_format(&[PixelFormat::RGBA8_SRGB], &available);
+        assert_eq!(desc, Some(PixelFormat::RGBA8_SRGB));
     }
 
     #[test]
     fn negotiate_bgra_preference() {
         let available = available_descriptors(false, 8);
-        let desc = negotiate_pixel_format(&[PixelDescriptor::BGRA8_SRGB], &available);
-        assert_eq!(desc, Some(PixelDescriptor::BGRA8_SRGB));
+        let desc = negotiate_pixel_format(&[PixelFormat::BGRA8_SRGB], &available);
+        assert_eq!(desc, Some(PixelFormat::BGRA8_SRGB));
     }
 
     #[test]
@@ -2501,15 +2559,15 @@ mod tests {
         let available = available_descriptors(false, 10);
         let desc = negotiate_pixel_format(&[], &available);
         // 16-bit source with no preference → default to 16-bit
-        assert_eq!(desc, Some(PixelDescriptor::RGB16_SRGB));
+        assert_eq!(desc, Some(PixelFormat::RGB16_SRGB));
     }
 
     #[test]
     fn negotiate_16bit_source_8bit_preference() {
         let available = available_descriptors(false, 10);
-        let desc = negotiate_pixel_format(&[PixelDescriptor::RGB8_SRGB], &available);
+        let desc = negotiate_pixel_format(&[PixelFormat::RGB8_SRGB], &available);
         // Caller explicitly prefers 8-bit
-        assert_eq!(desc, Some(PixelDescriptor::RGB8_SRGB));
+        assert_eq!(desc, Some(PixelFormat::RGB8_SRGB));
     }
 
     #[test]
@@ -2518,7 +2576,7 @@ mod tests {
         let buf = raw_to_pixel_buffer(raw, 2, 1, crate::PixelLayout::Rgb8).unwrap();
         assert_eq!(buf.width(), 2);
         assert_eq!(buf.height(), 1);
-        let img: imgref::ImgRef<'_, Rgb<u8>> = buf.try_as_imgref().expect("expected RGB8");
+        let img: imgref::ImgRef<'_, Rgb<u8>> = buf.as_view().as_imgref().expect("expected RGB8");
         assert_eq!(
             img.buf()[0],
             Rgb {
@@ -2543,7 +2601,7 @@ mod tests {
         let buf = raw_to_pixel_buffer(raw, 2, 1, crate::PixelLayout::Rgba8).unwrap();
         assert_eq!(buf.width(), 2);
         assert_eq!(buf.height(), 1);
-        let img: imgref::ImgRef<'_, Rgba<u8>> = buf.try_as_imgref().expect("expected RGBA8");
+        let img: imgref::ImgRef<'_, Rgba<u8>> = buf.as_view().as_imgref().expect("expected RGBA8");
         assert_eq!(
             img.buf()[0],
             Rgba {
@@ -2557,10 +2615,10 @@ mod tests {
 
     #[test]
     fn raw_to_pixel_buffer_bgr8() {
-        // BGR input should be swizzled to RGB via garb.
+        // BGR input should be swizzled to RGB in place.
         let raw = alloc::vec![30, 20, 10];
         let buf = raw_to_pixel_buffer(raw, 1, 1, crate::PixelLayout::Bgr8).unwrap();
-        let img: imgref::ImgRef<'_, Rgb<u8>> = buf.try_as_imgref().expect("expected RGB8");
+        let img: imgref::ImgRef<'_, Rgb<u8>> = buf.as_view().as_imgref().expect("expected RGB8");
         assert_eq!(
             img.buf()[0],
             Rgb {
@@ -2576,7 +2634,7 @@ mod tests {
         let raw = alloc::vec![30, 20, 10, 255];
         let buf = raw_to_pixel_buffer(raw, 1, 1, crate::PixelLayout::Bgra8).unwrap();
         let img: imgref::ImgRef<'_, rgb::alt::BGRA<u8>> =
-            buf.try_as_imgref().expect("expected BGRA8");
+            buf.as_view().as_imgref().expect("expected BGRA8");
         let px = &img.buf()[0];
         assert_eq!(px.b, 30);
         assert_eq!(px.g, 20);
@@ -2586,7 +2644,8 @@ mod tests {
 
     #[test]
     fn probe_error_conversion() {
-        use zencodec::{CategorizedError, ErrorCategory, ImageError, UnsupportedImageKind};
+        use zencodec::ErrorCategory;
+        use zencodec::errors::{CategorizedError, ImageError, UnsupportedImageKind};
 
         // NeedMoreData -> Truncated -> Image(UnexpectedEof), NOT
         // Image(Malformed): a truncated input is not the same failure as a
@@ -2615,15 +2674,15 @@ mod tests {
     #[test]
     fn descriptor_to_layout_mapping() {
         assert_eq!(
-            descriptor_to_layout(PixelDescriptor::RGB8_SRGB),
+            descriptor_to_layout(&PixelFormat::RGB8_SRGB),
             crate::PixelLayout::Rgb8
         );
         assert_eq!(
-            descriptor_to_layout(PixelDescriptor::RGBA8_SRGB),
+            descriptor_to_layout(&PixelFormat::RGBA8_SRGB),
             crate::PixelLayout::Rgba8
         );
         assert_eq!(
-            descriptor_to_layout(PixelDescriptor::BGRA8_SRGB),
+            descriptor_to_layout(&PixelFormat::BGRA8_SRGB),
             crate::PixelLayout::Bgra8
         );
     }
@@ -2654,7 +2713,7 @@ mod tests {
         let limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
         let job = config.job().with_limits(limits);
         let decoder = job
-            .decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+            .decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
             .expect("decoder creation");
         let output = decoder.decode().expect("single-thread decode");
 
@@ -2664,7 +2723,7 @@ mod tests {
 
         let pixels = output.pixels();
         assert_eq!(pixels.width(), 1280);
-        assert_eq!(pixels.rows(), 854);
+        assert_eq!(pixels.height(), 854);
         // Verify non-zero data (actual image was decoded)
         assert!(pixels.row(0).iter().any(|&b| b != 0));
     }
@@ -2697,8 +2756,8 @@ mod tests {
 
     #[test]
     fn probe_enforces_max_input_bytes() {
-        use zencodec::CategorizedError;
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+        use zencodec::errors::CategorizedError;
 
         let path =
             std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
@@ -2717,8 +2776,8 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(
             err.category(),
-            zencodec::ErrorCategory::Resource(zencodec::ResourceError::Limits(
-                zencodec::LimitKind::InputSize
+            zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::InputSize
             )),
             "expected a resource-limit category, got {err:?}"
         );
@@ -2746,8 +2805,8 @@ mod tests {
 
     #[test]
     fn decoder_enforces_max_input_bytes() {
-        use zencodec::CategorizedError;
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+        use zencodec::errors::CategorizedError;
 
         let path =
             std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
@@ -2760,13 +2819,13 @@ mod tests {
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_max_input_bytes(100);
         let job = config.job().with_limits(limits);
-        let result = job.decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB]);
+        let result = job.decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB]);
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert_eq!(
             err.category(),
-            zencodec::ErrorCategory::Resource(zencodec::ResourceError::Limits(
-                zencodec::LimitKind::InputSize
+            zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::InputSize
             )),
             "expected a resource-limit category, got {err:?}"
         );
@@ -2774,8 +2833,8 @@ mod tests {
 
     #[test]
     fn probe_full_enforces_max_input_bytes() {
-        use zencodec::CategorizedError;
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+        use zencodec::errors::CategorizedError;
 
         let path =
             std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
@@ -2793,8 +2852,8 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(
             err.category(),
-            zencodec::ErrorCategory::Resource(zencodec::ResourceError::Limits(
-                zencodec::LimitKind::InputSize
+            zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::InputSize
             )),
             "expected a resource-limit category, got {err:?}"
         );

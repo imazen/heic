@@ -193,28 +193,22 @@ The one-shot `DecoderConfig::new().decode(&data, layout)` and probe/extract APIs
 use `Unstoppable` internally, so they cannot be cancelled — reach for the
 `decode_request(..).with_stop(..)` builder when you need to abort.
 
-### Progress observation (source proposal; qualification pending)
+### Progress observation
 
-`DecodeRequest::with_pulse(&dyn how_far::Pulse)` adds observation while retaining
-`with_stop`. The zencodec job also retains `SharedPulse` through owned one-shot,
-push, incremental and pull sessions. Owned job stop policies retain child
-sharing; an explicitly borrowed native stop remains bounded by its borrow.
-The caller owns root completion.
+Pass `Some(&pulse)` to `DecodeRequest::with_pulse` to observe a native
+request. `with_stop` can supply an additional cancellation token. zencodec
+jobs retain a `SharedPulse` through one-shot, push, incremental and pull decode.
+Use `how_far::WithStop` to combine an owned stop policy with a shared pulse.
+The caller completes the root phase.
 
-Full-frame native decoding declares parse, primary-image and optional alpha
-phases; these count completed operations, not pixels or elapsed time. Direct grid
-buffer output counts converted tiles; grid row sinks and pull sessions count
-converted pixel rows, including a clipped final strip. The adapter declares base
-and supplement work separately. Phase weights are approximate and planning
-refusal does not change native errors or cancellation policy.
+Native full-frame decode reports parse, primary-image and alpha work. Direct
+grid-buffer decode counts converted tiles. Grid row sinks and pull sessions
+count converted pixel rows, including a clipped final strip. The adapter
+reports base decode and supplements as separate phases.
 
-HEVC checkpoints preserve the original cancellation/deadline cause, including
-inside tile/CTU loops. External backends and full-frame color-conversion calls
-remain indivisible between existing checks. A stop after a successful write
-leaves those bytes published; observation adds no rollback guarantee. Standalone
-auxiliary/probe APIs retain their existing signatures and observation limits.
-These additions and their native pixel controls have not yet been compiled.
-
+Cancellation preserves the original stop reason. External backends and
+full-frame color conversion observe cancellation at their call boundaries.
+Bytes already written to a caller-owned destination remain available.
 ### Bit depth and HDR — what `PixelLayout::Rgba8` gives you
 
 `PixelLayout` is 8-bit only (`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`). Decoding a
@@ -314,7 +308,7 @@ let thumb = decoder.decode_thumbnail(&data, PixelLayout::Rgb8)?;  // smaller pre
 
 ```rust
 let gainmap = DecoderConfig::new().decode_gain_map(&data)?;
-// gainmap.data: Vec<u8> (8-bit grayscale gain map pixels), gainmap.width, gainmap.height
+// gainmap.data: interleaved u8 samples, with gainmap.width, gainmap.height, gainmap.channels
 // Apply Apple HDR reconstruction:
 //   sdr_linear = sRGB_EOTF(sdr_pixel)
 //   gain_linear = sRGB_EOTF(gainmap_pixel)

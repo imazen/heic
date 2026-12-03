@@ -1,5 +1,4 @@
-//! Private forwarding view. Owned job stop policies remain shareable;
-//! a caller's explicitly borrowed stop policy remains bounded by its borrow.
+//! Combine a native request’s borrowed stop and progress controls.
 use how_far::{
     Child, Execution, PhaseSpec, PlanError, Pulse, Report, SharedPulse, Stop, StopReason, Total,
     WithStop,
@@ -58,18 +57,6 @@ impl Pulse for Observation<'_> {
     }
 }
 
-#[cfg(feature = "zencodec")]
-pub(crate) fn observation<'a>(
-    pulse: Option<&'a SharedPulse>,
-    stop: Option<&zencodec::StopToken>,
-) -> Observation<'a> {
-    let pulse = pulse.map_or(&how_far::NoPulse as &dyn Pulse, |p| p);
-    match stop {
-        Some(stop) => Observation::Combined(WithStop::new(pulse, stop.clone())),
-        None => Observation::Pulse(pulse),
-    }
-}
-
 pub(crate) fn borrowed<'a>(
     pulse: Option<&'a dyn Pulse>,
     stop: Option<&'a dyn Stop>,
@@ -78,65 +65,5 @@ pub(crate) fn borrowed<'a>(
     match stop {
         Some(stop) => Observation::Combined(WithStop::borrowed(pulse, stop)),
         None => Observation::Pulse(pulse),
-    }
-}
-
-#[cfg(all(test, feature = "zencodec"))]
-mod tests {
-    use super::*;
-    use how_far::Complete;
-    use how_far_along::{Phase, PulseTree, Status};
-    #[test]
-    fn owned_job_policy_shares_reporting_planning_and_cancellation() {
-        struct Timeout;
-        impl Stop for Timeout {
-            fn check(&self) -> Result<(), StopReason> {
-                Err(StopReason::TimedOut)
-            }
-        }
-        for explicit in [false, true] {
-            let pulse = PulseTree::new(Phase::new("job", Total::Unknown), how_far::Unstoppable);
-            let shared = pulse.share().unwrap();
-            let stop = explicit.then(|| zencodec::StopToken::new(Timeout));
-            let view = observation(Some(&shared), stop.as_ref());
-            let owned = view.share().expect("owned policies must stay shareable");
-            let mut children = owned
-                .split(
-                    Execution::Sequence,
-                    &[PhaseSpec::new("native", 1, Total::Exact(2))],
-                )
-                .unwrap();
-            let child = children.remove(0);
-            drop(children);
-            let worker = child.share().expect("native child keeps owned policy");
-            assert_eq!(
-                worker.check(),
-                if explicit {
-                    Err(StopReason::TimedOut)
-                } else {
-                    Ok(())
-                }
-            );
-            if !explicit {
-                worker.advance(2);
-            }
-            drop(worker);
-            child.complete_as(if explicit {
-                how_far::Outcome::Cancelled
-            } else {
-                how_far::Outcome::Succeeded
-            });
-            let snap = pulse.observer().snapshot();
-            assert_eq!(snap.status, Status::Running);
-            assert_eq!(snap.children[0].completed, if explicit { 0 } else { 2 });
-            drop(owned);
-            drop(view);
-            drop(shared);
-            pulse.complete_as(if explicit {
-                how_far::Outcome::Cancelled
-            } else {
-                how_far::Outcome::Succeeded
-            });
-        }
     }
 }

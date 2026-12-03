@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use zencodec::decode::{Decode, DecodeJob, DecoderConfig, DynDecoderConfig, StreamingDecode};
-use zenpixels::PixelDescriptor;
+use zenpixels::PixelFormat;
 
 fn fixture(name: &str) -> Vec<u8> {
     let root = std::env::var_os("HEIC_PULSE_FIXTURES")
@@ -67,15 +67,15 @@ fn native_timeout(error: &(dyn std::error::Error + 'static)) {
 #[test]
 fn shared_job_preserves_pixels_and_native_child_planning_for_u8_and_u16() {
     for (name, descriptor) in [
-        ("single", PixelDescriptor::RGB8_SRGB),
-        ("depth10", PixelDescriptor::RGB16_SRGB),
+        ("single", PixelFormat::RGB8_SRGB),
+        ("depth10", PixelFormat::RGB16_SRGB),
     ] {
         let data = fixture(name);
         let config = HeicDecoderConfig::new();
         let baseline = config
             .clone()
             .job()
-            .decoder(Cow::Borrowed(&data), &[descriptor])
+            .decoder(Cow::Borrowed(&data), std::slice::from_ref(&descriptor))
             .unwrap()
             .decode()
             .unwrap();
@@ -89,13 +89,13 @@ fn shared_job_preserves_pixels_and_native_child_planning_for_u8_and_u16() {
             "preflight leaves native planning available"
         );
         let output = job
-            .decoder(Cow::Borrowed(&data), &[descriptor])
+            .decoder(Cow::Borrowed(&data), std::slice::from_ref(&descriptor))
             .unwrap()
             .decode()
             .unwrap();
         assert_eq!(
-            baseline.pixels().contiguous_bytes(),
-            output.pixels().contiguous_bytes()
+            baseline.pixels().as_contiguous_bytes(),
+            output.pixels().as_contiguous_bytes()
         );
         assert_eq!(
             (
@@ -109,7 +109,7 @@ fn shared_job_preserves_pixels_and_native_child_planning_for_u8_and_u16() {
                 output.info().orientation
             )
         );
-        assert_eq!(output.pixels().descriptor(), baseline.pixels().descriptor());
+        assert_eq!(output.pixels().format(), baseline.pixels().format());
         let snap = observer.snapshot();
         assert_eq!(
             snap.status,
@@ -146,7 +146,7 @@ fn typed_and_erased_jobs_keep_timeout_from_real_primary_boundary() {
             let mut job = dyn_config.dyn_job();
             job.set_pulse(pulse.share().unwrap());
             let decoder = job
-                .into_decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+                .into_decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
                 .unwrap();
             let error = decoder.decode().unwrap_err();
             native_timeout(error.as_ref());
@@ -154,7 +154,7 @@ fn typed_and_erased_jobs_keep_timeout_from_real_primary_boundary() {
             let decoder = config
                 .job()
                 .with_pulse(pulse.share().unwrap())
-                .decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+                .decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
                 .unwrap();
             let error = decoder.decode().unwrap_err();
             native_timeout(&error);
@@ -184,7 +184,7 @@ fn pull_session_retains_job_pulse_after_constructor_for_grid_and_fallback() {
         let mut decoder = HeicDecoderConfig::new()
             .job()
             .with_pulse(pulse.share().unwrap())
-            .streaming_decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+            .streaming_decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
             .unwrap();
         stopped.store(true, Ordering::SeqCst);
         let error = decoder.next_batch().unwrap_err();
@@ -248,11 +248,9 @@ fn explicit_stop_combines_with_shared_pulse_and_preserves_reason() {
     }
     let data = fixture("single");
     let pulse = PulseTree::new(Phase::new("HEIC", Total::Unknown), how_far::Unstoppable);
-    #[allow(deprecated)] // Explicitly exercise retained legacy stop composition.
     let job = HeicDecoderConfig::new()
         .job()
-        .with_pulse(pulse.share().unwrap())
-        .with_stop(zencodec::StopToken::new(Timeout));
+        .with_pulse(how_far::WithStop::new(&pulse, Timeout).share().unwrap());
     let error = job.probe(&data).unwrap_err();
     native_timeout(&error);
     pulse.complete_as(Outcome::Cancelled);
@@ -263,7 +261,7 @@ fn grid_pull_counts_completed_rows_and_preserves_every_pixel() {
     let data = streaming_grid_fixture();
     let baseline = HeicDecoderConfig::new()
         .job()
-        .decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+        .decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
         .unwrap()
         .decode()
         .unwrap();
@@ -275,18 +273,18 @@ fn grid_pull_counts_completed_rows_and_preserves_every_pixel() {
     let mut decoder = HeicDecoderConfig::new()
         .job()
         .with_pulse(pulse.share().unwrap())
-        .streaming_decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+        .streaming_decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
         .unwrap();
     let expected = baseline.pixels();
     let mut rows = 0;
     while let Some((y, batch)) = decoder.next_batch().unwrap() {
         assert_eq!(y, rows);
-        for row in 0..batch.rows() {
+        for row in 0..batch.height() {
             assert_eq!(batch.row(row), expected.row(y + row));
         }
-        rows += batch.rows();
+        rows += batch.height();
     }
-    assert_eq!(rows, expected.rows());
+    assert_eq!(rows, expected.height());
     let snap = observer.snapshot();
     assert_eq!(snap.total, Total::Exact(u64::from(rows)));
     assert_eq!(snap.completed, u64::from(rows));
@@ -309,7 +307,7 @@ fn grid_report_callback_timeout_refuses_batch_after_actual_work() {
     let mut decoder = HeicDecoderConfig::new()
         .job()
         .with_pulse(pulse.share().unwrap())
-        .streaming_decoder(Cow::Borrowed(&data), &[PixelDescriptor::RGB8_SRGB])
+        .streaming_decoder(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
         .unwrap();
     let error = decoder.next_batch().unwrap_err();
     native_timeout(&error);
@@ -350,24 +348,22 @@ fn native_hevc_entry_preserves_first_stop_reason_without_repolling() {
 #[test]
 fn push_callback_stop_is_checked_before_output_storage_for_u8_and_u16() {
     use zencodec::decode::{DecodeRowSink, SinkError};
-    use zenpixels::PixelSliceMut;
+    use zenpixels::PixelViewMut;
     struct BeginStops {
         flag: Arc<AtomicBool>,
         begins: usize,
     }
     impl DecodeRowSink for BeginStops {
-        fn begin(&mut self, _: u32, _: u32, _: PixelDescriptor) -> Result<(), SinkError> {
+        fn begin(&mut self, _: u32, _: u32, _: PixelFormat) -> Result<(), SinkError> {
             self.begins += 1;
             self.flag.store(true, Ordering::SeqCst);
             Ok(())
         }
         fn provide_next_buffer(
             &mut self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: PixelDescriptor,
-        ) -> Result<PixelSliceMut<'_>, SinkError> {
+            _: zencodec::decode::RowStrip,
+            _: &PixelFormat,
+        ) -> Result<PixelViewMut<'_>, SinkError> {
             panic!("sink requested cancellation at begin; no subsequent storage effect allowed")
         }
         fn finish(&mut self) -> Result<(), SinkError> {
@@ -375,7 +371,7 @@ fn push_callback_stop_is_checked_before_output_storage_for_u8_and_u16() {
         }
     }
     let data = fixture("depth10");
-    for descriptor in [PixelDescriptor::RGB8_SRGB, PixelDescriptor::RGB16_SRGB] {
+    for descriptor in [PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB] {
         let flag = Arc::new(AtomicBool::new(false));
         let check = flag.clone();
         let pulse = FnPulse::new("push", move |_| {
@@ -389,7 +385,11 @@ fn push_callback_stop_is_checked_before_output_storage_for_u8_and_u16() {
         let error = HeicDecoderConfig::new()
             .job()
             .with_pulse(pulse.share().unwrap())
-            .push_decoder(Cow::Borrowed(&data), &mut sink, &[descriptor])
+            .push_decoder(
+                Cow::Borrowed(&data),
+                &mut sink,
+                std::slice::from_ref(&descriptor),
+            )
             .unwrap_err();
         native_timeout(&error);
         assert_eq!(sink.begins, 1);

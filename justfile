@@ -256,12 +256,12 @@ zeroed-hevc-check:
 
 # Verify native Pulse observation and retained job controls.
 pulse-migration-check:
-    cargo test --features backend-rust,zencodec --lib observation::tests
+    cargo test --features backend-rust,zencodec --lib
     cargo test --features backend-rust,zencodec --test pulse_progress
     cargo test --features backend-rust,zencodec --test sansio
     cargo clippy --features backend-rust,zencodec --all-targets -- -D warnings
 
-# Same native Pulse controls, isolated from the historical metric's PNG graph.
+# Verify the dependency graph and tests from a standalone consumer.
 pulse-contract-resolve:
     cargo metadata --manifest-path tools/pulse-contract-check/Cargo.toml --format-version 1 > /dev/null
 
