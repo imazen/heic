@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 203 lines (supported surface) | heic.features.txt 38 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,fallible-alloc,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 449 lines (706 hidden + 0 excluded-feature)
+# files: heic.txt 206 lines (supported surface) | heic.features.txt 38 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 449 lines (706 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,8 +14,8 @@
 #   pub types (struct/enum/trait/alias)        20
 #   pub consts/statics                          4
 #   free functions                              1
-#   inherent methods                           38
-#   struct fields                              58
+#   inherent methods                           40
+#   struct fields                              59
 #   enum variants                              51
 #   re-exports                                  8
 #   trait roster entries (type × trait)        66
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                          181
+#   (root)                          184
 
-## items (181 lines)
+## items (184 lines)
 
 pub mod heic
 pub use At
@@ -128,6 +128,7 @@ pub fn DecodeRequest<'a>::with_apply_orientation(self, bool) -> Self
 pub fn DecodeRequest<'a>::with_limits(self, &'a Limits) -> Self
 pub fn DecodeRequest<'a>::with_max_threads(self, usize) -> Self
 pub fn DecodeRequest<'a>::with_output_layout(self, PixelLayout) -> Self
+pub fn DecodeRequest<'a>::with_pulse(self, core::option::Option<&'a dyn how_far::pulse::Pulse>) -> Self
 pub fn DecodeRequest<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 pub struct DecoderConfig
 pub fn DecoderConfig::auxiliary_images(&self, &[u8]) -> Result<alloc::vec::Vec<AuxiliaryImageDescriptor>>
@@ -136,6 +137,7 @@ pub fn DecoderConfig::backends(&self) -> &[Backend]
 pub fn DecoderConfig::decode(&self, &[u8], PixelLayout) -> Result<DecodeOutput>
 pub fn DecoderConfig::decode_auxiliary(&self, &[u8], u32, PixelLayout) -> Result<DecodeOutput>
 pub fn DecoderConfig::decode_depth(&self, &[u8]) -> Result<DepthMap>
+pub fn DecoderConfig::decode_depth_with_limits(&self, &[u8], &Limits, &dyn enough::Stop) -> Result<DepthMap>
 pub fn DecoderConfig::decode_gain_map(&self, &[u8]) -> Result<HdrGainMap>
 pub fn DecoderConfig::decode_matte(&self, &[u8], &AuxiliaryImageType) -> Result<core::option::Option<SegmentationMatte>>
 pub fn DecoderConfig::decode_mattes(&self, &[u8]) -> Result<alloc::vec::Vec<SegmentationMatte>>
@@ -165,6 +167,7 @@ pub DepthRepresentationInfo::z_far: core::option::Option<f64>
 pub DepthRepresentationInfo::z_near: core::option::Option<f64>
 #[non_exhaustive] pub struct HdrGainMap
 pub HdrGainMap::bit_depth: u8
+pub HdrGainMap::channels: u8
 pub HdrGainMap::data: alloc::vec::Vec<u8>
 pub HdrGainMap::height: u32
 pub HdrGainMap::iso21496: core::option::Option<alloc::vec::Vec<u8>>

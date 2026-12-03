@@ -13,16 +13,16 @@
 #   pub macros                                  1
 #   free functions                              2
 #   inherent methods                            8
-#   struct fields                               6
+#   struct fields                               8
 #   trait roster entries (type × trait)         1
 #
 # per-module pub lines:
-#   (root)                            5
+#   (root)                            6
 #   color_convert                     1
-#   frame                            15
+#   frame                            16
 #   sps                               1
 
-## items (22 lines)
+## items (24 lines)
 
 pub const frame::DEBLOCK_FLAG_HORIZ: u8
 pub const frame::DEBLOCK_FLAG_VERT: u8
@@ -39,9 +39,11 @@ pub fn frame::DecodedFrame::set_crop(&mut self, u32, u32, u32, u32)
 pub fn frame::DecodedFrame::store_block_qp(&mut self, u32, u32, u32, i8)
 pub fn frame::DecodedFrame::with_params(u32, u32, u8, u8) -> core::result::Result<Self, error::HevcError>
 pub fn sps::HevcScalingListData::assert_fields_are_eq(&self)
+pub DecodedFrame::alpha_bit_depth: core::option::Option<u8>
 pub DecodedFrame::deblock_flags: alloc::vec::Vec<u8>
 pub DecodedFrame::deblock_stride: u32
 pub DecodedFrame::qp_map: alloc::vec::Vec<i8>
+pub frame::DecodedFrame::alpha_bit_depth: core::option::Option<u8>
 pub frame::DecodedFrame::deblock_flags: alloc::vec::Vec<u8>
 pub frame::DecodedFrame::deblock_stride: u32
 pub frame::DecodedFrame::qp_map: alloc::vec::Vec<i8>

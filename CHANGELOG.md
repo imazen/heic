@@ -4,7 +4,33 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Add optional borrowed Pulse observation to native decode requests. Shared
+  decoder jobs and pull sessions retain their progress and cancellation controls.
+
+- Fix full- and narrow-range native high-bit YUV conversion, and scale
+  auxiliary alpha at its own depth. Register alpha before clean aperture
+  and orientation transforms.
+- Recognize case-sensitive restricted ICC (`rICC`). Report malformed
+  restricted ICC payloads separately from unknown color types.
+- Preserve native HDR-base precision on gain-map decode and carry separate
+  HDR gain sample and ISO curve arity. Alternate color and measured content
+  light levels accompany reconstructed output.
+- Adopt the pinned zencodec 0.3 and zenpixels 0.5 cohort on this branch.
+
+
+- Port the optional zencodec adapter to zenpixels 0.5 and the coordinated
+  zencodec/UltraHDR revisions. Decoded owners carry the source color claims,
+  active RGB color and HDR metadata. Native YUV conversion and gain-map
+  rendering retain their existing sample paths.
+- Push and pull decoding honor Preserve and Correct on transformed images.
+  The push adapter respects caller-declared row bounds and destination strides.
+  Gain-map components carry an untagged numeric pixel spec.
+
 - Upgrade `archmage` and `magetypes` to `0.9.33`, refresh `fuzz/Cargo.lock`, fix Clippy 1.100 `needless_range_loop` warnings in `src/hevc/`, remove banned Intel macOS runners from `vt-debug.yml`, and set `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` on the `i686` `cross` CI job.
+
+- Correct deblocking QP for zero-residual TUs preceding a CU's coded QP delta.
+- Add `DecoderConfig::decode_depth_with_limits` with cancellation, caller
+  limits and strict length-prefixed HEVC depth-representation SEI parsing.
 
 - U16 decodes state `ExactDepth` at the frame's depth, so a later step can tell a 10-bit source from full 16-bit samples. Covers `to_rgb16` and `to_rgba16` output through the zencodec adapter.
 
@@ -63,6 +89,11 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### QUEUED BREAKING CHANGES
 
+- `HdrGainMap::data` uses `width * height * channels` bytes. Legacy Apple
+  maps still have one channel. ISO maps may carry three interleaved
+  numeric RGB channels. `DecodedFrame` records optional alpha depth.
+
+
 - `DecodedFrame` remains re-exported as `heic::DecodedFrame`, but its six
   allocating conversion methods (`to_rgb`, `to_rgba`, `to_bgr`, `to_bgra`,
   `to_rgb16`, `to_rgba16`) now return `heic_core::HevcError` instead of
@@ -84,6 +115,9 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 - **`zencodec` bumped to the released `0.1.26`, `zencodec-testkit` to the released `0.1.0`** (`Cargo.toml`, `deny.toml`), which ship the two-level origin-first `ErrorCategory` reshape (PR #116) this feature adopts. Both now resolve from crates.io as plain version deps: the temporary `[patch.crates-io]` zencodec git pin (used while 0.1.26 was unreleased, then briefly retained tag-pinned to `v0.1.26` for graph unification while `zencodec-testkit` was still git-only) is fully removed, along with `deny.toml`'s matching `imazen/zencodec` allow-git entry. The published `zencodec-testkit 0.1.0` declares `zencodec ^0.1.26`, so both deps unify on a single registry crate instance with no patch.
 
 ### Changed
+
+- Pin standalone codec/pixel operation dependencies to the verified saliency consumer cohort.
+  Full standalone resolution still needs other optional/dev crates to admit SIMD beta.2.
 
 - Accept the archmage and magetypes 0.9.31 stable release.
 - `av1` feature: `rav1d-safe` 0.5 → 0.6; `unci` feature: `zenflate` 0.3 → 0.4. Neither appears in heic's public API; both need Rust 1.89, as heic does (ea76e5b).
