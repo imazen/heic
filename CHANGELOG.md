@@ -4,6 +4,9 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Add optional borrowed Pulse observation to native decode requests. Shared
+  decoder jobs and pull sessions retain their progress and cancellation controls.
+
 - Fix full- and narrow-range native high-bit YUV conversion, and scale
   auxiliary alpha at its own depth. Register alpha before clean aperture
   and orientation transforms.

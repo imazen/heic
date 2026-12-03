@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 204 lines (supported surface) | heic.features.txt 38 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,fallible-alloc,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 449 lines (706 hidden + 0 excluded-feature)
+# files: heic.txt 205 lines (supported surface) | heic.features.txt 38 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,fallible-alloc,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 449 lines (706 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)        20
 #   pub consts/statics                          4
 #   free functions                              1
-#   inherent methods                           38
+#   inherent methods                           39
 #   struct fields                              59
 #   enum variants                              51
 #   re-exports                                  8
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                          182
+#   (root)                          183
 
-## items (182 lines)
+## items (183 lines)
 
 pub mod heic
 pub use At
@@ -128,6 +128,7 @@ pub fn DecodeRequest<'a>::with_apply_orientation(self, bool) -> Self
 pub fn DecodeRequest<'a>::with_limits(self, &'a Limits) -> Self
 pub fn DecodeRequest<'a>::with_max_threads(self, usize) -> Self
 pub fn DecodeRequest<'a>::with_output_layout(self, PixelLayout) -> Self
+pub fn DecodeRequest<'a>::with_pulse(self, core::option::Option<&'a dyn how_far::pulse::Pulse>) -> Self
 pub fn DecodeRequest<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 pub struct DecoderConfig
 pub fn DecoderConfig::auxiliary_images(&self, &[u8]) -> Result<alloc::vec::Vec<AuxiliaryImageDescriptor>>
