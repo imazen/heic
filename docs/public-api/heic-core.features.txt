@@ -1,5 +1,5 @@
 # heic-core public API — additions from non-default features
-# features: fallible-alloc,std
+# features: fallible-alloc,std,zenpixels
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,10 +9,16 @@
 
 ## summary
 #
+#   inherent methods                            2
 #   trait roster entries (type × trait)         2
+#
+# per-module pub lines:
+#   frame                             2
 
-## items (0 lines)
+## items (2 lines)
 
+pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::buffer::PlanarView<'_>, error::HevcError>
+pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::buffer::PlanarView<'_>, error::HevcError>
 
 ## trait impls (2 types)
 

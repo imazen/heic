@@ -253,3 +253,26 @@ zeroed-hevc-check:
     cargo test --locked -p heic-core --features std --lib
     cargo clippy --locked -p heic -p heic-core --features backend-rust,fallible-alloc --lib -- -D warnings
     cargo clippy --locked -p heic -p heic-core --features backend-rust --lib -- -D warnings
+
+# Pinned real portrait, exact sample-code oracle and depth representation.
+depth-corpus *CARGO_ARGS:
+    cargo test {{CARGO_ARGS}} --no-default-features --features depth-corpus --test depth_bounded
+
+# Verify native Pulse observation and retained job controls.
+pulse-migration-check:
+    cargo test --features backend-rust,zencodec --lib
+    cargo test --features backend-rust,zencodec --test pulse_progress
+    cargo test --features backend-rust,zencodec --test sansio
+    cargo clippy --features backend-rust,zencodec --all-targets -- -D warnings
+
+# Verify the dependency graph and tests from a standalone consumer.
+pulse-contract-resolve:
+    cargo metadata --manifest-path tools/pulse-contract-check/Cargo.toml --format-version 1 > /dev/null
+
+pulse-contract-check:
+    HEIC_PULSE_FIXTURES="$PWD/testdata/features" cargo test --manifest-path tools/pulse-contract-check/Cargo.toml --locked --test native_pulse -- --nocapture
+    cargo clippy --manifest-path tools/pulse-contract-check/Cargo.toml --locked --all-targets -- -D warnings
+
+# Lint the actual HEIC library through the isolated, single-core graph.
+pulse-library-check:
+    cargo clippy --manifest-path tools/pulse-contract-check/Cargo.toml --locked -p heic --lib -- -D warnings

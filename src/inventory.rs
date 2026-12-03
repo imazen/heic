@@ -1388,7 +1388,7 @@ fn inner_parts(
         (Ctx::Ipco, b"mdcv") => tail(&mut out, 24, "after the 24 bytes heic reads"),
         (Ctx::Ipco, b"colr") | (Ctx::SampleEntry { used: true }, b"colr") => match c.get(..4) {
             Some(b"nclx") => tail(&mut out, 11, "after the nclx fields heic reads"),
-            Some(b"prof" | b"ricc") => {
+            Some(b"prof" | b"rICC") => {
                 // The profile's own header declares its size.
                 if let Some(declared) = be32(c, 4) {
                     let end = 4u64.saturating_add(declared);
@@ -1778,9 +1778,9 @@ impl Model {
             let tmap = crate::decode::find_tmap_gain_map(c);
             let gm_dims = |id: u32| c.get_item(id).and_then(|i| i.dimensions).is_some();
             let iso_ok = tmap.as_ref().is_some_and(|(_, _, iso)| {
-                zencodec::gainmap::parse_iso21496_fmt(
+                zenmeta::gainmap::parse_iso21496_metadata(
                     iso,
-                    zencodec::gainmap::Iso21496Format::AvifTmap,
+                    zenmeta::gainmap::Iso21496Format::AvifTmap,
                 )
                 .is_ok()
             });
@@ -2961,8 +2961,8 @@ impl Walker<'_> {
             } else if matches!(rec.prop, ItemProperty::Unknown) {
                 if &rec.typ == b"colr" && rec.colour_type == Some(*b"rICC") {
                     (
-                        Disposition::Unknown,
-                        "colour type rICC: heic matches lowercase `ricc` (parser.rs parse_colr), so it treats this ICC profile as unknown".to_string(),
+                        Disposition::Malformed,
+                        "the parser rejected the restricted ICC profile payload".to_string(),
                     )
                 } else if &rec.typ == b"colr" {
                     (

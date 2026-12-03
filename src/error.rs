@@ -50,7 +50,7 @@ pub enum HeicError {
     /// Stringly by design: the call sites that construct this span
     /// width/height/pixel-count/memory/input-size/element-count overflows
     /// scattered across the container parser and don't each hold a typed
-    /// [`zencodec::LimitKind`](https://docs.rs/zencodec) (that would make
+    /// [`zencodec::errors::LimitKind`](https://docs.rs/zencodec) (that would make
     /// `zencodec` a required dependency of this always-compiled error type,
     /// not just the optional adapter). See
     /// [`ResourceLimit`](Self::ResourceLimit) for the (feature-gated) typed
@@ -90,7 +90,7 @@ pub enum HeicError {
     UnsupportedOperation(zencodec::UnsupportedOperation),
     /// The caller's request was invalid for a reason that isn't a pixel
     /// buffer/state protocol violation — e.g. a
-    /// [`zencodec::GainMapRender`](https://docs.rs/zencodec) variant this
+    /// [`zencodec::decode::GainMapRender`](https://docs.rs/zencodec) variant this
     /// build of the decoder doesn't recognize (a future, `#[non_exhaustive]`
     /// mode from a newer `zencodec` than this crate was compiled against).
     /// General-purpose bucket for caller-request-origin failures that don't
@@ -435,14 +435,15 @@ impl core::error::Error for ProbeError {
 
 /// Coarse [`zencodec::ErrorCategory`] for a [`HeicError`].
 #[cfg(feature = "zencodec")]
-impl zencodec::CategorizedError for HeicError {
+impl zencodec::errors::CategorizedError for HeicError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("heic")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::{
-            ErrorCategory as C, ImageError as Img, InternalKind, InvalidKind, RequestError as Req,
+        use zencodec::ErrorCategory as C;
+        use zencodec::errors::{
+            ImageError as Img, InternalKind, InvalidKind, RequestError as Req,
             ResourceError as Res, UnsupportedImageKind as UIK,
         };
         match self {
@@ -479,7 +480,9 @@ impl zencodec::CategorizedError for HeicError {
             // than to a literal pixel/dimension cap (only a minority of
             // sites are literally width/height/pixel overflow). Known
             // imprecision — not a per-site kind.
-            Self::LimitExceeded(_) => C::Resource(Res::Limits(zencodec::LimitKind::InputSize)),
+            Self::LimitExceeded(_) => {
+                C::Resource(Res::Limits(zencodec::errors::LimitKind::InputSize))
+            }
             // A real `zencodec::LimitExceeded` was in hand at the call site —
             // delegate for the precise kind + actual/max.
             Self::ResourceLimit(limit) => limit.category(),
@@ -491,7 +494,7 @@ impl zencodec::CategorizedError for HeicError {
             // Cooperative cancellation — delegate (Cancelled vs TimedOut).
             Self::Cancelled(r) => r.category(),
             // A decode sink (the caller's output) reported a failure.
-            Self::Sink(_) => C::Io(zencodec::CodecIoKind::opaque()),
+            Self::Sink(_) => C::Io(zencodec::errors::CodecIoKind::opaque()),
             // The whole operation axis (including `PixelFormat`) is a
             // caller-request fault — delegate to carry *which* operation.
             Self::UnsupportedOperation(op) => op.category(),
@@ -523,15 +526,14 @@ impl zencodec::CategorizedError for HeicError {
 /// Delegated to by [`HeicError::HevcDecode`] so the parent error inherits the
 /// per-variant HEVC classification instead of a blanket `Internal`.
 #[cfg(feature = "zencodec")]
-impl zencodec::CategorizedError for HevcError {
+impl zencodec::errors::CategorizedError for HevcError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("heic")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::{
-            ErrorCategory as C, ImageError as Img, InternalKind, UnsupportedImageKind as UIK,
-        };
+        use zencodec::ErrorCategory as C;
+        use zencodec::errors::{ImageError as Img, InternalKind, UnsupportedImageKind as UIK};
         match self {
             // Corrupt / invalid HEVC bitstream content.
             Self::InvalidNalUnit(_)
@@ -554,11 +556,11 @@ impl zencodec::CategorizedError for HevcError {
             // variant's own doc ("not attributable to the input").
             Self::DecodingError(_) => C::Internal(InternalKind::Bug),
             // Allocation failure.
-            Self::AllocationFailed => C::Resource(zencodec::ResourceError::OutOfMemory),
+            Self::AllocationFailed => C::Resource(zencodec::errors::ResourceError::OutOfMemory),
             // width × height overflow — a (computed) pixel-count limit.
-            Self::DimensionOverflow => {
-                C::Resource(zencodec::ResourceError::Limits(zencodec::LimitKind::Pixels))
-            }
+            Self::DimensionOverflow => C::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::Pixels,
+            )),
             // Cooperative cancellation — delegate.
             Self::Cancelled(r) => r.category(),
             // A heic-core error this crate doesn't recognize yet — honest
@@ -571,13 +573,14 @@ impl zencodec::CategorizedError for HevcError {
 /// Coarse [`zencodec::ErrorCategory`] for a [`ProbeError`] (caller-facing,
 /// from header probing).
 #[cfg(feature = "zencodec")]
-impl zencodec::CategorizedError for ProbeError {
+impl zencodec::errors::CategorizedError for ProbeError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("heic")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::{ErrorCategory as C, ImageError as Img, UnsupportedImageKind as UIK};
+        use zencodec::ErrorCategory as C;
+        use zencodec::errors::{ImageError as Img, UnsupportedImageKind as UIK};
         match self {
             // Truncated header / insufficient input.
             Self::NeedMoreData => C::Image(Img::UnexpectedEof),
@@ -594,7 +597,7 @@ impl zencodec::CategorizedError for ProbeError {
 /// [`CodecError`](zencodec::CodecError) envelope (Pattern B) — what lets the
 /// `zencodec` *trait* impls (`src/codec.rs`) declare `type Error =
 /// At<zencodec::CodecError>`, so a generic consumer recovers the
-/// [`category`](zencodec::CategorizedError::category) *and* the codec name
+/// [`category`](zencodec::errors::CategorizedError::category) *and* the codec name
 /// through `Dyn*` dispatch, after erasure to a boxed `dyn Error`.
 ///
 /// `.start_at()` begins the location trace; [`CodecError::of`](zencodec::CodecError::of) keeps it on
@@ -731,11 +734,11 @@ mod category_tests {
     use super::*;
     use alloc::boxed::Box;
     use alloc::string::ToString;
-    use zencodec::{
-        CategorizedError, ErrorCategory as C, ImageError as Img, InternalKind, InvalidKind,
-        LimitKind as L, RequestError as Req, ResourceError as Res, UnsupportedImageKind as UIK,
-        UnsupportedOperation as Op,
+    use zencodec::errors::{
+        CategorizedError, ImageError as Img, InternalKind, InvalidKind, LimitKind as L,
+        RequestError as Req, ResourceError as Res, UnsupportedImageKind as UIK,
     };
+    use zencodec::{ErrorCategory as C, UnsupportedOperation as Op};
 
     #[test]
     fn heic_error_category_maps_every_variant() {
@@ -800,7 +803,7 @@ mod category_tests {
             ),
             (
                 HeicError::Sink(sink),
-                C::Io(zencodec::CodecIoKind::opaque()),
+                C::Io(zencodec::errors::CodecIoKind::opaque()),
             ),
             (
                 HeicError::NoBackendSelected,
