@@ -42,7 +42,9 @@ use alloc::vec::Vec;
 
 use enough::Stop;
 use heic_core::{BackendError, DecodedFrame, HevcBackend, HvccParams};
-use whereat::{ResultAtExt, at};
+#[cfg(feature = "backend-rust")]
+use whereat::ResultAtExt;
+use whereat::at;
 
 use crate::Result;
 use crate::error::HeicError;
@@ -299,10 +301,13 @@ impl<'a> TileDecoder<'a> {
     #[cfg(feature = "parallel")]
     pub(crate) fn uses_rust(&self) -> bool {
         #[cfg(feature = "backend-rust")]
-        if self.backends.first() == Some(&Backend::Rust) {
-            return true;
+        {
+            self.backends.first() == Some(&Backend::Rust)
         }
-        false
+        #[cfg(not(feature = "backend-rust"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn decode(
