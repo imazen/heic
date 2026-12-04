@@ -219,8 +219,6 @@ fn extract_icc_present_is_valid_profile() {
     );
 }
 
-/// A file WITHOUT an ICC profile (uses nclx color parameters or has no
-/// colr box) returns `None`, and `ImageInfo` agrees.
 #[test]
 fn restricted_icc_reaches_the_probe_and_extractor() {
     let original = read_fixture(APPLE_HDR);
@@ -242,6 +240,8 @@ fn restricted_icc_reaches_the_probe_and_extractor() {
     );
 }
 
+/// A file WITHOUT an ICC profile (uses nclx color parameters or has no
+/// colr box) returns `None`, and `ImageInfo` agrees.
 #[test]
 fn extract_icc_absent_is_none() {
     let cfg = DecoderConfig::new();

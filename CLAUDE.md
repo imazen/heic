@@ -808,6 +808,15 @@ d3d11va_vs_rust_corpus_diff` to see the full corpus output;
 ## Investigation Notes
 
 
+### Saturated RGB edges on iPhone images (2026-12-04)
+
+The originals reported in #63 (1068 and 1534) each produced 12,192,768
+matching RGB pixels against libheif 1.23.7 with nearest-neighbor chroma.
+All three 8-bit YUV planes matched libde265 1.1.3 through the same reader.
+Both images use full-range BT.601. The two decoders agreed on their
+fixed-point rounding. An exact rational calculation differed from that
+shared rounding at 1,178,348 and 664,912 pixels, respectively.
+
 ### HEVC decode profile and real-image measurements (2026-12-03)
 
 A cycle profile on a 12-megapixel original attributed 37.2% of samples to
