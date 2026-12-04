@@ -2258,10 +2258,7 @@ impl Model {
                 idxs.iter()
                     .copied()
                     .filter(|&i| {
-                        let icc = matches!(
-                            c.properties[i],
-                            ItemProperty::ColorInfo(ColorInfo::IccProfile(_))
-                        );
+                        let icc = is_icc_property(&c.properties[i]);
                         !core::mem::replace(&mut seen[usize::from(icc)], true)
                     })
                     .collect()
@@ -2282,13 +2279,22 @@ impl Model {
             };
             for &i in &idxs {
                 if !winners.contains(&i) {
-                    let last = winners.last().copied().unwrap_or(i);
+                    let winner = if slot == Slot::Colr {
+                        let icc = is_icc_property(&c.properties[i]);
+                        winners
+                            .iter()
+                            .copied()
+                            .find(|&j| is_icc_property(&c.properties[j]) == icc)
+                    } else {
+                        winners.last().copied()
+                    }
+                    .unwrap_or(i);
                     self.set_prop(
                         i,
                         Disposition::Dropped,
                         format!(
                             "superseded for item {id} by property #{} of the same kind",
-                            last + 1
+                            winner + 1
                         ),
                     );
                     continue;
@@ -2324,6 +2330,10 @@ fn set<K: Ord>(map: &mut BTreeMap<K, Use>, key: K, disp: Disposition, why: Strin
     }
 }
 
+fn is_icc_property(property: &ItemProperty) -> bool {
+    matches!(property, ItemProperty::ColorInfo(ColorInfo::IccProfile(_)))
+}
+
 /// What a property decides for an item in `role`, or `None` when that role
 /// does not consult it.
 fn prop_use(
@@ -2334,7 +2344,7 @@ fn prop_use(
 ) -> Option<(Disposition, &'static str)> {
     use Disposition as D;
     use MetadataKind as K;
-    let icc = matches!(prop, ItemProperty::ColorInfo(ColorInfo::IccProfile(_)));
+    let icc = is_icc_property(prop);
     // parser.rs `find_auxiliary_items` reads auxC only for items that
     // `auxl`-reference the primary; nothing reads it for an image's own
     // decode.
