@@ -1814,7 +1814,7 @@ pub(crate) fn try_decode_grid_to_sink(
         let strip_buf = sink.demand(y_offset, strip_h, min_bytes);
 
         let row_data = &tile_data_list[row_start..row_end];
-        let mut write_tile = |col: usize, mut tile_frame: crate::hevc::DecodedFrame| {
+        let write_tile = |col: usize, mut tile_frame: crate::hevc::DecodedFrame| {
             if let Some((fr, mc)) = color_override {
                 tile_frame.full_range = fr;
                 tile_frame.matrix_coeffs = mc;
@@ -1840,6 +1840,7 @@ pub(crate) fn try_decode_grid_to_sink(
         };
         #[cfg(feature = "parallel")]
         if decoder.uses_rust() {
+            let mut write_tile = write_tile;
             for (col, frame) in decode_tiles_parallel(row_data, tile_config, max_threads, stop)?
                 .into_iter()
                 .enumerate()

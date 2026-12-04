@@ -347,7 +347,10 @@ impl<'a> TileDecoder<'a> {
         stop: &dyn Stop,
         mut consume: impl FnMut(usize, DecodedFrame) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
         let mut next = 0;
+        #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
+        let next = 0;
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
         if self.backends.first() == Some(&Backend::Vaapi)
             && !self.vaapi_batch_rejected
@@ -399,11 +402,10 @@ impl<'a> TileDecoder<'a> {
             }
         }
         let _ = scratch_budget;
-        for tile in &tiles[next..] {
+        for (index, tile) in tiles.iter().enumerate().skip(next) {
             crate::error::check_stop(stop)?;
             let frame = self.decode(config, tile, width, height, stop)?;
-            consume(next, frame)?;
-            next += 1;
+            consume(index, frame)?;
         }
         Ok(())
     }
