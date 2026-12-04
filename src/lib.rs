@@ -661,7 +661,7 @@ impl ImageInfo {
 
         // Extract CICP from colr nclx box on the primary item
         let (color_primaries, transfer_characteristics, matrix_coefficients, video_full_range) =
-            match container.item_nclx(primary_item.id) {
+            match container.rendition_nclx(&primary_item) {
                 Some(heif::ColorInfo::Nclx {
                     color_primaries,
                     transfer_characteristics,
@@ -675,12 +675,12 @@ impl ImageInfo {
                 ),
                 _ => (2, 2, 2, false), // unspecified defaults
             };
-        let has_icc_profile = container.item_icc(primary_item.id).is_some();
+        let icc_profile = container.rendition_icc(&primary_item).map(<[u8]>::to_vec);
+        let has_icc_profile = icc_profile.is_some();
 
         // Extract raw metadata bytes
         let exif = container.exif_data().map(Cow::into_owned);
         let xmp = Self::extract_xmp_from_container(&container);
-        let icc_profile = container.item_icc(primary_item.id).map(<[u8]>::to_vec);
 
         // Try to get info from HEVC config (fast path for direct HEVC items)
         if let Some(ref config) = primary_item.hevc_config
@@ -1200,7 +1200,7 @@ impl DecoderConfig {
         let primary_item = container
             .primary_item()
             .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
-        Ok(container.item_icc(primary_item.id).map(<[u8]>::to_vec))
+        Ok(container.rendition_icc(&primary_item).map(<[u8]>::to_vec))
     }
 
     /// Decode the thumbnail image from a HEIC file.

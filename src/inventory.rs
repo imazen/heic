@@ -1614,7 +1614,7 @@ enum Role {
     Component { nclx: bool },
     /// A tile of an HEVC grid: only the first tile's `hvcC` and `ispe` are
     /// consulted (decode.rs `decode_grid`).
-    HevcGridTile { first: bool },
+    HevcGridTile { first: bool, nclx: bool, icc: bool },
     /// The alpha plane (decode.rs `decode_alpha_plane`).
     Alpha,
     /// The gain-map item when only its dimensions are reported.
@@ -2047,12 +2047,24 @@ impl Model {
                     .first()
                     .and_then(|&t| c.get_item(t))
                     .is_some_and(|t| t.hevc_config.is_some());
+                let inherited_nclx = !below && c.rendition_nclx(&item).is_some();
+                let inherited_icc = role == Role::Primary
+                    && c.item_icc(id).is_none()
+                    && c.rendition_icc(&item).is_some();
                 for (i, &t) in tiles.iter().enumerate() {
                     if hevc {
                         // decode.rs `decode_grid`: HEVC tiles decode from
                         // their bytes with the first tile's configuration.
                         self.set_item(t, data_disp, format!("HEVC grid tile of item {id}"));
-                        self.props_of(c, t, Role::HevcGridTile { first: i == 0 });
+                        self.props_of(
+                            c,
+                            t,
+                            Role::HevcGridTile {
+                                first: i == 0,
+                                nclx: inherited_nclx,
+                                icc: inherited_icc,
+                            },
+                        );
                         self.hevc_cfg.entry(t).or_insert(tiles[0]);
                     } else {
                         self.visit_image(
@@ -2241,6 +2253,18 @@ impl Model {
             // treat each codec field separately.
             let winners: Vec<usize> = if all {
                 idxs.clone()
+            } else if slot == Slot::Colr {
+                let mut seen = [false; 2];
+                idxs.iter()
+                    .copied()
+                    .filter(|&i| {
+                        let icc = matches!(
+                            c.properties[i],
+                            ItemProperty::ColorInfo(ColorInfo::IccProfile(_))
+                        );
+                        !core::mem::replace(&mut seen[usize::from(icc)], true)
+                    })
+                    .collect()
             } else if slot == Slot::Codec {
                 let mut last: BTreeMap<u8, usize> = BTreeMap::new();
                 for &i in &idxs {
@@ -2373,7 +2397,20 @@ fn prop_use(
             ),
         }),
         // decode.rs `decode_grid`.
-        Role::HevcGridTile { first } => Some(match slot {
+        Role::HevcGridTile {
+            first,
+            nclx,
+            icc: inherits_icc,
+        } => Some(match slot {
+            Slot::Colr if icc && inherits_icc && opts.keep_icc => {
+                (D::Metadata(K::Icc), "ICC profile shared by the grid tiles")
+            }
+            Slot::Colr if icc && inherits_icc => {
+                (D::Dropped, "ICC profile removed by the DecodePolicy")
+            }
+            Slot::Colr if !icc && nclx => {
+                (D::Metadata(K::Cicp), "nclx colour shared by the grid tiles")
+            }
             Slot::Ispe | Slot::Codec if first => (
                 D::Structure,
                 "first HEVC grid tile: its configuration and size apply to every tile",

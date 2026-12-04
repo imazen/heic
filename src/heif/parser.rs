@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str;
@@ -172,21 +173,89 @@ impl<'a> HeifContainer<'a> {
         })
     }
 
+    /// Color of a rendition, using matching tile declarations for a grid
+    /// that has no declaration of this type of its own.
+    pub(crate) fn rendition_nclx(&self, item: &Item) -> Option<&ColorInfo> {
+        self.item_nclx(item.id).or_else(|| {
+            self.grid_colr(
+                item,
+                |c| matches!(c, ColorInfo::Nclx { .. }),
+                |a, b| nclx_fields(a) == nclx_fields(b),
+            )
+        })
+    }
+
+    pub(crate) fn rendition_icc(&self, item: &Item) -> Option<&[u8]> {
+        self.item_icc(item.id).or_else(|| {
+            let icc = self.grid_colr(
+                item,
+                |c| matches!(c, ColorInfo::IccProfile(_)),
+                |a, b| match (a, b) {
+                    (ColorInfo::IccProfile(a), ColorInfo::IccProfile(b)) => a == b,
+                    _ => false,
+                },
+            )?;
+            match icc {
+                ColorInfo::IccProfile(profile) => Some(profile.as_slice()),
+                _ => None,
+            }
+        })
+    }
+
+    fn grid_colr(
+        &self,
+        item: &Item,
+        matches: impl Fn(&ColorInfo) -> bool,
+        equal: impl Fn(&ColorInfo, &ColorInfo) -> bool,
+    ) -> Option<&ColorInfo> {
+        if item.item_type != ItemType::Grid {
+            return None;
+        }
+        let mut tiles = self
+            .reference_ids(item.id, FourCC::DIMG)
+            .collect::<BTreeSet<_>>();
+        let mut shared: Option<&ColorInfo> = None;
+        // Scan associations once even when a grid has thousands of tiles.
+        for association in &self.property_associations {
+            if !tiles.remove(&association.item_id) {
+                continue;
+            }
+            let color = self.associated_colr(association).find(|c| matches(c))?;
+            if let Some(previous) = shared
+                && !core::ptr::eq(previous, color)
+                && !equal(previous, color)
+            {
+                return None;
+            }
+            shared = Some(color);
+            if tiles.is_empty() {
+                return shared;
+            }
+        }
+        None
+    }
+
     fn item_colr(&self, item_id: u32) -> impl Iterator<Item = &ColorInfo> + '_ {
         self.property_associations
             .iter()
             .find(|a| a.item_id == item_id)
             .into_iter()
-            .flat_map(|a| a.properties.iter())
-            .filter_map(|&(idx, _)| {
-                match idx
-                    .checked_sub(1)
-                    .and_then(|i| self.properties.get(i as usize))
-                {
-                    Some(ItemProperty::ColorInfo(c)) => Some(c),
-                    _ => None,
-                }
-            })
+            .flat_map(|a| self.associated_colr(a))
+    }
+
+    fn associated_colr<'s>(
+        &'s self,
+        association: &'s PropertyAssociation,
+    ) -> impl Iterator<Item = &'s ColorInfo> + 's {
+        association.properties.iter().filter_map(|&(idx, _)| {
+            match idx
+                .checked_sub(1)
+                .and_then(|i| self.properties.get(i as usize))
+            {
+                Some(ItemProperty::ColorInfo(c)) => Some(c),
+                _ => None,
+            }
+        })
     }
 
     /// Get the primary item
@@ -442,11 +511,14 @@ impl<'a> HeifContainer<'a> {
 
     /// Get item references of a given type from a source item
     pub fn get_item_references(&self, from_item_id: u32, ref_type: FourCC) -> Vec<u32> {
+        self.reference_ids(from_item_id, ref_type).collect()
+    }
+
+    fn reference_ids(&self, from_item_id: u32, ref_type: FourCC) -> impl Iterator<Item = u32> + '_ {
         self.item_references
             .iter()
-            .filter(|r| r.from_item_id == from_item_id && r.reference_type == ref_type)
+            .filter(move |r| r.from_item_id == from_item_id && r.reference_type == ref_type)
             .flat_map(|r| r.to_item_ids.iter().copied())
-            .collect()
     }
 
     /// Find all auxiliary items that reference a given target item.
@@ -508,6 +580,23 @@ impl<'a> HeifContainer<'a> {
             }
         }
         None
+    }
+}
+
+fn nclx_fields(color: &ColorInfo) -> Option<(u16, u16, u16, bool)> {
+    match *color {
+        ColorInfo::Nclx {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            full_range,
+        } => Some((
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            full_range,
+        )),
+        _ => None,
     }
 }
 
@@ -3014,6 +3103,42 @@ mod colr_tests {
             ));
             assert_eq!(c.item_icc(1), Some(&icc[..]));
         }
+    }
+
+    #[test]
+    fn grid_inherits_only_a_shared_color_declaration() {
+        let mut c = container(vec![
+            ItemProperty::ColorInfo(NCLX),
+            ItemProperty::ColorInfo(ColorInfo::IccProfile(vec![1, 2, 3])),
+            ItemProperty::ColorInfo(ColorInfo::IccProfile(vec![4, 5, 6])),
+        ]);
+        c.item_infos.push(ItemInfo {
+            item_id: 1,
+            item_type: FourCC(*b"grid"),
+            item_name: Default::default(),
+            content_type: Default::default(),
+            hidden: false,
+        });
+        c.item_references.push(ItemReference {
+            reference_type: FourCC::DIMG,
+            from_item_id: 1,
+            to_item_ids: vec![2, 3],
+        });
+        c.property_associations[0].properties.clear();
+        for item_id in [2, 3] {
+            c.property_associations.push(PropertyAssociation {
+                item_id,
+                properties: vec![(1, false), (2, false)],
+            });
+        }
+        let grid = c.primary_item().unwrap();
+        assert!(c.rendition_nclx(&grid).is_some());
+        assert_eq!(c.rendition_icc(&grid), Some(&[1, 2, 3][..]));
+
+        c.property_associations[2].properties[1].0 = 3;
+        assert!(c.rendition_icc(&grid).is_none());
+        c.property_associations[0].properties.push((2, false));
+        assert_eq!(c.rendition_icc(&grid), Some(&[1, 2, 3][..]));
     }
 
     #[test]

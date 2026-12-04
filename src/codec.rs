@@ -1422,8 +1422,8 @@ impl HeicStreamDecoder {
             .dimensions
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-        // Color override from grid item's colr nclx
-        let color_override = match container.item_nclx(primary_item.id) {
+        // Color override from the grid or its tiles
+        let color_override = match container.rendition_nclx(&primary_item) {
             Some(ColorInfo::Nclx {
                 full_range,
                 matrix_coefficients,
@@ -1869,7 +1869,7 @@ fn with_container_color(
 ) -> ImageInfo {
     info = with_source_cicp(info, pi, native_cicp(pi, Some(container)));
     if let Some(item) = primary_item
-        && let Some(icc) = container.item_icc(item.id)
+        && let Some(icc) = container.rendition_icc(item)
     {
         info = info
             .with_icc_profile(icc.to_vec())
@@ -1894,7 +1894,10 @@ fn native_cicp(
     pi: &crate::ImageInfo,
     container: Option<&crate::heif::HeifContainer<'_>>,
 ) -> Option<Cicp> {
-    if let Some(cicp) = container.and_then(|c| item_cicp(c, c.base_rendition_item()?.id)) {
+    if let Some(cicp) = container.and_then(|c| {
+        let primary = c.base_rendition_item()?;
+        nclx_to_cicp(c.rendition_nclx(&primary)?)
+    }) {
         return Some(cicp);
     }
     (pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2)
@@ -1909,12 +1912,16 @@ fn native_cicp(
 }
 
 fn item_cicp(container: &crate::heif::HeifContainer<'_>, item: u32) -> Option<Cicp> {
+    nclx_to_cicp(container.item_nclx(item)?)
+}
+
+fn nclx_to_cicp(color: &crate::heif::ColorInfo) -> Option<Cicp> {
     let crate::heif::ColorInfo::Nclx {
         color_primaries,
         transfer_characteristics,
         matrix_coefficients,
         full_range,
-    } = container.item_nclx(item)?
+    } = color
     else {
         return None;
     };

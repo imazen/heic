@@ -473,7 +473,7 @@ fn decode_item(
             matrix_coefficients,
             color_primaries,
             transfer_characteristics,
-        }) = container.item_nclx(item.id)
+        }) = container.rendition_nclx(item)
     {
         frame.full_range = *full_range;
         frame.matrix_coeffs = *matrix_coefficients as u8;
@@ -1646,8 +1646,8 @@ pub(crate) fn try_decode_grid_streaming(
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
+    // Determine color conversion overrides from the grid or its tiles
+    let color_override = match container.rendition_nclx(&primary_item) {
         Some(ColorInfo::Nclx {
             full_range,
             matrix_coefficients,
@@ -1851,8 +1851,8 @@ pub(crate) fn try_decode_grid_to_sink(
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
+    // Determine color conversion overrides from the grid or its tiles
+    let color_override = match container.rendition_nclx(&primary_item) {
         Some(ColorInfo::Nclx {
             full_range,
             matrix_coefficients,
