@@ -6,14 +6,14 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 206 lines (supported surface) | heic.features.txt 38 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 449 lines (706 hidden + 0 excluded-feature)
+# files: heic.txt 208 lines (supported surface) | heic.features.txt 37 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 453 lines (710 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 1
 #   pub types (struct/enum/trait/alias)        20
 #   pub consts/statics                          4
-#   free functions                              1
+#   free functions                              3
 #   inherent methods                           40
 #   struct fields                              59
 #   enum variants                              51
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                          184
+#   (root)                          186
 
-## items (184 lines)
+## items (186 lines)
 
 pub mod heic
 pub use At
@@ -209,6 +209,8 @@ pub SegmentationMatte::matte_type: AuxiliaryImageType
 pub SegmentationMatte::width: u32
 pub trait RowSink
 pub fn RowSink::demand(&mut self, u32, u32, usize) -> &mut [u8]
+pub fn cabac_bin_trace(u32)
+pub fn enable_deblock_trace()
 pub fn recommended_backends() -> alloc::vec::Vec<Backend>
 pub type Result<T> = core::result::Result<T, whereat::at::At<HeicError>>
 

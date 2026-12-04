@@ -38,68 +38,7 @@ impl DecodedFrameTransformExt for DecodedFrame {
     /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
     /// Crop offsets are transformed accordingly.
     fn rotate_90_cw(&self) -> Result<Self> {
-        let ow = self.width;
-        let oh = self.height;
-        let nw = oh;
-        let nh = ow;
-
-        // Rotate luma: dst(dx, dy) = src(dy, oh-1-dx)
-        let mut y_plane =
-            try_vec![0u16; (nw * nh) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..nh {
-            for dx in 0..nw {
-                y_plane[(dy * nw + dx) as usize] = self.y_plane[((oh - 1 - dx) * ow + dy) as usize];
-            }
-        }
-
-        // Rotate alpha plane (same transform as luma)
-        let alpha_plane = transform_alpha(self, true, |x, y, _, h| (y, h - 1 - x))?;
-
-        // Rotate chroma planes
-        let (ocw, och) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if ocw > 0 && och > 0 {
-            let ncw = och;
-            let nch = ocw;
-            let csz = (ncw * nch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..nch {
-                for dx in 0..ncw {
-                    let si = (och - 1 - dx) as usize * ocw as usize + dy as usize;
-                    let di = dy as usize * ncw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: nw,
-            height: nh,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_bottom,
-            crop_right: self.crop_top,
-            crop_top: self.crop_left,
-            crop_bottom: self.crop_right,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            alpha_bit_depth: self.alpha_bit_depth,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
+        rotate_quarter::<true>(self)
     }
 
     /// Rotate the frame 180°, returning a new frame.
@@ -120,7 +59,7 @@ impl DecodedFrameTransformExt for DecodedFrame {
         }
 
         // Rotate alpha plane
-        let alpha_plane = transform_alpha(self, false, |x, y, w, h| (w - 1 - x, h - 1 - y))?;
+        let alpha_plane = transform_alpha(self, |x, y, w, h| (w - 1 - x, h - 1 - y))?;
 
         // Rotate chroma planes
         let (cw, ch) = self.chroma_dims();
@@ -172,68 +111,7 @@ impl DecodedFrameTransformExt for DecodedFrame {
     /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
     /// Crop offsets are transformed accordingly.
     fn rotate_270_cw(&self) -> Result<Self> {
-        let ow = self.width;
-        let oh = self.height;
-        let nw = oh;
-        let nh = ow;
-
-        // Rotate luma: dst(dx, dy) = src(ow-1-dy, dx)
-        let mut y_plane =
-            try_vec![0u16; (nw * nh) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..nh {
-            for dx in 0..nw {
-                y_plane[(dy * nw + dx) as usize] = self.y_plane[(dx * ow + (ow - 1 - dy)) as usize];
-            }
-        }
-
-        // Rotate alpha plane
-        let alpha_plane = transform_alpha(self, true, |x, y, w, _| (w - 1 - y, x))?;
-
-        // Rotate chroma planes
-        let (ocw, och) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if ocw > 0 && och > 0 {
-            let ncw = och;
-            let nch = ocw;
-            let csz = (ncw * nch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..nch {
-                for dx in 0..ncw {
-                    let si = dx as usize * ocw as usize + (ocw - 1 - dy) as usize;
-                    let di = dy as usize * ncw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: nw,
-            height: nh,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_top,
-            crop_right: self.crop_bottom,
-            crop_top: self.crop_right,
-            crop_bottom: self.crop_left,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            alpha_bit_depth: self.alpha_bit_depth,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
+        rotate_quarter::<false>(self)
     }
 
     /// Mirror the frame about the vertical axis (left-right flip), returning a new frame.
@@ -251,7 +129,7 @@ impl DecodedFrameTransformExt for DecodedFrame {
             }
         }
 
-        let alpha_plane = transform_alpha(self, false, |x, y, w, _| (w - 1 - x, y))?;
+        let alpha_plane = transform_alpha(self, |x, y, w, _| (w - 1 - x, y))?;
 
         let (cw, ch) = self.chroma_dims();
         let (cb_plane, cr_plane) = if cw > 0 && ch > 0 {
@@ -312,7 +190,7 @@ impl DecodedFrameTransformExt for DecodedFrame {
             }
         }
 
-        let alpha_plane = transform_alpha(self, false, |x, y, _, h| (x, h - 1 - y))?;
+        let alpha_plane = transform_alpha(self, |x, y, _, h| (x, h - 1 - y))?;
 
         let (cw, ch) = self.chroma_dims();
         let (cb_plane, cr_plane) = if cw > 0 && ch > 0 {
@@ -359,23 +237,126 @@ impl DecodedFrameTransformExt for DecodedFrame {
     }
 }
 
+fn rotate_quarter<const CLOCKWISE: bool>(frame: &DecodedFrame) -> Result<DecodedFrame> {
+    let (w, h) = (frame.width, frame.height);
+    let (cw, ch) = frame.chroma_dims();
+    let (crop_left, crop_right, crop_top, crop_bottom) = if CLOCKWISE {
+        (
+            frame.crop_bottom,
+            frame.crop_top,
+            frame.crop_left,
+            frame.crop_right,
+        )
+    } else {
+        (
+            frame.crop_top,
+            frame.crop_bottom,
+            frame.crop_right,
+            frame.crop_left,
+        )
+    };
+
+    let y_plane = rotate_plane::<CLOCKWISE>(&frame.y_plane, w, h)?;
+    let cb_plane = rotate_plane::<CLOCKWISE>(&frame.cb_plane, cw, ch)?;
+    let cr_plane = rotate_plane::<CLOCKWISE>(&frame.cr_plane, cw, ch)?;
+    let alpha_plane = frame
+        .alpha_plane
+        .as_ref()
+        .map(|alpha| {
+            rotate_plane::<CLOCKWISE>(alpha, frame.cropped_width(), frame.cropped_height())
+        })
+        .transpose()?;
+
+    Ok(DecodedFrame {
+        width: h,
+        height: w,
+        y_plane,
+        cb_plane,
+        cr_plane,
+        bit_depth: frame.bit_depth,
+        chroma_format: frame.chroma_format,
+        crop_left,
+        crop_right,
+        crop_top,
+        crop_bottom,
+        deblock_flags: Vec::new(),
+        deblock_stride: 0,
+        qp_map: Vec::new(),
+        alpha_plane,
+        alpha_bit_depth: frame.alpha_bit_depth,
+        full_range: frame.full_range,
+        matrix_coeffs: frame.matrix_coeffs,
+        color_primaries: frame.color_primaries,
+        transfer_characteristics: frame.transfer_characteristics,
+    })
+}
+
+fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Vec<u16>> {
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| at!(HevcError::DimensionOverflow))?;
+    let mut dst = try_vec![0u16; len].map_err(|_| at!(HevcError::AllocationFailed))?;
+    if len == 0 {
+        return Ok(dst);
+    }
+
+    #[cfg(feature = "fast-transpose")]
+    if let Some(src) = src.get(..len) {
+        use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
+        use zenpixels_convert::orient::apply_orientation_into;
+
+        let format = &PixelFormat::GRAY16_SRGB;
+        let view = PixelView::from_samples(src, w, h, format)
+            .map_err(|_| at!(HevcError::DimensionOverflow))?;
+        let mut out = PixelViewMut::new(
+            bytemuck::cast_slice_mut(&mut dst),
+            h,
+            w,
+            h as usize * size_of::<u16>(),
+            format,
+        )
+        .map_err(|_| at!(HevcError::DimensionOverflow))?;
+        let orientation = if CLOCKWISE {
+            Orientation::Rotate90
+        } else {
+            Orientation::Rotate270
+        };
+        apply_orientation_into(&view, orientation, &mut out)
+            .map_err(|_| at!(HevcError::DimensionOverflow))?;
+        return Ok(dst);
+    }
+
+    let (w, h) = (w as usize, h as usize);
+    for (y, row) in dst.chunks_exact_mut(h).enumerate() {
+        for (x, out) in row.iter_mut().enumerate() {
+            let src_idx = if CLOCKWISE {
+                (h - 1 - x) * w + y
+            } else {
+                x * w + (w - 1 - y)
+            };
+            if let Some(&sample) = src.get(src_idx) {
+                *out = sample;
+            }
+        }
+    }
+    Ok(dst)
+}
+
 /// Alpha is registered to the visible rectangle and has no coded padding.
 fn transform_alpha(
     frame: &DecodedFrame,
-    swap_axes: bool,
     source_xy: impl Fn(u32, u32, u32, u32) -> (u32, u32),
 ) -> Result<Option<Vec<u16>>> {
     let Some(alpha) = &frame.alpha_plane else {
         return Ok(None);
     };
     let (w, h) = (frame.cropped_width(), frame.cropped_height());
-    let (dw, dh) = if swap_axes { (h, w) } else { (w, h) };
     debug_assert_eq!(alpha.len(), w as usize * h as usize);
     let mut result = try_vec![0u16; alpha.len()].map_err(|_| at!(HevcError::AllocationFailed))?;
-    for y in 0..dh {
-        for x in 0..dw {
+    for y in 0..h {
+        for x in 0..w {
             let (sx, sy) = source_xy(x, y, w, h);
-            result[y as usize * dw as usize + x as usize] =
+            result[y as usize * w as usize + x as usize] =
                 alpha[sy as usize * w as usize + sx as usize];
         }
     }
@@ -408,6 +389,59 @@ mod tests {
             && a.y_plane == b.y_plane
             && a.cb_plane == b.cb_plane
             && a.cr_plane == b.cr_plane
+    }
+
+    #[test]
+    fn quarter_turns_preserve_odd_sized_coded_and_visible_planes() {
+        let mut f = frame(39, 23, 1);
+        (f.crop_left, f.crop_right, f.crop_top, f.crop_bottom) = (1, 2, 3, 4);
+        f.alpha_bit_depth = Some(16);
+        let (aw, ah) = (f.cropped_width(), f.cropped_height());
+        f.alpha_plane = Some((0..(aw * ah)).map(|i| (i * 107) as u16).collect());
+        let (cw, ch) = f.chroma_dims();
+
+        for (clockwise, rotated) in [(true, f.rotate_90_cw()), (false, f.rotate_270_cw())] {
+            let rotated = rotated.unwrap();
+            assert_eq!((rotated.width, rotated.height), (23, 39));
+            assert_eq!(rotated.alpha_bit_depth, Some(16));
+            let crop = (
+                rotated.crop_left,
+                rotated.crop_right,
+                rotated.crop_top,
+                rotated.crop_bottom,
+            );
+            assert_eq!(
+                crop,
+                if clockwise {
+                    (4, 3, 1, 2)
+                } else {
+                    (3, 4, 2, 1)
+                }
+            );
+            for (w, h, src, dst) in [
+                (f.width, f.height, &f.y_plane, &rotated.y_plane),
+                (cw, ch, &f.cb_plane, &rotated.cb_plane),
+                (cw, ch, &f.cr_plane, &rotated.cr_plane),
+                (
+                    aw,
+                    ah,
+                    f.alpha_plane.as_ref().unwrap(),
+                    rotated.alpha_plane.as_ref().unwrap(),
+                ),
+            ] {
+                assert_eq!(dst.len(), (w * h) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (dx, dy) = if clockwise {
+                            (h - 1 - y, x)
+                        } else {
+                            (y, w - 1 - x)
+                        };
+                        assert_eq!(dst[(dy * h + dx) as usize], src[(y * w + x) as usize]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

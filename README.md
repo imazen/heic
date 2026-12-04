@@ -33,7 +33,7 @@ HEIC/HEIF image decoder for Rust. Ships with a pure-Rust HEVC backend AND option
 
 ```toml
 [dependencies]
-heic = { version = "0.2.0", default-features = false, features = ["backend-rust", "std"] }
+heic = { version = "0.2.0", features = ["backend-rust"] }
 ```
 
 ```rust
@@ -44,14 +44,13 @@ let output = DecoderConfig::new().decode(&data, PixelLayout::Rgba8)?;
 println!("{}x{} image, {} bytes", output.width, output.height, output.data.len());
 ```
 
-The default feature set is **empty**: every build must opt into at least one HEVC
-backend or it fails with a `compile_error!`. `backend-rust` is the always-available
-pure-Rust decoder, and it does *not* pull in `std`, so a server lists `std` too (for
-`std::fs`, threads, and the `parallel` feature). On Apple, Windows, Android, and
-Linux you can instead route to the platform's own patent-licensed HEVC decoder via
-the optional native-backend crates (`backend-videotoolbox`, `backend-mediafoundation`,
-`backend-mediacodec`, `backend-vaapi`, `backend-d3d11va`) — their FFI lives in
-isolated subcrates so the parent crate stays `#![forbid(unsafe_code)]`. See
+Enable at least one HEVC backend. The example selects the portable Rust decoder
+and gets runtime SIMD detection through the default `std` feature.
+
+On Apple, Windows, Android, and Linux, optional native backends
+use the platform's HEVC decoder. The VideoToolbox, Media Foundation, MediaCodec,
+VA-API, and D3D11VA backends each isolate FFI in a separate crate so the parent
+crate can forbid unsafe code. See
 [Backends](#backends) for the allowlist/fallthrough API.
 
 ## Status
@@ -90,18 +89,11 @@ Decodes most HEIC files from iPhones and cameras. 118/162 HEIF test files decode
 
 `heic` defers HEVC bitstream decoding to a pluggable backend. The parent crate parses the HEIF container, manages grid / alpha / gain-map orchestration, and walks a runtime allowlist of backends — falling through when a backend reports unavailable. Default `cargo build` fails with a `compile_error!` directing you to pick at least one.
 
-**Server / CLI setup — copy-paste this:**
+For `no_std + alloc`, disable the default features and select the Rust backend.
 
 ```toml
-heic = { version = "0.2.0", default-features = false, features = ["backend-rust", "std"] }
+heic = { version = "0.2.0", default-features = false, features = ["backend-rust"] }
 ```
-
-Two gotchas this line handles, both of which break a build if you miss them:
-
-- **`default-features` is empty** — with no `backend-*` feature enabled, the crate emits a `compile_error!`. You must opt into at least one backend; `backend-rust` is the always-available pure-Rust decoder.
-- **`backend-rust` does NOT imply `std`.** It is a `no_std + alloc` decoder by default, so a server that wants `std::fs`, threads, or the rayon `parallel` feature must list `std` explicitly. (Only the *native* backends — `backend-mediafoundation` etc. — pull `std` in transitively; `backend-rust` does not.) Omitting `std` is the most common first-try server build failure.
-
-(On the currently-published `0.1.x`, the pure-Rust decoder is always compiled and `std` is on by default, so neither gotcha applies; the `backend-rust` feature and the empty-default `compile_error!` arrive with `0.2.0`. The line above is correct for `0.2.0` onward.)
 
 | Backend | Cargo feature | Targets | Status |
 |---|---|---|---|
@@ -143,7 +135,8 @@ let output = DecoderConfig::new()
 | `backend-mediacodec` | no | Android NDK `AMediaCodec` HEVC decoder (API 21+). |
 | `backend-vaapi` | no | Linux libva HEVC decoder (runtime FFI implemented; needs a GPU + VA-API driver at runtime). |
 | `backend-d3d11va` | no | Windows D3D11 DXVA HEVC decoder (runtime FFI implemented; needs an HEVC-capable GPU at runtime). |
-| `std` | no | Standard library support (file I/O, threads). NOT pulled in by `backend-rust` — enable it explicitly for a server; the native backends imply it. Leave off for `no_std + alloc`. |
+| `std` | yes | Standard library support and runtime SIMD feature detection on supported targets. Disable default features for `no_std + alloc`. |
+| `fast-transpose` | yes | Shared SIMD kernels for 90° and 270° image rotation. |
 | `parallel` | no | Parallel tile decoding via rayon. Implies `std`. |
 | `av1` | no | AV1 codec support via rav1d-safe. Implies `std`. |
 | `unci` | no | Uncompressed HEIF (ISO 23001-17) with deflate/zlib decompression via zenflate. |

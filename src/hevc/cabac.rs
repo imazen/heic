@@ -124,27 +124,51 @@ static RENORM_TABLE: [u8; 32] = [
 ];
 
 /// State transition for MPS
-static STATE_TRANS_MPS: [u8; 64] = [
+const STATE_TRANS_MPS: [u8; 64] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,
 ];
 
 /// State transition for LPS
-static STATE_TRANS_LPS: [u8; 64] = [
+const STATE_TRANS_LPS: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21,
     21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34,
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// CABAC context model
+// Bits 0–6 select the old context. Bit 7 selects an LPS transition.
+static CONTEXT_TRANSITION: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut state = 0;
+    while state < 64 {
+        let mps = STATE_TRANS_MPS[state] << 1;
+        let lps = (STATE_TRANS_LPS[state] << 1) | (state == 0) as u8;
+        table[state * 2] = mps;
+        table[state * 2 + 1] = mps ^ 1;
+        table[state * 2 + 128] = lps;
+        table[state * 2 + 129] = lps ^ 1;
+        state += 1;
+    }
+    table
+};
+
+/// CABAC context model. The six-bit state index sits above the MPS bit.
 #[derive(Clone, Copy)]
-pub struct ContextModel {
-    /// State index (0-63)
-    state: u8,
-    /// Most probable symbol (0 or 1)
-    mps: u8,
-}
+pub struct ContextModel(u8);
+
+// For a run of up to seven bypass bins, the unscaled numerator is less than
+// 510 * 128. In this domain ceil(2^32 / range) gives the exact quotient via
+// multiply-high: its error is less than 1 / range, even before truncation.
+static BYPASS_RECIPROCAL: [u32; 255] = {
+    let mut table = [0; 255];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = (1u64 << 32).div_ceil((i + 256) as u64) as u32;
+        i += 1;
+    }
+    table
+};
 
 #[allow(dead_code)]
 impl ContextModel {
@@ -164,12 +188,12 @@ impl ContextModel {
             ((63 - init_state) as u8, 0)
         };
 
-        Self { state, mps }
+        Self((state << 1) | mps)
     }
 
     /// Get the current context state and MPS
     pub fn get_state(&self) -> (u8, u8) {
-        (self.state, self.mps)
+        (self.0 >> 1, self.0 & 1)
     }
 
     /// Initialize context for a given slice QP
@@ -183,13 +207,11 @@ impl ContextModel {
         let init_state = ((m * slice_qp.clamp(0, 51)) >> 4) + n;
         let init_state = init_state.clamp(1, 126);
 
-        if init_state >= 64 {
-            self.state = (init_state - 64) as u8;
-            self.mps = 1;
+        self.0 = if init_state >= 64 {
+            ((init_state - 64) as u8) << 1 | 1
         } else {
-            self.state = (63 - init_state) as u8;
-            self.mps = 0;
-        }
+            ((63 - init_state) as u8) << 1
+        };
     }
 }
 
@@ -215,7 +237,6 @@ pub struct CabacDecoder<'a> {
     value: u32,
     /// Bits needed before next byte read (negative means bits available)
     bits_needed: i32,
-    /// Bin counter for debug tracing
     /// Count of synthetic zero-bytes fed after the real bitstream was exhausted.
     /// A conformant slice's `end_of_slice_segment_flag` terminates decoding
     /// before the data runs out (reference decoders only ever pad a few bytes
@@ -329,35 +350,19 @@ impl<'a> CabacDecoder<'a> {
 
     /// Decode a single bin using context model
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> Result<u8> {
-        #[cfg(feature = "std")]
-        let pre_state = ctx.state;
-        #[cfg(feature = "std")]
-        let pre_mps = ctx.mps;
-
+        let packed = ctx.0;
         let q_range_idx = (self.range >> 6) & 3;
-        let lps_range = LPS_TABLE[ctx.state as usize][q_range_idx as usize] as u32;
+        let lps_range = u32::from(LPS_TABLE[usize::from((packed >> 1) & 63)][q_range_idx as usize]);
+        let mps_range = self.range - lps_range;
+        let scaled_range = mps_range << 7;
 
-        self.range -= lps_range;
-
-        // Scale for comparison
-        let scaled_range = self.range << 7;
-
-        let bin_val;
-        if self.value < scaled_range {
-            // MPS path
-            bin_val = ctx.mps;
-            ctx.state = STATE_TRANS_MPS[ctx.state as usize];
-        } else {
-            // LPS path
-            bin_val = 1 - ctx.mps;
+        let is_lps = self.value >= scaled_range;
+        self.range = if is_lps { lps_range } else { mps_range };
+        if is_lps {
             self.value -= scaled_range;
-            self.range = lps_range;
-
-            if ctx.state == 0 {
-                ctx.mps = 1 - ctx.mps;
-            }
-            ctx.state = STATE_TRANS_LPS[ctx.state as usize];
         }
+        let bin_val = (packed & 1) ^ u8::from(is_lps);
+        ctx.0 = CONTEXT_TRANSITION[usize::from(packed | (u8::from(is_lps) << 7))];
 
         // Renormalize
         self.renormalize()?;
@@ -373,8 +378,8 @@ impl<'a> CabacDecoder<'a> {
                     count,
                     self.range,
                     self.value,
-                    pre_state,
-                    pre_mps,
+                    packed >> 1,
+                    packed & 1,
                     bin_val,
                     self.byte_pos,
                     self.bits_needed
@@ -385,52 +390,148 @@ impl<'a> CabacDecoder<'a> {
         Ok(bin_val)
     }
 
-    /// Decode a bypass bin (equal probability) - libde265 compatible
+    /// Decode a bypass bin (equal probability).
+    #[inline]
     pub fn decode_bypass(&mut self) -> Result<u8> {
+        let bin = self.decode_bypass_bin();
+        if Self::bin_trace_enabled() {
+            #[cfg(feature = "std")]
+            self.trace_bypass_bin(bin);
+        }
+        Ok(bin)
+    }
+
+    #[inline]
+    fn decode_bypass_bin(&mut self) -> u8 {
         self.value <<= 1;
         self.bits_needed += 1;
 
         if self.bits_needed >= 0 {
-            if self.byte_pos < self.data.len() {
-                self.bits_needed = -8;
-                self.value |= self.data[self.byte_pos] as u32;
+            self.bits_needed = -8;
+            if let Some(&byte) = self.data.get(self.byte_pos) {
+                self.value |= u32::from(byte);
                 self.byte_pos += 1;
             } else {
-                self.bits_needed = -8;
                 self.overread_bytes = self.overread_bytes.saturating_add(1);
             }
         }
 
         let scaled_range = self.range << 7;
-        let bin_val = if self.value >= scaled_range {
-            self.value -= scaled_range;
-            1u8
-        } else {
-            0
-        };
-
-        #[cfg(feature = "std")]
-        if BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed) > 0 {
-            let count = BIN_TRACE_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let limit = BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed);
-            if count < limit {
-                eprintln!(
-                    "B{} x r={} b={} bp={} v={} bn={}",
-                    count, self.range, bin_val, self.byte_pos, self.value, self.bits_needed
-                );
-            }
-        }
-
-        Ok(bin_val)
+        let is_one = self.value >= scaled_range;
+        self.value -= if is_one { scaled_range } else { 0 };
+        u8::from(is_one)
     }
 
-    /// Decode multiple bypass bins (sequential, one bit at a time)
-    pub fn decode_bypass_bits(&mut self, n: u8) -> Result<u32> {
-        let mut result = 0u32;
-        for _ in 0..n {
-            result = (result << 1) | self.decode_bypass()? as u32;
+    #[inline]
+    fn bin_trace_enabled() -> bool {
+        #[cfg(feature = "std")]
+        return BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed) > 0;
+        #[cfg(not(feature = "std"))]
+        false
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    fn trace_bypass_bin(&self, bin: u8) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let count = BIN_TRACE_COUNTER.fetch_add(1, Relaxed);
+        if count < BIN_TRACE_LIMIT.load(Relaxed) {
+            eprintln!(
+                "B{} x r={} b={} bp={} v={} bn={}",
+                count, self.range, bin, self.byte_pos, self.value, self.bits_needed
+            );
         }
-        Ok(result)
+    }
+
+    /// How many bits can be decoded before the next byte refill?
+    #[inline]
+    fn bypass_run(&self, limit: u8) -> u8 {
+        ((-1 - self.bits_needed).clamp(0, 7) as u8).min(limit)
+    }
+
+    /// Preview bypass bins from the current byte. The quotient gives the bins
+    /// and its remainder is the next value register. An invalid interval can
+    /// occur on malformed input, which must use the single-bin progression.
+    #[inline]
+    fn peek_bypass(&self, n: u8) -> Option<u32> {
+        let reciprocal = *BYPASS_RECIPROCAL.get(self.range.wrapping_sub(256) as usize)?;
+        if self.value >= self.range << 7 {
+            return None;
+        }
+        let numerator = (self.value << n) >> 7;
+        Some(((u64::from(numerator) * u64::from(reciprocal)) >> 32) as u32)
+    }
+
+    #[inline]
+    fn consume_bypass(&mut self, n: u8, bins: u32) {
+        self.value = (self.value << n) - bins * (self.range << 7);
+        self.bits_needed += i32::from(n);
+    }
+
+    /// Decode multiple bypass bins, most significant bit first.
+    pub fn decode_bypass_bits(&mut self, mut n: u8) -> Result<u32> {
+        let mut bins = 0u32;
+        if Self::bin_trace_enabled() {
+            for _ in 0..n {
+                bins = (bins << 1) | u32::from(self.decode_bypass()?);
+            }
+            return Ok(bins);
+        }
+        while n != 0 {
+            let run = self.bypass_run(n);
+            if run >= 3
+                && let Some(bits) = self.peek_bypass(run)
+            {
+                bins = (bins << run) | bits;
+                self.consume_bypass(run, bits);
+                n -= run;
+            } else {
+                bins = (bins << 1) | u32::from(self.decode_bypass_bin());
+                n -= 1;
+            }
+        }
+        Ok(bins)
+    }
+
+    /// Decode a truncated unary prefix. Always read the bin after max_ones
+    /// ones, matching the coefficient-level parser's bounded read.
+    pub fn decode_bypass_ones(&mut self, max_ones: u8) -> Result<u32> {
+        let mut ones = 0u32;
+        if Self::bin_trace_enabled() {
+            while self.decode_bypass()? != 0 && ones < u32::from(max_ones) {
+                ones += 1;
+            }
+            return Ok(ones);
+        }
+
+        // A zero prefix is common, so check the first bin without a preview.
+        if self.decode_bypass_bin() == 0 || max_ones == 0 {
+            return Ok(0);
+        }
+        ones += 1;
+        let mut left = max_ones;
+        while left != 0 {
+            let run = self.bypass_run(left);
+            if run >= 3
+                && let Some(bits) = self.peek_bypass(run)
+            {
+                let leading = ((bits << (32 - run)).leading_ones() as u8).min(run);
+                let consumed = (leading + 1).min(run);
+                self.consume_bypass(consumed, bits >> (run - consumed));
+                ones += u32::from(leading);
+                if leading < run {
+                    break;
+                }
+                left -= consumed;
+            } else {
+                if self.decode_bypass_bin() == 0 {
+                    break;
+                }
+                ones += 1;
+                left -= 1;
+            }
+        }
+        Ok(ones.min(u32::from(max_ones)))
     }
 
     /// Decode Exp-Golomb coded value (EGk) using bypass bins
@@ -723,6 +824,89 @@ pub static INIT_VALUES_B: [u8; context::NUM_CONTEXTS] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_contexts_match_reference_transitions() {
+        let data = [0, 0, 0xa5];
+        for state in 0..64 {
+            for mps in 0..=1 {
+                for range in 256..=510u32 {
+                    let lps_range = u32::from(LPS_TABLE[state][((range >> 6) & 3) as usize]);
+                    let mps_range = range - lps_range;
+                    let threshold = mps_range << 7;
+                    for value in [threshold - 1, threshold] {
+                        let mut actual = CabacDecoder::new(&data).unwrap();
+                        actual.range = range;
+                        actual.value = value;
+                        let mut context = ContextModel((state as u8) << 1 | mps);
+                        let mut expected = CabacDecoder::new(&data).unwrap();
+                        let (bin, state, mps) = if value < threshold {
+                            expected.range = mps_range;
+                            expected.value = value;
+                            (mps, STATE_TRANS_MPS[state], mps)
+                        } else {
+                            expected.range = lps_range;
+                            expected.value = value - threshold;
+                            (mps ^ 1, STATE_TRANS_LPS[state], mps ^ u8::from(state == 0))
+                        };
+                        expected.renormalize().unwrap();
+                        assert_eq!(actual.decode_bin(&mut context).unwrap(), bin);
+                        assert_eq!(context.get_state(), (state, mps));
+                        assert_same_decoder(&actual, &expected);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_same_decoder(actual: &CabacDecoder<'_>, expected: &CabacDecoder<'_>) {
+        assert_eq!(actual.get_state_extended(), expected.get_state_extended());
+        assert_eq!(actual.byte_pos, expected.byte_pos);
+        assert_eq!(actual.overread_bytes, expected.overread_bytes);
+    }
+
+    #[test]
+    fn bypass_runs_match_single_bins_at_refills_and_eof() {
+        for bytes in [[0x80, 0x42, 0x7e], [0xff; 3], [0; 3]] {
+            for data in [&bytes[..], &bytes[..2]] {
+                for range in [255, 256, 257, 365, 509, 510] {
+                    let make_decoder = |value, bits_needed| {
+                        let mut decoder = CabacDecoder::new(data).unwrap();
+                        decoder.range = range;
+                        decoder.value = value;
+                        decoder.bits_needed = bits_needed;
+                        decoder
+                    };
+                    let threshold = range << 7;
+                    for value in [0, 1, threshold / 3, threshold - 1, threshold, threshold + 1] {
+                        for bits_needed in -8..=0 {
+                            for n in [0, 1, 2, 3, 7, 8, 9, 16, 33] {
+                                let mut actual = make_decoder(value, bits_needed);
+                                let mut expected = make_decoder(value, bits_needed);
+                                let mut bins = 0;
+                                for _ in 0..n {
+                                    bins =
+                                        (bins << 1) | u32::from(expected.decode_bypass().unwrap());
+                                }
+                                assert_eq!(actual.decode_bypass_bits(n).unwrap(), bins);
+                                assert_same_decoder(&actual, &expected);
+                            }
+                            for limit in [0, 1, 4, 7, 8, 24] {
+                                let mut actual = make_decoder(value, bits_needed);
+                                let mut expected = make_decoder(value, bits_needed);
+                                let mut ones = 0u32;
+                                while expected.decode_bypass().unwrap() != 0 && ones < limit {
+                                    ones += 1;
+                                }
+                                assert_eq!(actual.decode_bypass_ones(limit as u8).unwrap(), ones);
+                                assert_same_decoder(&actual, &expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn renormalize_matches_single_bit_refills() {

@@ -550,12 +550,13 @@ pub fn decode_residual(
 
         // Decode high-to-low. The lowest significant position uses parity
         // inference when sign hiding applies.
-        let mut coeff_signs = [0u8; 16];
         let sign_count = num_coeffs - usize::from(sign_hidden);
-        for sign in &mut coeff_signs[..sign_count] {
-            *sign = cabac.decode_bypass()?;
-        }
+        let mut signs = cabac.decode_bypass_bits(sign_count as u8)? << usize::from(sign_hidden);
         if rc_trace {
+            let mut coeff_signs = [0u8; 16];
+            for (i, sign) in coeff_signs[..num_coeffs].iter_mut().enumerate() {
+                *sign = ((signs >> (num_coeffs - 1 - i)) & 1) as u8;
+            }
             let (_range, _, _) = cabac.get_state_extended();
             let (_byte_pos, _, _) = cabac.get_position();
             rc_eprintln!(
@@ -600,19 +601,15 @@ pub fn decode_residual(
         if sign_hidden {
             // The sign of a level does not change its parity.
             let parity = coeff_values.iter().fold(0, |parity, &level| parity ^ level);
-            coeff_signs[num_coeffs - 1] = (parity & 1) as u8;
+            signs |= (parity & 1) as u32;
         }
 
-        for ((&pos, &level), &sign) in sig_positions
-            .iter()
-            .zip(coeff_values.iter())
-            .zip(&coeff_signs[..num_coeffs])
-            .rev()
-        {
+        for (&pos, &level) in sig_positions.iter().zip(coeff_values.iter()).rev() {
             let (px, py) = scan_pos[pos as usize];
             let x = sb_x as usize * 4 + px as usize;
             let y = sb_y as usize * 4 + py as usize;
-            let level = if sign == 0 { level } else { -level };
+            let level = if signs & 1 == 0 { level } else { -level };
+            signs >>= 1;
             buffer.set(x, y, level);
 
             // Track large coefficients (indicates CABAC desync).
@@ -1109,10 +1106,7 @@ fn decode_coeff_abs_level_remaining(
 ) -> Result<(i16, u8)> {
     // Decode prefix (unary part). HEVC limits prefix to ~20 for coefficients;
     // cap at 24 to prevent overflow in EGk while allowing valid extended values.
-    let mut prefix = 0u32;
-    while cabac.decode_bypass()? != 0 && prefix < 24 {
-        prefix += 1;
-    }
+    let prefix = cabac.decode_bypass_ones(24)?;
 
     let value = if prefix <= 3 {
         // TR part only: value = (prefix << rice_param) + suffix

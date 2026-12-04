@@ -53,10 +53,9 @@ autoexamples = false
 
 [features]
 depth-corpus = ["std", "backend-rust"]
-# DEFAULT IS EMPTY. The crate requires at least one HEVC backend feature to
-# compile; default `cargo build` emits a `compile_error!` from src/lib.rs. See
-# the README for the available backends and their target_os requirements.
-default = []
+# Enable runtime SIMD detection and fast quarter-turn rotation. Select an
+# HEVC backend explicitly for the target.
+default = ["std", "fast-transpose"]
 
 # Dev-only: enables archmage/testable_dispatch so benches/tier_isolation.rs can
 # disable the baseline SIMD token (NEON on aarch64) and measure a real scalar
@@ -88,14 +87,20 @@ backend-vaapi = ["std", "dep:heic-backend-vaapi"]
 backend-d3d11va = ["std", "dep:heic-backend-d3d11va"]
 
 # ── Cross-cutting flags ──────────────────────────────────────────────────
-std = ["archmage/std", "heic-core/std", "ultrahdr-core?/std"]
+std = ["archmage/std", "heic-core/std", "ultrahdr-core?/std", "zenpixels-convert?/std"]
+fast-transpose = ["dep:zenpixels", "dep:zenpixels-convert", "zenpixels-convert/fast-transpose"]
 fallible-alloc = ["heic-core/fallible-alloc"]
 parallel = ["std", "dep:rayon"]
 zencodec = [
     "std",
     "dep:zencodec",
     "dep:zenpixels",
+    "zenpixels/rgb",
+    "zenpixels/imgref",
+    "zenpixels/icc",
     "dep:zenpixels-convert",
+    "zenpixels-convert/gainmap",
+    "zenpixels-convert/hdr-transfers",
     "dep:rgb",
     "dep:imgref",
     "dep:zenmeta",
@@ -124,8 +129,8 @@ rayon = { version = "1.12.0", optional = true }
 # Version-only edges let a downstream workspace select one coordinated family.
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple", "gainmap"], optional = true }
-zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "imgref", "icc"], optional = true }
-zenpixels-convert = { version = "0.5.0", optional = true, default-features = false, features = ["std", "gainmap", "hdr-transfers"] }
+zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, optional = true }
+zenpixels-convert = { version = "0.5.0", optional = true, default-features = false }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }

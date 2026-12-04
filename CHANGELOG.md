@@ -6,6 +6,18 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Enable `std` by default so standard builds detect SIMD features at runtime.
+  Select an HEVC backend explicitly. For `no_std + alloc`, disable default
+  features and select `backend-rust`.
+
+- Use the shared SIMD transpose kernels for 90° and 270° HEIC plane rotation.
+
+- Pack CABAC context state and decode groups of coefficient sign and Rice
+  prefix bins together.
+
+- Streamline intra reference preparation and use AVX2 and NEON for angular
+  prediction from top reference samples.
+
 - Decode compatible HEIC grid tiles in a shared native decoder session.
   VA-API queues up to four independent tiles before readback, and D3D11VA
   reuses its staging texture. VA-API now honors the slice loop-filter

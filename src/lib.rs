@@ -57,6 +57,7 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | `std` | yes | Standard library support. Disable for `no_std + alloc`. |
+//! | `fast-transpose` | yes | Shared SIMD kernels for 90° and 270° image rotation. |
 //! | `parallel` | no | Parallel tile decoding via rayon. Implies `std`. |
 //!
 //! # Error Handling
