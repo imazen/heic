@@ -7,10 +7,12 @@
 
 use super::picture::{DecodedFrame, UNINIT_SAMPLE};
 use super::slice::IntraPredMode;
+use archmage::prelude::*;
 use whereat::at;
 
 /// Maximum block size for intra prediction (HEVC max intra TU = 32)
 const MAX_INTRA_PRED_BLOCK_SIZE: usize = 32;
+const UNAVAILABLE_REFERENCE: i32 = UNINIT_SAMPLE as i32;
 
 /// Intra prediction angle table (H.265 Table 8-4)
 /// Index 0-1 are placeholders, modes 2-34 have actual angles
@@ -81,7 +83,7 @@ pub fn predict_intra(
     let chroma_format = frame.chroma_format;
 
     // Get reference samples (border pixels)
-    let mut border = [0i32; 4 * MAX_INTRA_PRED_BLOCK_SIZE + 1];
+    let mut border = [UNAVAILABLE_REFERENCE; 4 * MAX_INTRA_PRED_BLOCK_SIZE + 1];
     let border_center = 2 * MAX_INTRA_PRED_BLOCK_SIZE;
 
     fill_border_samples(frame, x, y, size, c_idx, &mut border, border_center);
@@ -261,20 +263,12 @@ fn fill_border_samples(
     border: &mut [i32],
     center: usize,
 ) {
-    // Border layout (indexed from center):
-    //   border[-2*size .. -1] = left samples (bottom to top): p[-1][2*nTbS-1] .. p[-1][0]
-    //   border[0] = top-left corner: p[-1][-1]
-    //   border[1 .. 2*size] = top samples (left to right): p[0][-1] .. p[2*nTbS-1][-1]
-    //
-    // Availability tracking: avail[] parallel array, same layout as border
-    // avail[i] = true means the reference sample was read from a decoded block
-    let mut avail = [false; 4 * MAX_INTRA_PRED_BLOCK_SIZE + 1];
-    let mut avail_count = 0u32;
-    let total_samples = 4 * size + 1;
-
-    // Resolve plane once to avoid per-pixel match dispatch
+    // The active border is left samples (bottom to top), corner, then top
+    // samples (left to right). Unavailable entries retain the plane sentinel.
+    let reach = (2 * size) as usize;
+    let (left, rest) = border[center - reach..=center + reach].split_at_mut(reach);
+    let (corner, top) = rest.split_first_mut().unwrap();
     let (plane, stride) = frame.plane(c_idx);
-
     let (frame_w, frame_h) = if c_idx == 0 {
         (frame.width, frame.height)
     } else {
@@ -285,195 +279,74 @@ fn fill_border_samples(
         }
     };
 
-    let avail_left = x > 0;
-    let avail_top = y > 0;
-    let avail_top_left = avail_left && avail_top;
+    let mut corner_sample = UNINIT_SAMPLE;
+    if x > 0 && y > 0 {
+        corner_sample = read_plane(plane, stride, x - 1, y - 1);
+    }
+    if y > 0 && corner_sample == UNINIT_SAMPLE {
+        corner_sample = read_plane(plane, stride, x, y - 1);
+    }
+    if x > 0 && corner_sample == UNINIT_SAMPLE {
+        corner_sample = read_plane(plane, stride, x - 1, y);
+    }
+    *corner = i32::from(corner_sample);
+    let mut missing = corner_sample == UNINIT_SAMPLE;
 
-    // Fill with default value if no neighbors available
-    let default_val = 1i32 << (frame.bit_depth - 1);
-
-    // Top-left corner
-    let mut corner_avail = false;
-    if avail_top_left {
-        let raw = read_plane(plane, stride, x - 1, y - 1);
-        if raw != UNINIT_SAMPLE {
-            border[center] = raw as i32;
-            corner_avail = true;
-            avail_count += 1;
+    if y > 0 {
+        let start = (y - 1) as usize * stride + x as usize;
+        let row = plane.get(start..).unwrap_or_default();
+        let count = reach.min(frame_w.saturating_sub(x) as usize).min(row.len());
+        missing |= count < reach;
+        for (out, &raw) in top.iter_mut().zip(&row[..count]) {
+            *out = i32::from(raw);
+            missing |= raw == UNINIT_SAMPLE;
         }
-    }
-    if !corner_avail && avail_top {
-        let raw = read_plane(plane, stride, x, y - 1);
-        if raw != UNINIT_SAMPLE {
-            border[center] = raw as i32;
-            corner_avail = true;
-            avail_count += 1;
-        }
-    }
-    if !corner_avail && avail_left {
-        let raw = read_plane(plane, stride, x - 1, y);
-        if raw != UNINIT_SAMPLE {
-            border[center] = raw as i32;
-            corner_avail = true;
-            avail_count += 1;
-        }
-    }
-    if !corner_avail {
-        border[center] = default_val;
-    }
-    avail[center] = corner_avail;
-
-    // Top samples p[0][-1] .. p[2*nTbS-1][-1]
-    // Merged loop for top and above-right (both read from row y-1)
-    if avail_top {
-        let top_row_start = (y - 1) as usize * stride;
-        // Hoist bounds: compute how many valid top samples exist
-        let top_count = (2 * size).min(frame_w.saturating_sub(x)) as usize;
-        let top_row_end = top_row_start + x as usize + top_count;
-        if top_row_end <= plane.len() {
-            // Fast path: all valid top samples are in-bounds
-            let row_base = top_row_start + x as usize;
-            for i in 0..top_count {
-                let raw = plane[row_base + i];
-                if raw != UNINIT_SAMPLE {
-                    let idx = center + 1 + i;
-                    border[idx] = raw as i32;
-                    avail[idx] = true;
-                    avail_count += 1;
-                }
-            }
-        } else {
-            for i in 0..top_count {
-                let plane_idx = top_row_start + x as usize + i;
-                if plane_idx < plane.len() {
-                    let raw = plane[plane_idx];
-                    if raw != UNINIT_SAMPLE {
-                        let idx = center + 1 + i;
-                        border[idx] = raw as i32;
-                        avail[idx] = true;
-                        avail_count += 1;
-                    }
-                }
-            }
-        }
+    } else {
+        missing = true;
     }
 
-    // Left + bottom-left samples p[-1][0] .. p[-1][2*nTbS-1]
-    // All read from column x-1, merged into one loop
-    if avail_left {
-        let left_x = (x - 1) as usize;
-        // Hoist bounds: compute how many valid left samples exist
-        let left_count = (2 * size).min(frame_h.saturating_sub(y)) as usize;
-        let last_left_idx = (y as usize + left_count.saturating_sub(1)) * stride + left_x;
-        if last_left_idx < plane.len() {
-            // Fast path: all valid left samples are in-bounds
-            for i in 0..left_count {
-                let raw = plane[(y as usize + i) * stride + left_x];
-                if raw != UNINIT_SAMPLE {
-                    let idx = center - 1 - i;
-                    border[idx] = raw as i32;
-                    avail[idx] = true;
-                    avail_count += 1;
-                }
-            }
-        } else {
-            for i in 0..left_count {
-                let plane_idx = (y as usize + i) * stride + left_x;
-                if plane_idx < plane.len() {
-                    let raw = plane[plane_idx];
-                    if raw != UNINIT_SAMPLE {
-                        let idx = center - 1 - i;
-                        border[idx] = raw as i32;
-                        avail[idx] = true;
-                        avail_count += 1;
-                    }
-                }
-            }
+    if x > 0 {
+        let start = y as usize * stride + (x - 1) as usize;
+        let count = reach.min(frame_h.saturating_sub(y) as usize);
+        let column = plane
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .step_by(stride.max(1))
+            .take(count);
+        missing |= column.len() < reach;
+        for (out, &raw) in left.iter_mut().rev().zip(column) {
+            *out = i32::from(raw);
+            missing |= raw == UNINIT_SAMPLE;
         }
+    } else {
+        missing = true;
     }
 
-    // Reference sample substitution (H.265 8.4.4.2.2)
-    // Skip entirely when all samples are available (O(1) check vs O(n) scan)
-    if avail_count < total_samples {
-        reference_sample_substitution(border, &avail, center, size as usize, default_val);
+    if missing {
+        let default_val = 1i32 << (frame.bit_depth - 1);
+        reference_sample_substitution(&mut border[center - reach..=center + reach], default_val);
     }
 }
 
-/// Substitute unavailable reference samples (H.265 8.4.4.2.2)
-///
-/// Scans from p[-1][2*nTbS-1] (bottom-left) to p[2*nTbS-1][-1] (top-right).
-/// First finds any available sample, then propagates forward:
-/// each unavailable sample gets the value of the most recently seen
-/// available (or previously substituted) sample.
-fn reference_sample_substitution(
-    border: &mut [i32],
-    avail: &[bool],
-    center: usize,
-    size: usize,
-    default_val: i32,
-) {
-    // Total reference samples: 4*size + 1 (2*size left + corner + 2*size top)
-    // Layout in border array: center-2*size .. center+2*size
-    // (Caller already skips this function when all samples are available)
-
-    // Step 1: Find first available sample (scan from bottom-left to top-right)
-    let mut first_avail_val = None;
-
-    // Scan left column (bottom-left to top): p[-1][2*nTbS-1] .. p[-1][0]
-    for i in (0..(2 * size)).rev() {
-        let idx = center - 1 - i;
-        if avail[idx] {
-            first_avail_val = Some(border[idx]);
-            break;
-        }
-    }
-
-    // Corner: p[-1][-1]
-    if first_avail_val.is_none() && avail[center] {
-        first_avail_val = Some(border[center]);
-    }
-
-    // Top row: p[0][-1] .. p[2*nTbS-1][-1]
-    if first_avail_val.is_none() {
-        for i in 0..(2 * size) {
-            let idx = center + 1 + i;
-            if avail[idx] {
-                first_avail_val = Some(border[idx]);
-                break;
-            }
-        }
-    }
-
-    let first_val = first_avail_val.unwrap_or(default_val);
-
-    // Step 2: Forward propagation from bottom-left to top-right
-    // Each unavailable sample gets the last propagated value
-    let mut current = first_val;
-
-    // Left column (bottom to top): p[-1][2*nTbS-1] .. p[-1][0]
-    for i in (0..(2 * size)).rev() {
-        let idx = center - 1 - i;
-        if avail[idx] {
-            current = border[idx];
+/// Propagate available reference samples from bottom-left to top-right
+/// (H.265 8.4.4.2.2). Initial gaps take the first available value.
+fn reference_sample_substitution(border: &mut [i32], default_val: i32) {
+    let Some(first) = border
+        .iter()
+        .position(|&sample| sample != UNAVAILABLE_REFERENCE)
+    else {
+        border.fill(default_val);
+        return;
+    };
+    let mut previous = border[first];
+    let (prefix, rest) = border.split_at_mut(first);
+    prefix.fill(previous);
+    for sample in &mut rest[1..] {
+        if *sample == UNAVAILABLE_REFERENCE {
+            *sample = previous;
         } else {
-            border[idx] = current;
-        }
-    }
-
-    // Corner
-    if avail[center] {
-        current = border[center];
-    } else {
-        border[center] = current;
-    }
-
-    // Top row (left to right): p[0][-1] .. p[2*nTbS-1][-1]
-    for i in 0..(2 * size) {
-        let idx = center + 1 + i;
-        if avail[idx] {
-            current = border[idx];
-        } else {
-            border[idx] = current;
+            previous = *sample;
         }
     }
 }
@@ -630,7 +503,7 @@ fn predict_angular(
 
     // Build reference array
     let mut ref_arr = [0i32; 4 * MAX_INTRA_PRED_BLOCK_SIZE + 1];
-    let ref_center = 2 * MAX_INTRA_PRED_BLOCK_SIZE;
+    let ref_center = ANGULAR_REF_CENTER;
 
     if mode >= 18 {
         // Horizontal-ish modes (18-34)
@@ -663,42 +536,33 @@ fn predict_angular(
                 .copy_from_slice(&border[src_start..src_start + count]);
         }
 
-        // Generate prediction
-        for py in 0..n {
-            let i_idx = ((py + 1) * intra_pred_angle) >> 5;
-            let i_fact = ((py + 1) * intra_pred_angle) & 31;
-            let row_start = (y as i32 + py) as usize * stride + x as usize;
-            // Hoist row-constant base index
-            let base_idx = (ref_center as i32 + i_idx + 1) as usize;
-
-            if block_fits {
-                let row = &mut plane[row_start..row_start + n_u];
-                if i_fact != 0 {
-                    let w0 = 32 - i_fact;
-                    for (px, out) in row.iter_mut().enumerate() {
-                        let idx = base_idx + px;
-                        let pred = (w0 * ref_arr[idx] + i_fact * ref_arr[idx + 1] + 16) >> 5;
-                        *out = pred.clamp(0, max_val) as u16;
-                    }
-                } else {
-                    for (px, out) in row.iter_mut().enumerate() {
-                        *out = ref_arr[base_idx + px].clamp(0, max_val) as u16;
-                    }
-                }
+        if block_fits && stride >= n_u {
+            let start = y as usize * stride + x as usize;
+            let block = &mut plane[start..last_row_end];
+            if n_u >= 8 {
+                incant!(
+                    predict_angular_top(block, stride, n_u, intra_pred_angle, max_val, &ref_arr),
+                    [v3, neon, scalar]
+                );
             } else {
-                let w0 = 32 - i_fact;
-                for px in 0..n_u {
-                    let out_idx = row_start + px;
-                    if out_idx < plane.len() {
-                        let idx = base_idx + px;
-                        let pred = if i_fact != 0 {
-                            (w0 * ref_arr[idx] + i_fact * ref_arr[idx + 1] + 16) >> 5
-                        } else {
-                            ref_arr[idx]
-                        };
-                        plane[out_idx] = pred.clamp(0, max_val) as u16;
-                    }
-                }
+                predict_angular_top_scalar(
+                    ScalarToken::summon().unwrap(),
+                    block,
+                    stride,
+                    n_u,
+                    intra_pred_angle,
+                    max_val,
+                    &ref_arr,
+                );
+            }
+        } else {
+            // Partial blocks use the same reference positions, clipped to storage.
+            for py in 0..n {
+                let (base, fraction) = angular_reference_position(py as usize, intra_pred_angle);
+                let start = (y as i32 + py) as usize * stride + x as usize;
+                let row = plane.get_mut(start..).unwrap_or_default();
+                let count = n_u.min(row.len());
+                interpolate_angular_top(&mut row[..count], &ref_arr[base..], fraction, max_val);
             }
         }
 
@@ -746,40 +610,24 @@ fn predict_angular(
             }
         }
 
-        // Generate prediction (transposed compared to mode >= 18)
-        for py in 0..n {
-            let row_start = (y as i32 + py) as usize * stride + x as usize;
-            // Hoist row-constant base index
-            let row_base = (ref_center as i32 + py + 1) as usize;
+        // For left references the projected offset and fraction are constant down each column.
+        let mut projections = [(0usize, 0i32); MAX_INTRA_PRED_BLOCK_SIZE];
+        for (x, (base, fraction)) in projections[..n_u].iter_mut().enumerate() {
+            (*base, *fraction) = angular_reference_position(x, intra_pred_angle);
+        }
 
-            if block_fits {
-                let row = &mut plane[row_start..row_start + n_u];
-                for (px, out) in row.iter_mut().enumerate() {
-                    let i_idx = ((px as i32 + 1) * intra_pred_angle) >> 5;
-                    let i_fact = ((px as i32 + 1) * intra_pred_angle) & 31;
-                    let idx = (row_base as i32 + i_idx) as usize;
-                    let pred = if i_fact != 0 {
-                        ((32 - i_fact) * ref_arr[idx] + i_fact * ref_arr[idx + 1] + 16) >> 5
-                    } else {
-                        ref_arr[idx]
-                    };
-                    *out = pred.clamp(0, max_val) as u16;
-                }
-            } else {
-                for px in 0..n_u {
-                    let out_idx = row_start + px;
-                    if out_idx < plane.len() {
-                        let i_idx = ((px as i32 + 1) * intra_pred_angle) >> 5;
-                        let i_fact = ((px as i32 + 1) * intra_pred_angle) & 31;
-                        let idx = (row_base as i32 + i_idx) as usize;
-                        let pred = if i_fact != 0 {
-                            ((32 - i_fact) * ref_arr[idx] + i_fact * ref_arr[idx + 1] + 16) >> 5
-                        } else {
-                            ref_arr[idx]
-                        };
-                        plane[out_idx] = pred.clamp(0, max_val) as u16;
-                    }
-                }
+        for py in 0..n_u {
+            let start = (y as usize + py) * stride + x as usize;
+            let row = plane.get_mut(start..).unwrap_or_default();
+            let count = n_u.min(row.len());
+            for (out, &(base, fraction)) in row[..count].iter_mut().zip(&projections[..n_u]) {
+                let idx = base + py;
+                let pred = if fraction == 0 {
+                    ref_arr[idx]
+                } else {
+                    ((32 - fraction) * ref_arr[idx] + fraction * ref_arr[idx + 1] + 16) >> 5
+                };
+                *out = pred.clamp(0, max_val) as u16;
             }
         }
 
@@ -796,6 +644,115 @@ fn predict_angular(
                     pred.clamp(0, max_val) as u16,
                 );
             }
+        }
+    }
+}
+
+const ANGULAR_REF_CENTER: usize = 2 * MAX_INTRA_PRED_BLOCK_SIZE;
+
+#[inline]
+fn angular_reference_position(row: usize, angle: i32) -> (usize, i32) {
+    let displacement = (row as i32 + 1) * angle;
+    let base = ANGULAR_REF_CENTER as i32 + (displacement >> 5) + 1;
+    (base as usize, displacement & 31)
+}
+
+#[inline]
+fn interpolate_angular_top(row: &mut [u16], refs: &[i32], fraction: i32, max_val: i32) {
+    if fraction == 0 {
+        for (out, &a) in row.iter_mut().zip(refs) {
+            *out = a.clamp(0, max_val) as u16;
+        }
+    } else {
+        for ((out, &a), &b) in row.iter_mut().zip(refs).zip(&refs[1..]) {
+            let pred = ((32 - fraction) * a + fraction * b + 16) >> 5;
+            *out = pred.clamp(0, max_val) as u16;
+        }
+    }
+}
+
+fn predict_angular_top_scalar(
+    _token: ScalarToken,
+    block: &mut [u16],
+    stride: usize,
+    size: usize,
+    angle: i32,
+    max_val: i32,
+    refs: &[i32],
+) {
+    for (y, row) in block.chunks_mut(stride).take(size).enumerate() {
+        let (base, fraction) = angular_reference_position(y, angle);
+        interpolate_angular_top(&mut row[..size], &refs[base..], fraction, max_val);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn predict_angular_top_v3(
+    _token: X64V3Token,
+    block: &mut [u16],
+    stride: usize,
+    size: usize,
+    angle: i32,
+    max_val: i32,
+    refs: &[i32],
+) {
+    use safe_unaligned_simd::x86_64::{_mm_storeu_si128, _mm256_loadu_si256};
+    let max = _mm256_set1_epi32(max_val);
+    let round = _mm256_set1_epi32(16);
+    for (y, row) in block.chunks_mut(stride).take(size).enumerate() {
+        let (base, fraction) = angular_reference_position(y, angle);
+        let w0 = _mm256_set1_epi32(32 - fraction);
+        let w1 = _mm256_set1_epi32(fraction);
+        for (x, out) in row[..size].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let idx = base + x * 8;
+            let a = _mm256_loadu_si256::<[i32; 8]>(refs[idx..idx + 8].try_into().unwrap());
+            let pred = if fraction != 0 {
+                let b = _mm256_loadu_si256::<[i32; 8]>(refs[idx + 1..idx + 9].try_into().unwrap());
+                _mm256_srai_epi32::<5>(_mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(w0, a), _mm256_mullo_epi32(w1, b)),
+                    round,
+                ))
+            } else {
+                a
+            };
+            let clamped = _mm256_min_epi32(pred, max);
+            let packed = _mm_packus_epi32(
+                _mm256_castsi256_si128(clamped),
+                _mm256_extracti128_si256::<1>(clamped),
+            );
+            _mm_storeu_si128(out, packed);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn predict_angular_top_neon(
+    _token: NeonToken,
+    block: &mut [u16],
+    stride: usize,
+    size: usize,
+    angle: i32,
+    max_val: i32,
+    refs: &[i32],
+) {
+    use safe_unaligned_simd::aarch64::{vld1q_s32, vst1_u16};
+    let max = vdupq_n_s32(max_val);
+    let round = vdupq_n_s32(16);
+    for (y, row) in block.chunks_mut(stride).take(size).enumerate() {
+        let (base, fraction) = angular_reference_position(y, angle);
+        let w0 = 32 - fraction;
+        for (x, out) in row[..size].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let idx = base + x * 4;
+            let a = vld1q_s32(refs[idx..idx + 4].try_into().unwrap());
+            let pred = if fraction != 0 {
+                let b = vld1q_s32(refs[idx + 1..idx + 5].try_into().unwrap());
+                vshrq_n_s32::<5>(vmlaq_n_s32(vmlaq_n_s32(round, a, w0), b, fraction))
+            } else {
+                a
+            };
+            vst1_u16(out, vqmovun_s32(vminq_s32(pred, max)));
         }
     }
 }
@@ -840,6 +797,52 @@ pub fn fill_mpm_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_angular_simd_matches_scalar_at_all_supported_depths_and_angles() {
+        let mut refs = [0i32; ANGULAR_REF_CENTER * 2 + 1];
+        for (i, r) in refs.iter_mut().enumerate() {
+            *r = ((i * 49157) & 0xffff) as i32;
+        }
+
+        for depth in [8, 10, 12, 16] {
+            let max_val = (1i32 << depth) - 1;
+            for size in [8, 16, 32] {
+                let stride = size + 5;
+                for &angle in &INTRA_PRED_ANGLE[18..] {
+                    let angle = i32::from(angle);
+                    let mut expected = [u16::MAX; 37 * 32];
+                    let mut actual = expected;
+                    predict_angular_top_scalar(
+                        ScalarToken::summon().unwrap(),
+                        &mut expected,
+                        stride,
+                        size,
+                        angle,
+                        max_val,
+                        &refs,
+                    );
+                    incant!(
+                        predict_angular_top(&mut actual, stride, size, angle, max_val, &refs),
+                        [v3, neon, scalar]
+                    );
+                    assert_eq!(actual, expected, "depth={depth} size={size} angle={angle}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn border_substitution_propagates_from_the_bottom_left() {
+        let missing = UNAVAILABLE_REFERENCE;
+        let mut border = [missing, missing, 48, missing, 99, missing, missing, 100];
+        reference_sample_substitution(&mut border, 128);
+        assert_eq!(border, [48, 48, 48, 48, 99, 99, 99, 100]);
+
+        let mut border = [missing; 9];
+        reference_sample_substitution(&mut border, 512);
+        assert_eq!(border, [512; 9]);
+    }
 
     #[test]
     fn test_mpm_candidates_same_dc() {

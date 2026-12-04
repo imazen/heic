@@ -1,5 +1,5 @@
 # heic public API — additions from non-default features
-# features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,image,inventory,parallel,std,unci,zencodec
+# features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -10,8 +10,8 @@
 ## summary
 #
 #   pub types (struct/enum/trait/alias)         5
-#   free functions                              3
-#   inherent methods                            5
+#   free functions                              1
+#   inherent methods                            6
 #   struct fields                               8
 #   enum variants                               4
 #   trait roster entries (type × trait)        13
@@ -19,9 +19,9 @@
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                           25
+#   (root)                           24
 
-## items (25 lines)
+## items (24 lines)
 
 pub Backend::Vaapi
 pub HeicError::Inventory(zencodec::inventory::InventoryError)
@@ -40,13 +40,12 @@ pub HeicDecoderConfig::extract_gain_map: bool
 pub HeicDecoderConfig::orientation: zencodec::orientation::OrientationHint
 pub fn HeicDecoderConfig::inner(&self) -> &DecoderConfig
 pub fn HeicDecoderConfig::new() -> Self
+pub fn HeicDecoderConfig::with_backends(self, &[Backend]) -> Self
 pub fn HeicDecoderConfig::with_extract_depth(self, bool) -> Self
 pub fn HeicDecoderConfig::with_extract_gain_map(self, bool) -> Self
 pub fn HeicDecoderConfig::with_orientation(self, zencodec::orientation::OrientationHint) -> Self
 pub struct HeicStreamDecoder
 pub struct HeicZenDecoder<'a>
-pub fn cabac_bin_trace(u32)
-pub fn enable_deblock_trace()
 pub fn register_decoding_hook() -> bool
 
 ## trait impls (9 types)
