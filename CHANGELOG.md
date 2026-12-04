@@ -38,7 +38,9 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 - HEVC zero-only frame maps and transform buffers request allocator-zeroed storage; nonzero sample and prediction sentinels retain their original fills.
 
-- Reduce CPU HEVC decode work with a single CABAC renormalization shift, reusable coefficient storage, and trace counters that run only when tracing is enabled.
+- Reduce CPU HEVC decode work with a single CABAC renormalization shift,
+  reusable coefficient storage, precomputed significance contexts, and
+  fewer counter updates in the bin decoder.
 
 - The source policy explicitly admits the pixel repository already pinned in the manifest, retaining denial of other undeclared Git sources.
 

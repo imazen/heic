@@ -216,7 +216,6 @@ pub struct CabacDecoder<'a> {
     /// Bits needed before next byte read (negative means bits available)
     bits_needed: i32,
     /// Bin counter for debug tracing
-    bin_counter: u32,
     /// Count of synthetic zero-bytes fed after the real bitstream was exhausted.
     /// A conformant slice's `end_of_slice_segment_flag` terminates decoding
     /// before the data runs out (reference decoders only ever pad a few bytes
@@ -277,7 +276,6 @@ impl<'a> CabacDecoder<'a> {
             range: 510,
             value: 0,
             bits_needed: 8,
-            bin_counter: 0,
             overread_bytes: 0,
         };
 
@@ -336,7 +334,6 @@ impl<'a> CabacDecoder<'a> {
         #[cfg(feature = "std")]
         let pre_mps = ctx.mps;
 
-        self.bin_counter += 1;
         let q_range_idx = (self.range >> 6) & 3;
         let lps_range = LPS_TABLE[ctx.state as usize][q_range_idx as usize] as u32;
 
@@ -390,7 +387,6 @@ impl<'a> CabacDecoder<'a> {
 
     /// Decode a bypass bin (equal probability) - libde265 compatible
     pub fn decode_bypass(&mut self) -> Result<u8> {
-        self.bin_counter += 1;
         self.value <<= 1;
         self.bits_needed += 1;
 

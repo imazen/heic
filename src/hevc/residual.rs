@@ -123,7 +123,7 @@ pub static SCAN_ORDER_4X4_VERT: [(u8, u8); 16] = [
 ];
 
 /// Get scan order table for 4x4 sub-blocks
-pub fn get_scan_4x4(order: ScanOrder) -> &'static [(u8, u8); 16] {
+pub const fn get_scan_4x4(order: ScanOrder) -> &'static [(u8, u8); 16] {
     match order {
         ScanOrder::Diagonal => &SCAN_ORDER_4X4_DIAG,
         ScanOrder::Horizontal => &SCAN_ORDER_4X4_HORIZ,
@@ -279,12 +279,9 @@ pub fn decode_residual(
     let scan_sub = get_scan_sub_block(log2_size, scan_order);
     let scan_pos = get_scan_4x4(scan_order);
 
-    // Convert ScanOrder to scan_idx for context derivation
-    let scan_idx = match scan_order {
-        ScanOrder::Diagonal => 0,
-        ScanOrder::Horizontal => 1,
-        ScanOrder::Vertical => 2,
-    };
+    let scan_idx = scan_order as usize;
+    let significance_contexts =
+        &SIGNIFICANCE_CONTEXTS[(log2_size - 2) as usize][usize::from(c_idx != 0)][scan_idx];
 
     // Find last sub-block
     let sb_width = (size / 4) as usize;
@@ -357,14 +354,11 @@ pub fn decode_residual(
             coded_sb_flags[sb_y as usize][sb_x as usize] = true;
         }
 
-        // prevCsbf for sig_coeff_flag context
-        // Per libde265: bit 0 = right neighbor, bit 1 = below neighbor
-        // csbf_neighbors already has the correct bit ordering
-        let prev_csbf = csbf_neighbors;
-
         if !sb_coded {
             continue;
         }
+        let sig_contexts =
+            &significance_contexts[usize::from(sb_idx != 0)][csbf_neighbors as usize];
 
         // Decode coefficients in this sub-block
         let start_pos = if sb_idx == last_sb_idx {
@@ -397,23 +391,20 @@ pub fn decode_residual(
         // Decode significant_coeff_flags for positions last_coeff down to 1
         // (DC at position 0 is handled separately for inference)
         for n in (1..=last_coeff).rev() {
-            let sig = decode_sig_coeff_flag(
-                cabac, ctx, c_idx, n, log2_size, scan_idx, sb_x, sb_y, prev_csbf, scan_pos,
-            )?;
+            let ctx_idx = usize::from(sig_contexts[n as usize]);
+            let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
             if rc_trace {
                 let (_range, _, _) = cabac.get_state_extended();
                 let (_byte_pos, _, _) = cabac.get_position();
                 let (x_in_sb, y_in_sb) = scan_pos[n as usize];
-                let xc = sb_x * 4 + x_in_sb;
-                let yc = sb_y * 4 + y_in_sb;
-                let _ctx_idx =
-                    calc_sig_coeff_flag_ctx(xc, yc, log2_size, c_idx, scan_idx, prev_csbf);
+                let _xc = sb_x * 4 + x_in_sb;
+                let _yc = sb_y * 4 + y_in_sb;
                 rc_eprintln!(
                     "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
                     n,
-                    xc,
-                    yc,
-                    _ctx_idx,
+                    _xc,
+                    _yc,
+                    ctx_idx,
                     if sig { 1 } else { 0 },
                     _range,
                     _byte_pos
@@ -439,25 +430,16 @@ pub fn decode_residual(
                     rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
                 }
             } else {
-                let sig = decode_sig_coeff_flag(
-                    cabac, ctx, c_idx, 0, log2_size, scan_idx, sb_x, sb_y, prev_csbf, scan_pos,
-                )?;
+                let ctx_idx = usize::from(sig_contexts[0]);
+                let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
                 if rc_trace {
                     let (_range, _, _) = cabac.get_state_extended();
                     let (_byte_pos, _, _) = cabac.get_position();
-                    let _ctx_idx = calc_sig_coeff_flag_ctx(
-                        sb_x * 4,
-                        sb_y * 4,
-                        log2_size,
-                        c_idx,
-                        scan_idx,
-                        prev_csbf,
-                    );
                     rc_eprintln!(
                         "{_rcp}_SIG n=0 pos=({},{}) ctx={} val={} range={} byte={}",
                         sb_x * 4,
                         sb_y * 4,
-                        _ctx_idx,
+                        ctx_idx,
                         if sig { 1 } else { 0 },
                         _range,
                         _byte_pos
@@ -975,7 +957,7 @@ static CTX_IDX_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8,
 /// - c_idx: component (0=Y, 1=Cb, 2=Cr)
 /// - scan_idx: scan order (0=diagonal, 1=horizontal, 2=vertical)
 /// - prev_csbf: coded_sub_block_flag of neighbors (bit0=right, bit1=below per H.265/libde265)
-fn calc_sig_coeff_flag_ctx(
+const fn calc_sig_coeff_flag_ctx(
     x_c: u8,
     y_c: u8,
     log2_size: u8,
@@ -987,7 +969,7 @@ fn calc_sig_coeff_flag_ctx(
 
     let sig_ctx = if sb_width == 1 {
         // 4x4 TU: use lookup table
-        CTX_IDX_MAP_4X4[(y_c as usize * 4 + x_c as usize).min(15)]
+        CTX_IDX_MAP_4X4[y_c as usize * 4 + x_c as usize]
     } else if x_c == 0 && y_c == 0 {
         // DC coefficient
         0
@@ -1069,28 +1051,102 @@ fn calc_sig_coeff_flag_ctx(
     context::SIG_COEFF_FLAG + if c_idx > 0 { 27 } else { 0 } + sig_ctx as usize
 }
 
-/// Decode significant_coeff_flag with proper context derivation
-#[allow(clippy::too_many_arguments)]
-fn decode_sig_coeff_flag(
-    cabac: &mut CabacDecoder<'_>,
-    ctx: &mut [ContextModel],
-    c_idx: u8,
-    pos: u8,
-    log2_size: u8,
-    scan_idx: u8,
-    sb_x: u8,
-    sb_y: u8,
-    prev_csbf: u8,
-    scan_table: &[(u8, u8); 16],
-) -> Result<bool> {
-    // Get coefficient position within TU from scan position
-    let (x_in_sb, y_in_sb) = scan_table[pos as usize];
-    let x_c = sb_x * 4 + x_in_sb;
-    let y_c = sb_y * 4 + y_in_sb;
+// Indexed by transform size, component (luma/chroma), scan order,
+// origin/non-origin sub-block, and coded-neighbor bits. Each row
+// contains the sixteen context indices in scan order.
+type SignificanceContexts = [[[[[[u8; 16]; 4]; 2]; 3]; 2]; 4];
+static SIGNIFICANCE_CONTEXTS: SignificanceContexts = build_significance_contexts();
 
-    let ctx_idx = calc_sig_coeff_flag_ctx(x_c, y_c, log2_size, c_idx, scan_idx, prev_csbf);
+const fn build_significance_contexts() -> SignificanceContexts {
+    let scans = [
+        ScanOrder::Diagonal,
+        ScanOrder::Horizontal,
+        ScanOrder::Vertical,
+    ];
+    let mut table: SignificanceContexts = [[[[[[0; 16]; 4]; 2]; 3]; 2]; 4];
+    let mut size = 0;
+    while size < 4 {
+        let mut component = 0;
+        while component < 2 {
+            let mut order = 0;
+            while order < scans.len() {
+                let scan = get_scan_4x4(scans[order]);
+                let mut outside_origin = 0;
+                while outside_origin < 2 {
+                    // 4x4 transforms only have an origin sub-block. For
+                    // larger transforms x=4 represents any non-origin
+                    // block, whose exact coordinates do not affect context.
+                    let block_x = if size > 0 {
+                        4 * outside_origin as u8
+                    } else {
+                        0
+                    };
+                    let mut neighbors = 0;
+                    while neighbors < 4 {
+                        let mut position = 0;
+                        while position < scan.len() {
+                            let (x, y) = scan[position];
+                            table[size][component][order][outside_origin][neighbors][position] =
+                                calc_sig_coeff_flag_ctx(
+                                    block_x + x,
+                                    y,
+                                    size as u8 + 2,
+                                    component as u8,
+                                    order as u8,
+                                    neighbors as u8,
+                                ) as u8;
+                            position += 1;
+                        }
+                        neighbors += 1;
+                    }
+                    outside_origin += 1;
+                }
+                order += 1;
+            }
+            component += 1;
+        }
+        size += 1;
+    }
+    table
+}
 
-    Ok(cabac.decode_bin(&mut ctx[ctx_idx])? != 0)
+#[cfg(test)]
+#[test]
+fn significance_contexts_match_derivation_for_every_sub_block() {
+    for log2_size in 2..=5 {
+        let side = 1 << (log2_size - 2);
+        for component in [0, 1, 2] {
+            for order in [
+                ScanOrder::Diagonal,
+                ScanOrder::Horizontal,
+                ScanOrder::Vertical,
+            ] {
+                for y in 0..side {
+                    for x in 0..side {
+                        for neighbors in 0..4 {
+                            let row = &SIGNIFICANCE_CONTEXTS[(log2_size - 2) as usize]
+                                [usize::from(component != 0)][order as usize]
+                                [usize::from(x != 0 || y != 0)]
+                                [neighbors as usize];
+                            for (&actual, &(px, py)) in row.iter().zip(get_scan_4x4(order)) {
+                                assert_eq!(
+                                    usize::from(actual),
+                                    calc_sig_coeff_flag_ctx(
+                                        x * 4 + px,
+                                        y * 4 + py,
+                                        log2_size,
+                                        component,
+                                        order as u8,
+                                        neighbors,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Decode coeff_abs_level_greater1_flag

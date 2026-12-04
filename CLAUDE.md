@@ -824,6 +824,42 @@ Output matched byte for byte. Median latency fell 3.7% on one worker and
 results improved on 13/16 with the other three within 0.8%. The largest
 single-worker gain on a held-out photo was 513.7 ms to 475.2 ms.
 
+#### Coefficient context lookup
+
+The follow-up uses a compile-time table for coefficient significance
+contexts and removes an unread counter from both CABAC bin paths. The
+exhaustive `significance_contexts_match_derivation_for_every_sub_block`
+test checks every supported size, component, scan and neighbor pattern.
+
+The fresh Zen 4 cycle profile attributed 39.4% of self samples to residual
+reconstruction and 25.4% to `decode_bin`. The symbolized Apple M6 Samply
+profile also showed both paths. Coz measured full RGB8 completions from
+four independent decoder threads. In its fixed-line experiment on the
+significance loop, the 50–100% virtual-speedup windows averaged 6.97
+images/s across 25 windows, versus 6.31 across 21 zero-speedup windows.
+The paired measurements below test the implemented changes against
+`84da7d7`.
+
+| Platform and inputs | One worker | Four workers |
+|---|---:|---:|
+| Ryzen 9 7900X, 16 photos | 8.6% lower median latency | 6.9% lower |
+| Ryzen 9 9950X3D, five inputs | 7.3% lower | 5.8% lower |
+| Apple M6, five inputs | 5.5% lower | 5.4% lower |
+
+All paired RGB8 buffers matched exactly. The five supplemental RGBA8
+checks also matched, including lossless 4:4:4 and 10-bit PQ. On Zen 5,
+one four-worker mean moved from 45.39 to 46.26 ms and its paired 95%
+interval crossed zero.
+
+On the 12 MP original, native perf counters showed 10.2% fewer
+instructions and 8.9% fewer cycles. Callgrind counted 7.94 billion
+instructions before and 7.13 billion after. Cachegrind on the bundled
+example simulated 5.7% fewer branch misses. Heaptrack measured the same
+90.75 MB peak heap on eight decodes in each build. Nsight Systems and
+Nsight Compute found zero CUDA kernels on this workload. The SIMD128
+Wasm smoke executable grew by 1,573 bytes and decoded the same RGBA8
+checksum.
+
 ### Metadata consolidation (2026-10-12)
 
 The published-source comparison and reusable validation commands live in
