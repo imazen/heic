@@ -216,7 +216,6 @@ pub struct CabacDecoder<'a> {
     /// Bits needed before next byte read (negative means bits available)
     bits_needed: i32,
     /// Bin counter for debug tracing
-    bin_counter: u32,
     /// Count of synthetic zero-bytes fed after the real bitstream was exhausted.
     /// A conformant slice's `end_of_slice_segment_flag` terminates decoding
     /// before the data runs out (reference decoders only ever pad a few bytes
@@ -277,7 +276,6 @@ impl<'a> CabacDecoder<'a> {
             range: 510,
             value: 0,
             bits_needed: 8,
-            bin_counter: 0,
             overread_bytes: 0,
         };
 
@@ -329,25 +327,6 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Read a single bit from the bitstream (for regular context decoding)
-    fn read_bit(&mut self) -> Result<u32> {
-        self.value <<= 1;
-        self.bits_needed += 1;
-
-        if self.bits_needed >= 0 {
-            if self.byte_pos < self.data.len() {
-                self.bits_needed = -8;
-                self.value |= self.data[self.byte_pos] as u32;
-                self.byte_pos += 1;
-            } else {
-                self.bits_needed = -8;
-                self.overread_bytes = self.overread_bytes.saturating_add(1);
-            }
-        }
-
-        Ok(0) // Return value not used, just for error handling
-    }
-
     /// Decode a single bin using context model
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> Result<u8> {
         #[cfg(feature = "std")]
@@ -355,7 +334,6 @@ impl<'a> CabacDecoder<'a> {
         #[cfg(feature = "std")]
         let pre_mps = ctx.mps;
 
-        self.bin_counter += 1;
         let q_range_idx = (self.range >> 6) & 3;
         let lps_range = LPS_TABLE[ctx.state as usize][q_range_idx as usize] as u32;
 
@@ -409,7 +387,6 @@ impl<'a> CabacDecoder<'a> {
 
     /// Decode a bypass bin (equal probability) - libde265 compatible
     pub fn decode_bypass(&mut self) -> Result<u8> {
-        self.bin_counter += 1;
         self.value <<= 1;
         self.bits_needed += 1;
 
@@ -491,16 +468,31 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Renormalize the decoder state
+    /// Renormalize the range and reload at most one byte.
+    #[inline]
     fn renormalize(&mut self) -> Result<()> {
-        let mut iters = 0u32;
-        while self.range < 256 {
-            self.range <<= 1;
-            self.read_bit()?;
-            iters += 1;
-            if iters > 16 {
-                return Err(CabacError::RenormalizationDiverged);
+        if self.range >= 256 {
+            return Ok(());
+        }
+        if self.range == 0 {
+            return Err(CabacError::RenormalizationDiverged);
+        }
+
+        let shift = self.range.leading_zeros() - 23;
+        self.range <<= shift;
+        self.value <<= shift;
+
+        // An incomplete substream can begin with no bits available. Its first
+        // shift triggers a refill, just as in the single-bit loop.
+        self.bits_needed = self.bits_needed.min(-1) + shift as i32;
+        if self.bits_needed >= 0 {
+            if let Some(&byte) = self.data.get(self.byte_pos) {
+                self.value |= u32::from(byte) << self.bits_needed;
+                self.byte_pos += 1;
+            } else {
+                self.overread_bytes = self.overread_bytes.saturating_add(1);
             }
+            self.bits_needed -= 8;
         }
         Ok(())
     }
@@ -727,3 +719,51 @@ pub static INIT_VALUES_B: [u8; context::NUM_CONTEXTS] = [
     154, 154, 154, 154, 154, 154, 154, 154, // RES_SCALE_SIGN_FLAG (2)
     154, 154,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renormalize_matches_single_bit_refills() {
+        let data = [0xa6, 0x31, 0x75];
+        for range in 1..=510 {
+            for bits_needed in [-8, -7, -6, -5, -4, -3, -2, -1, 0, 8] {
+                for byte_pos in [2, 3] {
+                    let mut decoder = CabacDecoder::new(&data).unwrap();
+                    decoder.range = range;
+                    decoder.bits_needed = bits_needed;
+                    decoder.byte_pos = byte_pos;
+                    decoder.value = 0x3421;
+
+                    let mut expected_range = range;
+                    let mut expected_value = decoder.value;
+                    let mut expected_pos = byte_pos;
+                    let mut expected_bits = bits_needed;
+                    let mut expected_overread = 0;
+                    while expected_range < 256 {
+                        expected_range <<= 1;
+                        expected_value <<= 1;
+                        expected_bits += 1;
+                        if expected_bits >= 0 {
+                            if let Some(&byte) = data.get(expected_pos) {
+                                expected_value |= u32::from(byte);
+                                expected_pos += 1;
+                            } else {
+                                expected_overread += 1;
+                            }
+                            expected_bits = -8;
+                        }
+                    }
+
+                    decoder.renormalize().unwrap();
+                    assert_eq!(decoder.range, expected_range);
+                    assert_eq!(decoder.value, expected_value);
+                    assert_eq!(decoder.byte_pos, expected_pos);
+                    assert_eq!(decoder.bits_needed, expected_bits);
+                    assert_eq!(decoder.overread_bytes, expected_overread);
+                }
+            }
+        }
+    }
+}

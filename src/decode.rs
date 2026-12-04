@@ -17,6 +17,90 @@ use crate::{
     floor_f64, round_f64,
 };
 
+/// Write a large 4:2:0 frame's RGB8 rows in disjoint bands on the decode pool.
+#[cfg(all(feature = "parallel", feature = "backend-rust"))]
+pub(crate) fn to_rgb_parallel(frame: &crate::hevc::DecodedFrame) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
+
+    let width = frame.cropped_width();
+    let height = frame.cropped_height();
+    if frame.chroma_format != 1
+        || frame.matrix_coeffs == 0
+        || u64::from(width) * u64::from(height) < 1024 * 1024
+    {
+        return frame.to_rgb().map_err(crate::error::at_core);
+    }
+    let workers = rayon::current_num_threads();
+    if workers == 1 {
+        return frame.to_rgb().map_err(crate::error::at_core);
+    }
+
+    let len = usize::try_from(u64::from(width) * u64::from(height))
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| at!(HeicError::LimitExceeded("RGB8 output size overflows usize")))?;
+    let mut rgb =
+        bytemuck::allocation::try_zeroed_vec(len).map_err(|()| at!(HeicError::OutOfMemory))?;
+    let band_rows = (height as usize)
+        .div_ceil(workers)
+        .next_multiple_of(2)
+        .max(64)
+        .min(height as usize);
+    let band_bytes = band_rows * width as usize * 3;
+    let bottom = frame.crop_top + height;
+    rgb.par_chunks_mut(band_bytes)
+        .enumerate()
+        .for_each(|(index, rgb)| {
+            let top = frame.crop_top + (index * band_rows) as u32;
+            crate::hevc::color_convert::convert_420_to_rgb(
+                &frame.y_plane,
+                &frame.cb_plane,
+                &frame.cr_plane,
+                frame.y_stride(),
+                frame.c_stride(),
+                top,
+                bottom.min(top.saturating_add(band_rows as u32)),
+                frame.crop_left,
+                frame.crop_left + width,
+                u32::from(frame.bit_depth - 8),
+                frame.full_range,
+                frame.matrix_coeffs,
+                rgb,
+            );
+        });
+    Ok(rgb)
+}
+
+#[cfg(all(test, feature = "parallel", feature = "backend-rust"))]
+#[test]
+fn rgb_bands_match_single_pass_with_odd_crop() {
+    let mut frame = crate::hevc::DecodedFrame::with_params(1041, 1031, 10, 1).unwrap();
+    frame.crop_left = 1;
+    frame.crop_top = 1;
+    frame.crop_right = 5;
+    frame.crop_bottom = 4;
+    frame.matrix_coeffs = 1;
+    for (i, sample) in frame.y_plane.iter_mut().enumerate() {
+        *sample = 64 + ((i * 13) % 876) as u16;
+    }
+    for (i, (cb, cr)) in frame
+        .cb_plane
+        .iter_mut()
+        .zip(&mut frame.cr_plane)
+        .enumerate()
+    {
+        *cb = 64 + ((i * 7) % 896) as u16;
+        *cr = 64 + ((i * 11) % 896) as u16;
+    }
+    let expected = frame.to_rgb().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let actual = pool.install(|| to_rgb_parallel(&frame)).unwrap();
+    assert!(actual == expected, "parallel bands changed RGB8 samples");
+}
+
 /// Maximum derived-image (iden/grid/iovl) recursion depth.
 ///
 /// HEIF's derived-item graph is shallow in practice — primary→grid→tiles

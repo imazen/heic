@@ -1502,6 +1502,13 @@ impl<'a> DecodeRequest<'a> {
         }
 
         let data = match self.layout {
+            #[cfg(all(feature = "parallel", feature = "backend-rust"))]
+            PixelLayout::Rgb8
+                if self.max_threads.is_none()
+                    && self._config.backends().first() == Some(&Backend::Rust) =>
+            {
+                decode::to_rgb_parallel(&frame)?
+            }
             PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
             PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
             PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
