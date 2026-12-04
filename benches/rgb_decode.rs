@@ -1,10 +1,20 @@
 //! End-to-end RGB8 decode from in-memory HEIC bytes.
 use heic::heif::{ItemType, parse};
 use heic::{Backend, DecoderConfig, PixelLayout};
+use sha2::{Digest, Sha256};
 use zenbench::prelude::*;
 
 fn bench_rgb(suite: &mut Suite) {
     let inputs = std::env::var_os("HEIC_BENCH_INPUTS").expect("set HEIC_BENCH_INPUTS");
+    let requested_backend = std::env::var("HEIC_BENCH_BACKEND")
+        .ok()
+        .or_else(|| std::env::var_os("HEIC_BENCH_VAAPI").map(|_| String::from("vaapi")));
+    let native_backend = requested_backend.as_deref().map(|name| {
+        heic::recommended_backends()
+            .into_iter()
+            .find(|backend| backend.name() == name)
+            .expect("requested benchmark backend is not compiled for this target")
+    });
     for path in std::env::split_paths(&inputs) {
         let data = std::fs::read(&path).expect("read HEIC fixture");
         let decoder = DecoderConfig::new().with_backends(&[Backend::Rust]);
@@ -31,24 +41,29 @@ fn bench_rgb(suite: &mut Suite) {
             (parallel.width, parallel.height)
         );
         assert_eq!(serial.data, parallel.data);
-        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-        let native = if std::env::var_os("HEIC_BENCH_VAAPI").is_some() {
-            let native = DecoderConfig::new().with_backend(Backend::Vaapi);
+        let native = native_backend.map(|backend| {
+            let native = DecoderConfig::new().with_backend(backend);
             let hardware = native
                 .decode(&data, PixelLayout::Rgb8)
-                .expect("VA-API RGB8 decode");
+                .expect("native RGB8 decode");
             assert_eq!(
                 (serial.width, serial.height),
                 (hardware.width, hardware.height)
             );
-            assert!(
-                serial.data == hardware.data,
-                "VA-API differs from Rust RGB8"
+            if backend.name() == "vaapi" {
+                assert!(
+                    serial.data == hardware.data,
+                    "VA-API differs from Rust RGB8"
+                );
+            }
+            eprintln!(
+                "RGB8 {} {} {:02x?}",
+                backend.name(),
+                path.file_name().unwrap().to_string_lossy(),
+                &Sha256::digest(&hardware.data)[..]
             );
-            Some(native)
-        } else {
-            None
-        };
+            (backend.name(), native)
+        });
         let pixels = u64::from(serial.width) * u64::from(serial.height);
         let name = path.file_name().unwrap().to_string_lossy();
         eprintln!(
@@ -58,10 +73,9 @@ fn bench_rgb(suite: &mut Suite) {
         suite.compare(format!("rgb8/{name}"), move |g| {
             g.throughput(Throughput::Elements(pixels));
             let data: std::sync::Arc<[u8]> = data.into();
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            if let Some(native) = native {
+            if let Some((backend, native)) = native {
                 let data = data.clone();
-                g.bench("vaapi", move |b| {
+                g.bench(backend, move |b| {
                     let data = data.clone();
                     let native = native.clone();
                     b.with_input(|| ())

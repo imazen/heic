@@ -51,6 +51,10 @@ pub(crate) struct SliceInfo {
     pub slice_qp_delta: i8,
     pub slice_cb_qp_offset: i8,
     pub slice_cr_qp_offset: i8,
+    pub deblocking_filter_disabled: bool,
+    pub beta_offset_div2: i8,
+    pub tc_offset_div2: i8,
+    pub loop_filter_across_slices: bool,
 }
 
 /// Reasons [`parse_slice`] can fail. Returned as
@@ -176,12 +180,31 @@ pub(crate) fn parse_slice(
         (0, 0)
     };
 
-    // We've parsed enough for libva to find data_byte_offset; skip the
+    let mut deblocking_filter_disabled = pps.pps_deblocking_filter_disabled_flag;
+    let mut beta_offset_div2 = pps.pps_beta_offset_div2;
+    let mut tc_offset_div2 = pps.pps_tc_offset_div2;
+    if pps.deblocking_filter_override_enabled_flag && reader.bit()? {
+        deblocking_filter_disabled = reader.bit()?;
+        if !deblocking_filter_disabled {
+            beta_offset_div2 = reader.se()? as i8;
+            tc_offset_div2 = reader.se()? as i8;
+        }
+    }
+    if deblocking_filter_disabled {
+        beta_offset_div2 = 0;
+        tc_offset_div2 = 0;
+    }
+    let mut loop_filter_across_slices = pps.pps_loop_filter_across_slices_enabled_flag;
+    if loop_filter_across_slices
+        && (slice_sao_luma_flag || slice_sao_chroma_flag || !deblocking_filter_disabled)
+    {
+        loop_filter_across_slices = reader.bit()?;
+    }
+
+    // We've parsed the fields needed by libva; skip the
     // rest of the slice header until byte alignment.
     //
     // The remaining bits before byte_alignment are:
-    //   * deblocking_filter_*
-    //   * slice_loop_filter_across_slices_enabled_flag
     //   * num_entry_point_offsets / offset_len_minus1 / entry_point_offset
     //   * slice_segment_header_extension_*
     //   * byte_alignment trailing 1 + zeros
@@ -194,7 +217,7 @@ pub(crate) fn parse_slice(
     // observed in encoder output (libheif x265 / Apple) is that the
     // entropy data starts within ~16 bytes of the NAL header. Walk the
     // rest of the slice header bits to byte alignment.
-    skip_remaining_slice_header(&mut reader, sps, pps)?;
+    skip_remaining_slice_header(&mut reader, pps)?;
     reader.byte_align();
 
     // Position past the 2-byte NAL header + however many bytes the
@@ -212,6 +235,10 @@ pub(crate) fn parse_slice(
         slice_qp_delta,
         slice_cb_qp_offset,
         slice_cr_qp_offset,
+        deblocking_filter_disabled,
+        beta_offset_div2,
+        tc_offset_div2,
+        loop_filter_across_slices,
     })
 }
 
@@ -240,23 +267,8 @@ fn is_vcl(nal_type: u8) -> bool {
 /// the right offset.
 fn skip_remaining_slice_header(
     reader: &mut BitReader,
-    sps: &ParsedSps,
     pps: &ParsedPps,
 ) -> Result<(), SliceParseError> {
-    // deblocking_filter_override_enabled_flag → slice_deblocking_filter_override_flag
-    if pps.deblocking_filter_override_enabled_flag {
-        let override_flag = reader.bit()?;
-        if override_flag {
-            let _disabled = reader.bit()?;
-            let _ = reader.se()?;
-            let _ = reader.se()?;
-        }
-    }
-    // slice_loop_filter_across_slices_enabled_flag
-    // Present unless (slice_sao_luma == 0 && slice_sao_chroma == 0 && slice_deblocking_filter_disabled == 1)
-    // — for simplicity always assume it IS present (single-bit cost).
-    let _ = reader.bit()?;
-
     // entry_point_offsets only when tiles_enabled OR
     // entropy_coding_sync_enabled. For HEIC stills both are usually
     // false; if either is set we read num_entry_point_offsets.
@@ -278,8 +290,6 @@ fn skip_remaining_slice_header(
         }
     }
 
-    // slice_temporal_mvp_enabled_flag was for inter; skip handled implicitly above.
-    let _ = sps; // sps consumed for sao + chroma_format only.
     Ok(())
 }
 
@@ -358,6 +368,21 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpp_entry_points_follow_qp_when_pps_disables_cross_slice_filtering() {
+        let sps = ParsedSps::default();
+        let pps = ParsedPps {
+            entropy_coding_sync_enabled_flag: true,
+            ..ParsedPps::default()
+        };
+        // IDR, PPS 0, I slice, QP delta 0. One 8-bit entry point follows
+        // immediately, then byte_alignment and the first entropy byte.
+        let nal = [0x26, 0x01, 0xae, 0x84, 0x3f, 0x40, 0x80];
+        let slice = parse_slice(&nal, &sps, &pps).unwrap();
+        assert!(!slice.loop_filter_across_slices);
+        assert_eq!(slice.data_byte_offset, 6);
+    }
 
     /// `BitReader` round-trip: read individual bits matches the
     /// big-endian byte layout we expect from raw NAL bytes.

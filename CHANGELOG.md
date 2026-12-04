@@ -6,6 +6,11 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Decode compatible HEIC grid tiles in a shared native decoder session.
+  VA-API queues up to four independent tiles before readback, and D3D11VA
+  reuses its staging texture. VA-API now honors the slice loop-filter
+  fields for wavefront-coded images, including the bundled Apple HDR grid.
+
 - Restore Linux VA-API HEVC decode by retaining the render node, using the
   libva slice buffer types, and submitting scaling matrices in raster order.
   The hardware gate checks Main and Main10 output. HEIC grids honor the

@@ -1391,57 +1391,11 @@ fn decode_grid(
         .map(|&tid| container.get_item_data(tid))
         .collect::<core::result::Result<_, _>>()?;
 
-    // For HEVC grids, use the parallel decode path when available
-    let hevc_tile_config = first_tile.hevc_config.as_ref();
-
-    let mut decoder = crate::backend::TileDecoder::new(budget.backends);
-    #[cfg(feature = "parallel")]
-    if let Some(tile_config) = hevc_tile_config
-        && decoder.uses_rust()
-    {
-        // Parallel HEVC: decode tiles concurrently (respecting max_threads), then blit.
-        let all_tiles = decode_tiles_parallel(&tile_data_list, tile_config, max_threads, stop)?;
-
-        for (tile_idx, tile_frame) in all_tiles.iter().enumerate() {
-            if tile_idx == 0 {
-                output.full_range = tile_frame.full_range;
-                output.matrix_coeffs = tile_frame.matrix_coeffs;
-            }
-            blit_tile_to_grid(
-                &mut output,
-                tile_frame,
-                tile_idx,
-                cols,
-                tile_width,
-                tile_height,
-                output_width,
-                output_height,
-                chroma_format,
-            );
-        }
-        return Ok(output);
-    }
-
-    // Sequential: decode one tile, blit, drop — only 1 tile in memory at a time.
-    for (tile_idx, tile_data) in tile_data_list.iter().enumerate() {
-        check_stop(stop)?;
-        let tile_frame = if let Some(tile_config) = hevc_tile_config {
-            decoder.decode(tile_config, tile_data, tile_width, tile_height, stop)?
-        } else {
-            // Non-HEVC tiles: look up the tile item and dispatch
-            let tile_id = tile_ids[tile_idx];
-            let tile_item = container
-                .get_item(tile_id)
-                .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
-            decode_item(
-                container,
-                &tile_item,
-                budget.deeper(),
-                limits,
-                stop,
-                max_threads,
-            )?
-        };
+    let resident_bytes = (output.y_plane.len() as u64)
+        .saturating_add(output.cb_plane.len() as u64)
+        .saturating_add(output.cr_plane.len() as u64)
+        .saturating_mul(2);
+    let mut blit = |tile_idx, tile_frame: crate::hevc::DecodedFrame| {
         if tile_idx == 0 {
             output.full_range = tile_frame.full_range;
             output.matrix_coeffs = tile_frame.matrix_coeffs;
@@ -1457,7 +1411,52 @@ fn decode_grid(
             output_height,
             chroma_format,
         );
-        // tile_frame dropped here
+        Ok(())
+    };
+
+    if let Some(tile_config) = first_tile.hevc_config.as_ref() {
+        let mut decoder =
+            crate::backend::TileDecoder::new(budget.backends, tile_data_list.len() > 1);
+        #[cfg(feature = "parallel")]
+        if decoder.uses_rust() {
+            for (tile_idx, frame) in
+                decode_tiles_parallel(&tile_data_list, tile_config, max_threads, stop)?
+                    .into_iter()
+                    .enumerate()
+            {
+                blit(tile_idx, frame)?;
+            }
+            return Ok(output);
+        }
+
+        let scratch_budget = limits
+            .max_memory_bytes
+            .unwrap_or(u64::MAX)
+            .saturating_sub(resident_bytes);
+        decoder.for_each_tile(
+            tile_config,
+            &tile_data_list,
+            (tile_width, tile_height),
+            scratch_budget,
+            stop,
+            blit,
+        )?;
+    } else {
+        for (tile_idx, &tile_id) in tile_ids.iter().enumerate() {
+            check_stop(stop)?;
+            let tile_item = container
+                .get_item(tile_id)
+                .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
+            let frame = decode_item(
+                container,
+                &tile_item,
+                budget.deeper(),
+                limits,
+                stop,
+                max_threads,
+            )?;
+            blit(tile_idx, frame)?;
+        }
     }
 
     Ok(output)
@@ -1490,17 +1489,16 @@ fn blit_tile_to_grid(
     let src_y_start = tile.crop_top;
     let src_x_start = tile.crop_left;
 
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let copy_luma = copy_w as usize;
+    let src_y_stride = tile.y_stride();
+    let dst_y_stride = output.y_stride();
     for row in 0..copy_h {
-        let src_row = (src_y_start + row) as usize;
-        let dst_row = (dst_y + row) as usize;
-        for col in 0..copy_w {
-            let src_col = (src_x_start + col) as usize;
-            let dst_col = (dst_x + col) as usize;
-
-            let src_idx = src_row * tile.y_stride() + src_col;
-            let dst_idx = dst_row * output.y_stride() + dst_col;
-            output.y_plane[dst_idx] = tile.y_plane[src_idx];
-        }
+        let from = (src_y_start + row) as usize * src_y_stride + src_x_start as usize;
+        let to = (dst_y + row) as usize * dst_y_stride + dst_x as usize;
+        output.y_plane[to..to + copy_luma].copy_from_slice(&tile.y_plane[from..from + copy_luma]);
     }
 
     // Chroma: copy with subsampling
@@ -1522,18 +1520,18 @@ fn blit_tile_to_grid(
         let dst_c_stride = output.c_stride();
 
         for row in 0..c_copy_h {
-            let src_row = (c_src_y + row) as usize;
-            let dst_row = (c_dst_y + row) as usize;
-            for col in 0..c_copy_w {
-                let src_col = (c_src_x + col) as usize;
-                let dst_col = (c_dst_x + col) as usize;
-
-                let src_idx = src_row * src_c_stride + src_col;
-                let dst_idx = dst_row * dst_c_stride + dst_col;
-                if src_idx < tile.cb_plane.len() && dst_idx < output.cb_plane.len() {
-                    output.cb_plane[dst_idx] = tile.cb_plane[src_idx];
-                    output.cr_plane[dst_idx] = tile.cr_plane[src_idx];
-                }
+            let from = (c_src_y + row) as usize * src_c_stride + c_src_x as usize;
+            let to = (c_dst_y + row) as usize * dst_c_stride + c_dst_x as usize;
+            let samples = (c_copy_w as usize)
+                .min(tile.cb_plane.len().saturating_sub(from))
+                .min(output.cb_plane.len().saturating_sub(to))
+                .min(tile.cr_plane.len().saturating_sub(from))
+                .min(output.cr_plane.len().saturating_sub(to));
+            if samples != 0 {
+                output.cb_plane[to..to + samples]
+                    .copy_from_slice(&tile.cb_plane[from..from + samples]);
+                output.cr_plane[to..to + samples]
+                    .copy_from_slice(&tile.cr_plane[from..from + samples]);
             }
         }
     }
@@ -1673,7 +1671,7 @@ pub(crate) fn try_decode_grid_streaming(
 
     crate::progress::total(pulse, tile_data_list.len());
     // Stream tiles: decode, color-convert directly to output, drop
-    let mut decoder = crate::backend::TileDecoder::new(backends);
+    let mut decoder = crate::backend::TileDecoder::new(backends, tile_data_list.len() > 1);
     #[cfg(feature = "parallel")]
     if decoder.uses_rust() {
         let cols_usize = cols as usize;
@@ -1719,37 +1717,45 @@ pub(crate) fn try_decode_grid_streaming(
 
     #[cfg(not(feature = "parallel"))]
     let _ = max_threads;
-    for (tile_idx, tile_data) in tile_data_list.iter().enumerate() {
-        check_stop(stop)?;
-        let mut tile_frame =
-            decoder.decode(tile_config, tile_data, tile_width, tile_height, stop)?;
-        if let Some((fr, mc)) = color_override {
-            tile_frame.full_range = fr;
-            tile_frame.matrix_coeffs = mc;
-        }
-        let tile_col = tile_idx as u32 % cols;
-        let tile_row = tile_idx as u32 / cols;
-        let dst_x = tile_col * tile_width;
-        let dst_y = tile_row * tile_height;
-        let copy_w = tile_frame
-            .cropped_width()
-            .min(output_width.saturating_sub(dst_x));
-        let copy_h = tile_frame
-            .cropped_height()
-            .min(output_height.saturating_sub(dst_y));
-        convert_tile_to_output(
-            &tile_frame,
-            output,
-            layout,
-            dst_x,
-            dst_y,
-            copy_w,
-            copy_h,
-            output_width,
-        );
-        pulse.advance(1);
-        check_stop(stop)?;
-    }
+    let scratch_budget = limits
+        .max_memory_bytes
+        .unwrap_or(u64::MAX)
+        .saturating_sub(required as u64);
+    decoder.for_each_tile(
+        tile_config,
+        &tile_data_list,
+        (tile_width, tile_height),
+        scratch_budget,
+        stop,
+        |tile_idx, mut tile_frame| {
+            if let Some((fr, mc)) = color_override {
+                tile_frame.full_range = fr;
+                tile_frame.matrix_coeffs = mc;
+            }
+            let tile_col = tile_idx as u32 % cols;
+            let tile_row = tile_idx as u32 / cols;
+            let dst_x = tile_col * tile_width;
+            let dst_y = tile_row * tile_height;
+            let copy_w = tile_frame
+                .cropped_width()
+                .min(output_width.saturating_sub(dst_x));
+            let copy_h = tile_frame
+                .cropped_height()
+                .min(output_height.saturating_sub(dst_y));
+            convert_tile_to_output(
+                &tile_frame,
+                output,
+                layout,
+                dst_x,
+                dst_y,
+                copy_w,
+                copy_h,
+                output_width,
+            );
+            pulse.advance(1);
+            check_stop(stop)
+        },
+    )?;
 
     Ok(Some((output_width, output_height)))
 }
@@ -1870,7 +1876,7 @@ pub(crate) fn try_decode_grid_to_sink(
 
     let bpp = layout.bytes_per_pixel();
 
-    let mut decoder = crate::backend::TileDecoder::new(backends);
+    let mut decoder = crate::backend::TileDecoder::new(backends, tile_data_list.len() > 1);
     #[cfg(not(feature = "parallel"))]
     let _ = max_threads;
     crate::progress::total(pulse, output_height as usize);
@@ -1891,29 +1897,8 @@ pub(crate) fn try_decode_grid_to_sink(
         let min_bytes = output_width as usize * strip_h as usize * bpp;
         let strip_buf = sink.demand(y_offset, strip_h, min_bytes);
 
-        // Batch Rust tiles on Rayon and reuse the native session otherwise.
         let row_data = &tile_data_list[row_start..row_end];
-        #[cfg(feature = "parallel")]
-        let use_rust = decoder.uses_rust();
-        let mut decode_serial = || {
-            row_data
-                .iter()
-                .map(|tile_data| {
-                    decoder.decode(tile_config, tile_data, tile_width, tile_height, stop)
-                })
-                .collect::<Result<Vec<_>>>()
-        };
-        #[cfg(feature = "parallel")]
-        let row_tiles = if use_rust {
-            decode_tiles_parallel(row_data, tile_config, max_threads, stop)?
-        } else {
-            decode_serial()?
-        };
-        #[cfg(not(feature = "parallel"))]
-        let row_tiles = decode_serial()?;
-
-        // Color-convert each tile directly into the strip buffer
-        for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
+        let write_tile = |col: usize, mut tile_frame: crate::hevc::DecodedFrame| {
             if let Some((fr, mc)) = color_override {
                 tile_frame.full_range = fr;
                 tile_frame.matrix_coeffs = mc;
@@ -1935,7 +1920,33 @@ pub(crate) fn try_decode_grid_to_sink(
                 copy_h,
                 output_width,
             );
+            Ok(())
+        };
+        #[cfg(feature = "parallel")]
+        if decoder.uses_rust() {
+            let mut write_tile = write_tile;
+            for (col, frame) in decode_tiles_parallel(row_data, tile_config, max_threads, stop)?
+                .into_iter()
+                .enumerate()
+            {
+                write_tile(col, frame)?;
+            }
+            pulse.advance(u64::from(strip_h));
+            check_stop(stop)?;
+            continue;
         }
+        let scratch_budget = limits
+            .max_memory_bytes
+            .unwrap_or(u64::MAX)
+            .saturating_sub(min_bytes as u64);
+        decoder.for_each_tile(
+            tile_config,
+            row_data,
+            (tile_width, tile_height),
+            scratch_budget,
+            stop,
+            write_tile,
+        )?;
         pulse.advance(u64::from(strip_h));
         check_stop(stop)?;
     }

@@ -2,12 +2,8 @@
 //! `ID3D11VideoDecoder` + `ID3D11VideoContext` + output texture + view
 //! for one stream's dimensions and bit-depth.
 //!
-//! This module is the *plumbing* between the probe (which proves the
-//! GPU supports HEVC) and the actual per-frame decode (which lands in
-//! a follow-up commit). It owns the lifetime of the GPU-side decoder
-//! resources so subsequent decodes of identical-dimension tiles can
-//! reuse them — building a new decoder per tile is expensive on
-//! every driver tested.
+//! The session owns the GPU decoder resources across independent
+//! tiles of the same coded size and depth.
 //!
 //! # Pipeline outline (per
 //! `media/gpu/windows/d3d11_h265_accelerator.cc::CreateAcceleratedVideoDecoder`)
@@ -33,7 +29,7 @@
 //!   GetDecoderBuffer(SLICE_CONTROL) → memcpy DxvaSliceHevcShort → ReleaseDecoderBuffer
 //!   SubmitDecoderBuffers([3 desc structs])
 //!   DecoderEndFrame(decoder)
-//!   // staging texture readback in a follow-up commit
+//!   CopyResource to the staging texture and map for readback
 //!
 //! All `unsafe` blocks carry `SAFETY:` comments.
 
@@ -276,12 +272,35 @@ impl DecoderSession {
         crop_x: u32,
         crop_y: u32,
     ) -> Result<crate::dxva_read::OutputPlanes, BackendError> {
-        crate::dxva_read::read_decoded_planes(
+        self.read_with(
+            &self.create_readback()?,
+            visible_w,
+            visible_h,
+            crop_x,
+            crop_y,
+        )
+    }
+
+    pub(crate) fn create_readback(&self) -> Result<crate::dxva_read::Readback, BackendError> {
+        crate::dxva_read::Readback::new(
             &self.device,
-            // Reuse the immediate context cast back to ID3D11DeviceContext —
-            // ID3D11VideoContext shares the same vtable upcast.
             &self.video_context,
             &self.output_texture,
+            self.output_format,
+            self.width,
+            self.height,
+        )
+    }
+
+    pub(crate) fn read_with(
+        &self,
+        readback: &crate::dxva_read::Readback,
+        visible_w: u32,
+        visible_h: u32,
+        crop_x: u32,
+        crop_y: u32,
+    ) -> Result<crate::dxva_read::OutputPlanes, BackendError> {
+        readback.read(
             self.output_format,
             self.width,
             self.height,

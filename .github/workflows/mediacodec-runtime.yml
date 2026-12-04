@@ -1,16 +1,8 @@
 name: MediaCodec runtime decode
 
-# Runtime gate for heic-backend-mediacodec: EXECUTES the unsafe AMediaCodec FFI
-# on an Android emulator (the c2.android.hevc.decoder software codec ships in
-# every system image) — not just cross-compile. Hosted + KVM-accelerated, no
-# device farm, no extra cost. Uses examples/backend_decode (force-single
-# backend, no pure-Rust fallback) so a MediaCodec failure is a hard error.
-#
-# FIRST-RUN NOTE: the emulator + adb plumbing below is the standard
-# reactivecircus/android-emulator-runner pattern but cannot be validated
-# locally (the emulator only exists in CI). Treat the first CI run as the
-# validation and iterate the build / adb push / exec lines if the ABI path or
-# boot behaviour differs.
+# Exercise the Android NDK decoder on a KVM-accelerated emulator. Force
+# MediaCodec for both a single picture and a grid, and compare the grid's
+# pixels with an independent Rust decode.
 
 on:
   push:
@@ -78,18 +70,11 @@ jobs:
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -accel on
           disable-animations: true
-          # IMPORTANT: this action runs the `script` LINE-BY-LINE, each as a
-          # separate `sh -c` — so shell variables do NOT persist across lines
-          # (a `BIN=...` line is lost, and the next line sees an empty `$BIN`),
-          # and multi-line `if`/`case` blocks break. So the whole thing must be
-          # ONE command: a `>-`-folded single line chained with `&&` (no shared
-          # variables, fail-fast). Requires the MediaCodec backend to decode
-          # (no rust fallback).
           script: >-
             adb wait-for-device &&
             adb push target/x86_64-linux-android/release/examples/backend_decode /data/local/tmp/bd &&
             adb shell chmod 755 /data/local/tmp/bd &&
             adb push testdata/libheif-examples/example.heic /data/local/tmp/ex.heic &&
-            OUT="$(adb shell '/data/local/tmp/bd /data/local/tmp/ex.heic mediacodec' | tr -d '\r')" &&
-            echo "device output: $OUT" &&
-            { echo "$OUT" | grep -q '^OK mediacodec ' || { echo "::error::MediaCodec runtime decode failed: $OUT"; exit 1; }; }
+            adb push testdata/apple-hdr/hdr-sample.heic /data/local/tmp/grid.heic &&
+            adb shell '/data/local/tmp/bd /data/local/tmp/ex.heic mediacodec &&
+            /data/local/tmp/bd /data/local/tmp/grid.heic mediacodec --match-rust'

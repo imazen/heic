@@ -35,6 +35,7 @@
 //! - Recoverable errors (`Unavailable`, `Decode`) fall through to the next
 //!   entry; terminal errors (`LimitsExceeded`, `Cancelled`) propagate.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -197,7 +198,8 @@ impl Backend {
     /// AMediaCodec) trade off setup cost across decode invocations on
     /// the same `&mut self`, so callers that decode many tiles should
     /// cache the result rather than re-instantiating per tile.
-    pub(crate) fn instance(self) -> Box<dyn HevcBackend> {
+    fn instance(self, multi_tile: bool) -> Box<dyn HevcBackend> {
+        let _ = multi_tile;
         match self {
             #[cfg(feature = "backend-rust")]
             Self::Rust => Box::new(RustBackend),
@@ -216,11 +218,26 @@ impl Backend {
             ))]
             Self::VideoToolbox => Box::new(heic_backend_videotoolbox::VideoToolboxBackend::new()),
             #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
-            Self::MediaCodec => Box::new(heic_backend_mediacodec::MediaCodecBackend::new()),
+            Self::MediaCodec => Box::new(if multi_tile {
+                heic_backend_mediacodec::MediaCodecBackend::for_grid()
+            } else {
+                heic_backend_mediacodec::MediaCodecBackend::new()
+            }),
             #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
             Self::Vaapi => Box::new(heic_backend_vaapi::VaApiBackend::new()),
             #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
             Self::D3d11va => Box::new(heic_backend_d3d11va::D3d11VaBackend::new()),
+        }
+    }
+
+    fn needs_availability_probe(self) -> bool {
+        match self {
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            Self::Vaapi => false,
+            #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+            Self::D3d11va => false,
+            #[allow(unreachable_patterns)]
+            _ => true,
         }
     }
 }
@@ -281,20 +298,30 @@ pub(crate) fn decode_one_tile(
     height: u32,
     stop: &dyn Stop,
 ) -> Result<DecodedFrame> {
-    TileDecoder::new(backends).decode(config, image_data, width, height, stop)
+    TileDecoder::new(backends, false).decode(config, image_data, width, height, stop)
 }
 
 /// Retain native decode sessions across the tiles of one grid.
 pub(crate) struct TileDecoder<'a> {
     backends: &'a [Backend],
     instances: Vec<Option<Box<dyn HevcBackend>>>,
+    multi_tile: bool,
+    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+    vaapi_batches: Option<heic_backend_vaapi::VaApiBackend>,
+    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+    vaapi_batch_rejected: bool,
 }
 
 impl<'a> TileDecoder<'a> {
-    pub(crate) fn new(backends: &'a [Backend]) -> Self {
+    pub(crate) fn new(backends: &'a [Backend], multi_tile: bool) -> Self {
         Self {
             backends,
             instances: Vec::new(),
+            multi_tile,
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            vaapi_batches: None,
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            vaapi_batch_rejected: false,
         }
     }
 
@@ -308,6 +335,79 @@ impl<'a> TileDecoder<'a> {
         {
             false
         }
+    }
+
+    /// Decode grid tiles in raster order with bounded hardware readback.
+    pub(crate) fn for_each_tile(
+        &mut self,
+        config: &HevcDecoderConfig,
+        tiles: &[Cow<'_, [u8]>],
+        (width, height): (u32, u32),
+        scratch_budget: u64,
+        stop: &dyn Stop,
+        mut consume: impl FnMut(usize, DecodedFrame) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        let mut next = 0;
+        #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
+        let next = 0;
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        if self.backends.first() == Some(&Backend::Vaapi)
+            && !self.vaapi_batch_rejected
+            && tiles.len() > 1
+        {
+            use heic_backend_vaapi::VaApiBackend;
+
+            let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
+            let metadata = extract_sps_metadata(config);
+            let params = native_tile_params(config, &nal_refs, &metadata, width, height);
+            // Reserve headroom for both mapped surfaces and host planes.
+            let surface_bytes = u64::from(params.coded_width)
+                .div_ceil(64)
+                .saturating_mul(u64::from(params.coded_height).div_ceil(64))
+                .saturating_mul(64 * 64 * 16);
+            let batch_size = scratch_budget
+                .checked_div(surface_bytes)
+                .unwrap_or(0)
+                .min(VaApiBackend::MAX_TILE_BATCH as u64) as usize;
+            if batch_size > 1 {
+                let backend = self.vaapi_batches.get_or_insert_with(VaApiBackend::new);
+                let mut payloads = [&[][..]; VaApiBackend::MAX_TILE_BATCH];
+                for tiles in tiles.chunks(batch_size) {
+                    for (payload, tile) in payloads.iter_mut().zip(tiles) {
+                        *payload = tile.as_ref();
+                    }
+                    match backend.decode_tiles(&params, &payloads[..tiles.len()], stop) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                consume(next, frame)?;
+                                next += 1;
+                            }
+                        }
+                        Err(BackendError::Cancelled) => {
+                            crate::error::check_stop(stop)?;
+                            return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                        }
+                        Err(BackendError::LimitsExceeded(message)) => {
+                            return Err(at!(HeicError::LimitExceeded(message)));
+                        }
+                        Err(_) => {
+                            // Retry the unconsumed tiles through the usual allowlist.
+                            self.vaapi_batches = None;
+                            self.vaapi_batch_rejected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = scratch_budget;
+        for (index, tile) in tiles.iter().enumerate().skip(next) {
+            crate::error::check_stop(stop)?;
+            let frame = self.decode(config, tile, width, height, stop)?;
+            consume(index, frame)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn decode(
@@ -336,41 +436,9 @@ impl<'a> TileDecoder<'a> {
                 .at();
         }
 
-        // Slow path: build the HvccParams view once and walk the allowlist.
-        // Parse the first SPS NAL we find to extract VUI color metadata +
-        // bitstream-coded dimensions + conformance-window crop offsets.
-        // Without coded dims / crop, native backends produce visibly
-        // wrong output for files whose SPS encodes a larger frame than the
-        // HEIF `ispe` visible region (the `example.heic` case: ispe
-        // 1280×854, SPS pic_height 858 with crop_top=4).
         let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
         let sps_meta = extract_sps_metadata(config);
-        // Default `coded_*` to the visible size when there's no SPS info —
-        // backends that don't know any better will produce output at the
-        // visible size (which is correct for already-cropped bitstreams).
-        let coded_width = sps_meta.coded_width.max(width);
-        let coded_height = sps_meta.coded_height.max(height);
-        let params = HvccParams {
-            width,
-            height,
-            coded_width,
-            coded_height,
-            crop_left: sps_meta.crop_left,
-            crop_right: sps_meta.crop_right,
-            crop_top: sps_meta.crop_top,
-            crop_bottom: sps_meta.crop_bottom,
-            nal_units: &nal_refs,
-            length_size: config.length_size_minus_one + 1,
-            bit_depth_luma: config.bit_depth_luma_minus8 + 8,
-            bit_depth_chroma: config.bit_depth_chroma_minus8 + 8,
-            chroma_format_idc: config.chroma_format,
-            full_range: sps_meta.full_range,
-            matrix_coeffs: sps_meta.matrix_coeffs,
-            color_primaries: sps_meta.color_primaries,
-            transfer_characteristics: sps_meta.transfer_characteristics,
-            sps: sps_meta.parsed.as_ref(),
-            pps: sps_meta.parsed_pps.as_ref(),
-        };
+        let params = native_tile_params(config, &nal_refs, &sps_meta, width, height);
 
         let mut last_err: Option<String> = None;
         // Set only when a backend was available and its `decode_hevc` call
@@ -395,20 +463,9 @@ impl<'a> TileDecoder<'a> {
                     .map_err(crate::error::hevc_at)
                     .at();
             }
-            // VA-API opens the requested profile during its first decode
-            // and accepts successive independent pictures in that session.
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            let reuse_session = b == Backend::Vaapi;
-            #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
-            let reuse_session = false;
-            let mut fresh_instance = None;
-            let instance = if reuse_session {
-                instance
-            } else {
-                &mut fresh_instance
-            };
-            let inst = instance.get_or_insert_with(|| b.instance());
-            if !reuse_session && !inst.is_available() {
+            let should_probe = instance.is_none() && b.needs_availability_probe();
+            let inst = instance.get_or_insert_with(|| b.instance(self.multi_tile));
+            if should_probe && !inst.is_available() {
                 *instance = None;
                 last_err = Some(truncate_backend_msg(&format!(
                     "{}: backend reported unavailable",
@@ -451,6 +508,41 @@ impl<'a> TileDecoder<'a> {
             detail: last_err.unwrap_or_else(|| "no backends were available".into()),
             rejected_bitstream,
         }))
+    }
+}
+
+fn native_tile_params<'a>(
+    config: &HevcDecoderConfig,
+    nal_refs: &'a [&'a [u8]],
+    sps_meta: &'a SpsMetadata,
+    width: u32,
+    height: u32,
+) -> HvccParams<'a> {
+    // Default `coded_*` to the visible size when there's no SPS info —
+    // backends that don't know any better will produce output at the
+    // visible size (which is correct for already-cropped bitstreams).
+    let coded_width = sps_meta.coded_width.max(width);
+    let coded_height = sps_meta.coded_height.max(height);
+    HvccParams {
+        width,
+        height,
+        coded_width,
+        coded_height,
+        crop_left: sps_meta.crop_left,
+        crop_right: sps_meta.crop_right,
+        crop_top: sps_meta.crop_top,
+        crop_bottom: sps_meta.crop_bottom,
+        nal_units: nal_refs,
+        length_size: config.length_size_minus_one + 1,
+        bit_depth_luma: config.bit_depth_luma_minus8 + 8,
+        bit_depth_chroma: config.bit_depth_chroma_minus8 + 8,
+        chroma_format_idc: config.chroma_format,
+        full_range: sps_meta.full_range,
+        matrix_coeffs: sps_meta.matrix_coeffs,
+        color_primaries: sps_meta.color_primaries,
+        transfer_characteristics: sps_meta.transfer_characteristics,
+        sps: sps_meta.parsed.as_ref(),
+        pps: sps_meta.parsed_pps.as_ref(),
     }
 }
 

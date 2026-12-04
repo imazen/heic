@@ -111,6 +111,8 @@ struct Cached {
     bit_depth: u8,
     session: CFRetained<VTDecompressionSession>,
     format_desc: CFRetained<CMFormatDescription>,
+    length_size: u8,
+    parameter_sets: Vec<Vec<u8>>,
 }
 
 // SAFETY: see VideoToolboxBackend's unsafe impl Send — CF types here are
@@ -124,22 +126,30 @@ impl Inner {
         &mut self,
         config: &HvccParams<'_>,
         image_data: &[u8],
-        _stop: &dyn enough::Stop,
+        stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
-        let width = config.width;
-        let height = config.height;
-        let bit_depth = config.bit_depth_luma;
-
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|c| c.width != width || c.height != height || c.bit_depth != bit_depth)
-        {
+        if stop.should_stop() {
+            return Err(BackendError::Cancelled);
+        }
+        if self.cached.as_ref().is_none_or(|cached| {
+            cached.width != config.width
+                || cached.height != config.height
+                || cached.bit_depth != config.bit_depth_luma
+                || cached.length_size != config.length_size
+                || !cached
+                    .parameter_sets
+                    .iter()
+                    .map(Vec::as_slice)
+                    .eq(config.nal_units.iter().copied())
+        }) {
             self.cached = Some(build_cached(config)?);
         }
         let cached = self.cached.as_ref().expect("cached set above");
-
-        decode_one_frame(cached, config, image_data)
+        let result = decode_one_frame(cached, config, image_data);
+        if result.is_err() {
+            self.cached = None;
+        }
+        result
     }
 }
 
@@ -164,6 +174,8 @@ fn build_cached(config: &HvccParams<'_>) -> Result<Cached, BackendError> {
         bit_depth: config.bit_depth_luma,
         session,
         format_desc,
+        length_size: config.length_size,
+        parameter_sets: config.nal_units.iter().map(|nal| nal.to_vec()).collect(),
     })
 }
 

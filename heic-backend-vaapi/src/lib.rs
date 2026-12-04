@@ -72,6 +72,68 @@ impl VaApiBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Maximum number of independent tiles submitted in one batch.
+    pub const MAX_TILE_BATCH: usize = 4;
+
+    /// Decode a group of independent HEVC tiles with identical parameters.
+    ///
+    /// Output follows input order. The batch must fit within
+    /// [`Self::MAX_TILE_BATCH`]. An error discards this session.
+    pub fn decode_tiles(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: &[&[u8]],
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<DecodedFrame>, BackendError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tiles.len() > Self::MAX_TILE_BATCH {
+            return Err(BackendError::Decode(
+                "VA-API tile batch exceeds its surface pool".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let session = self.session(config, tiles.len())?;
+            let result = decode::decode_tiles(session, config, tiles, stop);
+            if result.is_err() {
+                self.cached = None;
+            }
+            result
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (config, stop);
+            Err(BackendError::Unavailable(
+                "heic-backend-vaapi: not compiled for this target",
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn session(
+        &mut self,
+        config: &HvccParams<'_>,
+        surfaces: usize,
+    ) -> Result<&decode::Session, BackendError> {
+        let sps = config.sps.ok_or_else(|| {
+            BackendError::Decode("HvccParams.sps missing — parent parser didn't populate".into())
+        })?;
+        let coded_w = sps.pic_width_in_luma_samples;
+        let coded_h = sps.pic_height_in_luma_samples;
+        let bit_depth = config.bit_depth_luma;
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|s| !s.matches(coded_w, coded_h, bit_depth, surfaces))
+        {
+            self.cached = None;
+            self.cached = Some(decode::Session::new(coded_w, coded_h, bit_depth, surfaces)?);
+        }
+        Ok(self.cached.as_ref().expect("cached set above"))
+    }
 }
 
 impl HevcBackend for VaApiBackend {
@@ -100,32 +162,20 @@ impl HevcBackend for VaApiBackend {
         &mut self,
         config: &HvccParams<'_>,
         image_data: &[u8],
-        _stop: &dyn enough::Stop,
+        stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
         #[cfg(target_os = "linux")]
         {
-            let sps = config.sps.ok_or_else(|| {
-                BackendError::Decode(
-                    "HvccParams.sps missing — parent parser didn't populate".into(),
-                )
-            })?;
-            let coded_w = sps.pic_width_in_luma_samples;
-            let coded_h = sps.pic_height_in_luma_samples;
-            let bit_depth = config.bit_depth_luma;
-
-            if self
-                .cached
-                .as_ref()
-                .is_none_or(|s| !s.matches(coded_w, coded_h, bit_depth))
-            {
-                self.cached = Some(decode::Session::new(coded_w, coded_h, bit_depth)?);
+            let session = self.session(config, 1)?;
+            let result = decode::decode_one_frame(session, config, image_data, stop);
+            if result.is_err() {
+                self.cached = None;
             }
-            let session = self.cached.as_ref().expect("cached set above");
-            decode::decode_one_frame(session, config, image_data)
+            result
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (config, image_data);
+            let _ = (config, image_data, stop);
             Err(BackendError::Unavailable(
                 "heic-backend-vaapi: not compiled for this target",
             ))

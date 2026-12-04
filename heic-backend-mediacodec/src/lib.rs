@@ -27,9 +27,8 @@ use heic_core::{BackendError, DecodedFrame, HevcBackend, HvccParams};
 
 /// Android MediaCodec HEVC decoder backend.
 ///
-/// Constructed via [`Self::new`]. Caches the `AMediaCodec` instance + the
-/// configured `AMediaFormat` across decode calls and reuses them when
-/// subsequent decodes have matching dimensions / bit-depth.
+/// Caches the codec and reported output layout across pictures with
+/// matching coded dimensions, bit depth, and parameter sets.
 #[derive(Default)]
 pub struct MediaCodecBackend {
     #[cfg(target_os = "android")]
@@ -48,6 +47,19 @@ impl MediaCodecBackend {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a backend for a sequence of independent HEIC grid tiles.
+    ///
+    /// It keeps the codec running when it can output each tile as it
+    /// arrives, and retries with an explicit end-of-stream for codecs
+    /// that buffer output.
+    #[must_use]
+    pub fn for_grid() -> Self {
+        Self {
+            #[cfg(target_os = "android")]
+            inner: imp::Inner::for_grid(),
+        }
     }
 }
 

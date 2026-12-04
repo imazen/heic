@@ -357,9 +357,11 @@ to your own picture. The 48-tile photo is
 HEIC_BENCH_INPUTS=testdata/libheif-examples/example.heic:testdata/features/grid.heic \
 RAYON_NUM_THREADS=4 cargo bench --features backend-rust,parallel --bench rgb_decode
 ```
-On Linux with a HEVC-capable VA-API device, add `backend-vaapi` and
-set `HEIC_BENCH_VAAPI=1` to include hardware decode. The benchmark
-checks dimensions and exact RGB8 pixels before timing.
+To include a native backend, enable its Cargo feature and set
+`HEIC_BENCH_BACKEND` to `vaapi`, `d3d11va`, `mediafoundation`,
+`videotoolbox`, or `mediacodec`. The benchmark checks dimensions and
+records the RGB8 digest before timing. It also requires exact RGB8 parity
+with Rust for VA-API. `HEIC_BENCH_VAAPI=1` remains accepted.
 
 <!-- crates.io:skip-end -->
 
