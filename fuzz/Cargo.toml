@@ -19,7 +19,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-zencodec = ">=0.3.0, <0.5.0"
+zencodec = ">=0.2.0, <0.4.0"
 
 [dependencies.heic]
 path = ".."
@@ -82,9 +82,9 @@ bench = false
 # zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "ee9264a261ba13bb26d8d17199ed01c45f10b80d" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "7ad382093408c9d5f137cd4f61cc780d0a2f4500" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
 
 [[bin]]
 name = "fuzz_inventory"
