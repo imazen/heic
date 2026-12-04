@@ -171,6 +171,13 @@ impl HeicDecoderConfig {
         &self.inner
     }
 
+    /// Set the ordered allowlist of HEVC backends for decode and streaming.
+    #[must_use]
+    pub fn with_backends(mut self, backends: &[crate::Backend]) -> Self {
+        self.inner = self.inner.with_backends(backends);
+        self
+    }
+
     /// Enable or disable gain map extraction.
     #[must_use]
     pub fn with_extract_gain_map(mut self, extract: bool) -> Self {
@@ -1057,6 +1064,7 @@ impl HeicDecoder<'_> {
             })?;
 
             progress.run(|pulse| {
+                let backends = self.config.inner.backends();
                 let fallback_info = crate::ImageInfo {
                     width,
                     height,
@@ -1112,7 +1120,8 @@ impl HeicDecoder<'_> {
                 buf.assume_claims(facts);
                 let buf = buf.with_origin(origin).with_hdr(hdr_metadata(&info));
                 let (buf, info) = if let Some((gain_info, target)) = reconstruction {
-                    reconstruct_hdr_base(buf, info, data, gain_info, target, preferred, pulse)?
+                    let gain = crate::decode::decode_gain_map_observed(data, backends, pulse)?;
+                    reconstruct_hdr_base(buf, info, gain, gain_info, target, preferred, pulse)?
                 } else {
                     (buf, info)
                 };
@@ -1144,11 +1153,8 @@ impl HeicDecoder<'_> {
                     // (ReconstructHdr consumed the gain map above — `reconstructing`
                     // and `surface_components` are never both true.)
                     if (self.extract_gain_map || surface_components) && pi.has_gain_map {
-                        let gain_map = crate::decode::decode_gain_map_observed(
-                            data,
-                            &[crate::Backend::Rust],
-                            pulse,
-                        )?;
+                        let gain_map =
+                            crate::decode::decode_gain_map_observed(data, backends, pulse)?;
                         if surface_components {
                             let c = container
                                 .as_ref()
@@ -1195,7 +1201,7 @@ impl HeicDecoder<'_> {
                         && let Some(depth_map) = crate::decode::optional_unless_stopped(
                             crate::decode::decode_depth_with_options(
                                 data,
-                                &[crate::Backend::Rust],
+                                backends,
                                 self.limits
                                     .as_ref()
                                     .unwrap_or(&crate::decode::DEFAULT_LIMITS),
@@ -1221,6 +1227,7 @@ impl HeicDecoder<'_> {
 struct GridState {
     tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     tile_config: crate::heif::HevcDecoderConfig,
+    backends: alloc::vec::Vec<crate::Backend>,
     rows: u32,
     cols: u32,
     tile_width: u32,
@@ -1275,6 +1282,7 @@ impl HeicStreamDecoder {
                 &container,
                 &decoder.preferred,
                 decoder.limits.as_ref(),
+                decoder.config.inner.backends(),
                 stop_ref,
             )? {
                 let info = apply_policy(
@@ -1327,6 +1335,7 @@ impl HeicStreamDecoder {
         container: &crate::heif::HeifContainer<'_>,
         preferred: &[PixelFormat],
         limits: Option<&crate::Limits>,
+        backends: &[crate::Backend],
         stop: &dyn enough::Stop,
     ) -> Result<Option<GridState>, At<HeicError>> {
         use crate::heif::{ColorInfo, FourCC, ItemType};
@@ -1441,6 +1450,7 @@ impl HeicStreamDecoder {
         Ok(Some(GridState {
             tile_data,
             tile_config,
+            backends: backends.to_vec(),
             rows,
             cols,
             tile_width,
@@ -1497,13 +1507,14 @@ impl HeicStreamDecoder {
             if tile_idx >= grid.tile_data.len() {
                 break;
             }
-            let mut tile_frame = crate::hevc::decode_with_config_stop(
+            let mut tile_frame = crate::backend::decode_one_tile(
+                &grid.backends,
                 &grid.tile_config,
                 &grid.tile_data[tile_idx],
+                grid.tile_width,
+                grid.tile_height,
                 pulse,
-            )
-            .map_err(crate::error::hevc_at)
-            .at()?;
+            )?;
 
             if let Some((fr, mc)) = grid.color_override {
                 tile_frame.full_range = fr;
@@ -2164,7 +2175,7 @@ fn validate_gain_registration(w: u32, h: u32, mw: u32, mh: u32) -> Result<(), At
 fn reconstruct_hdr_base(
     base: PixelBuf,
     mut info: ImageInfo,
-    data: &[u8],
+    gain: crate::HdrGainMap,
     gain_info: GainMapInfo,
     target: Option<f32>,
     preferred: &[PixelFormat],
@@ -2174,7 +2185,6 @@ fn reconstruct_hdr_base(
     use zenpixels::{ColorSpace, DiffuseWhite, Primaries, Transfer};
     use zenpixels_convert::gainmap::{GainMapApplyConfig, apply_gain_map_with};
 
-    let gain = crate::decode::decode_gain_map_observed(data, &[crate::Backend::Rust], pulse)?;
     validate_gain_registration(base.width(), base.height(), gain.width, gain.height)?;
     let wants_f16 = preferred
         .iter()
@@ -2375,6 +2385,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn grid_pull_stream_respects_backend_selection() {
+        use zencodec::decode::DecoderConfig as _;
+
+        let mut data = *include_bytes!("../testdata/features/nokia_grid3x2.heic");
+        // Make the existing six-tile derived image the primary item.
+        assert_eq!(&data[73..83], b"pitm\0\0\0\0\x03\xea");
+        data[81..83].copy_from_slice(&1021u16.to_be_bytes());
+        let mut stream = HeicDecoderConfig::new()
+            .with_backends(&[])
+            .job()
+            .streaming_decoder_inner(Cow::Borrowed(&data), &[PixelFormat::RGB8_SRGB])
+            .unwrap();
+        assert!(
+            stream.grid.is_some(),
+            "exercise the tile-row streaming path"
+        );
+        let err = stream.next_batch_inner().unwrap_err();
+        assert!(matches!(err.error(), HeicError::NoBackendSelected));
+    }
 
     /// ISO 21496-1 tmap payload is the authoritative params source and
     /// round-trips through `gain_map_params_from`.

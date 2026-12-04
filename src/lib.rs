@@ -144,9 +144,6 @@ compile_error!(
      of: `backend-rust` (any target), `backend-mediafoundation` (windows), \
      `backend-videotoolbox` (apple), `backend-mediacodec` (android), \
      `backend-vaapi` (linux), `backend-d3d11va` (windows). \
-     Native backends are wired but not yet plumbed through the decode \
-     dispatcher — they ship as opt-in subcrates and fall through to \
-     `backend-rust` at decode time until the next PR. \
      Example: `cargo add heic --features backend-rust`."
 );
 
@@ -983,15 +980,8 @@ pub struct HdrGainMap {
 pub struct DecoderConfig {
     /// Ordered allowlist of HEVC backends to try for each decode.
     ///
-    /// Empty by default — `DecoderConfig::new()` populates the list with
-    /// [`recommended_backends`] so the most common case (`config.decode(...)`)
-    /// just works. Override with [`Self::with_backends`] or
-    /// [`Self::with_backend`].
-    ///
-    /// See the [`backend`](crate::backend) module for fallthrough semantics.
-    /// As of PR2 the dispatcher is not yet plumbed through the internal
-    /// decode pipeline (still always uses `backend-rust`); subsequent PRs
-    /// land that wiring as the native backends arrive.
+    /// Defaults to [`recommended_backends`]. Override with
+    /// [`Self::with_backends`] or [`Self::with_backend`].
     backends: Vec<Backend>,
 }
 
