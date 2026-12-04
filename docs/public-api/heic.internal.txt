@@ -12,7 +12,7 @@
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        30
 #   pub consts/statics                         48
-#   free functions                             10
+#   free functions                             12
 #   inherent methods                           94
 #   struct fields                             206
 #   enum variants                              30
@@ -21,11 +21,11 @@
 #   auto-trait-complete types                  28
 #
 # per-module pub lines:
-#   (root)                           11
+#   (root)                           13
 #   heif                            239
 #   hevc                            172
 
-## items (421 lines)
+## items (422 lines)
 
 #[non_exhaustive] pub enum heif::ItemType
 pub const heif::FourCC::AUXC: Self
@@ -84,6 +84,8 @@ pub fn Backend::assert_fields_are_eq(&self)
 pub fn DepthRepresentationType::assert_fields_are_eq(&self)
 pub fn GainMapOrigin::assert_fields_are_eq(&self)
 pub fn PixelLayout::assert_fields_are_eq(&self)
+pub fn cabac_bin_trace(u32)
+pub fn enable_deblock_trace() [also: hevc]
 pub fn heif::AuxiliaryTypeProperty::clone(&self) -> heif::AuxiliaryTypeProperty
 pub fn heif::AuxiliaryTypeProperty::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn heif::Av1DecoderConfig::bit_depth(&self) -> u8
@@ -148,7 +150,6 @@ pub fn hevc::VideoDecoder::new(usize) -> Self
 pub fn hevc::decode(&[u8]) -> hevc::Result<heic_core::frame::DecodedFrame>
 pub fn hevc::decode_with_config(&heif::HevcDecoderConfig, &[u8]) -> hevc::Result<heic_core::frame::DecodedFrame>
 pub fn hevc::decode_with_config_stop(&heif::HevcDecoderConfig, &[u8], &dyn enough::Stop) -> hevc::Result<heic_core::frame::DecodedFrame>
-pub fn hevc::enable_deblock_trace()
 pub fn hevc::get_info(&[u8]) -> hevc::Result<hevc::ImageInfo>
 pub fn hevc::get_info_from_config(&heif::HevcDecoderConfig) -> hevc::Result<hevc::ImageInfo>
 pub fn hevc::params::PcmParams::clone(&self) -> hevc::params::PcmParams

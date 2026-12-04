@@ -244,12 +244,14 @@ pub use hevc::{DecodedFrame, VideoDecoder};
 
 /// Enable deblocking filter trace output (writes to /tmp/our_deblock_trace.txt)
 #[cfg(feature = "std")]
+#[doc(hidden)]
 pub fn enable_deblock_trace() {
     hevc::enable_deblock_trace();
 }
 
 /// Enable per-bin CABAC trace for the next `limit` bins (0 = disable)
 #[cfg(feature = "std")]
+#[doc(hidden)]
 pub fn cabac_bin_trace(limit: u32) {
     hevc::cabac::BIN_TRACE_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
     hevc::cabac::BIN_TRACE_COUNTER.store(0, core::sync::atomic::Ordering::Relaxed);
