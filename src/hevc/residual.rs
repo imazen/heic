@@ -367,9 +367,10 @@ pub fn decode_residual(
             15
         };
 
-        let mut coeff_values = [0i16; 16];
-        let mut coeff_flags = [false; 16];
-        let mut num_coeffs = 0u8;
+        // CABAC visits significant coefficients from high to low scan
+        // position. Keep their positions in that order for the later passes.
+        let mut sig_positions = [0u8; 16];
+        let mut num_coeffs = 0usize;
         let mut can_infer_dc = infer_sb_dc_sig;
 
         // Determine the last position to check
@@ -377,8 +378,7 @@ pub fn decode_residual(
         // For other sub-blocks: start from position 15
         let last_coeff = if sb_idx == last_sb_idx {
             // Set the known last significant coefficient (no need to decode sig_coeff_flag)
-            coeff_flags[start_pos as usize] = true;
-            coeff_values[start_pos as usize] = 1;
+            sig_positions[0] = start_pos;
             num_coeffs = 1;
             can_infer_dc = false; // Can't infer DC if we have other coeffs
             // Then check positions from start_pos-1 down to 1
@@ -411,8 +411,7 @@ pub fn decode_residual(
                 );
             }
             if sig {
-                coeff_flags[n as usize] = true;
-                coeff_values[n as usize] = 1;
+                sig_positions[num_coeffs] = n;
                 num_coeffs += 1;
                 can_infer_dc = false; // Found a coefficient, can't infer DC
             }
@@ -423,8 +422,7 @@ pub fn decode_residual(
         // DC is inferred to be significant (otherwise the sub-block would be all zeros)
         if start_pos > 0 {
             if can_infer_dc {
-                coeff_flags[0] = true;
-                coeff_values[0] = 1;
+                sig_positions[num_coeffs] = 0;
                 num_coeffs += 1;
                 if rc_trace {
                     rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
@@ -446,8 +444,7 @@ pub fn decode_residual(
                     );
                 }
                 if sig {
-                    coeff_flags[0] = true;
-                    coeff_values[0] = 1;
+                    sig_positions[num_coeffs] = 0;
                     num_coeffs += 1;
                 }
             }
@@ -473,45 +470,17 @@ pub fn decode_residual(
             );
         }
 
-        // Track if this subblock has any g1=1 (for next subblock's ctx_set)
-        let mut this_subblock_had_gt1 = false;
-
         // greater1Ctx: context index component, reset to 1 each subblock
-        // Updated BEFORE decoding each coefficient (except first) based on PREVIOUS flag
         let mut greater1_ctx = 1u8;
-        let mut last_greater1_flag = false;
 
         // Decode greater-1 flags (up to 8)
-        let mut first_g1_idx: Option<u8> = None;
-        let mut g1_positions = [false; 16]; // Track which positions have g1=1
-        let max_g1 = (num_coeffs as usize).min(8);
-        let mut g1_count = 0;
+        let mut first_g1_idx = None;
+        let max_g1 = num_coeffs.min(8);
+        let mut coeff_values = [1i16; 16];
+        // Coefficients beyond the first eight always have a remaining level.
+        let mut needs_remaining = u16::MAX << max_g1;
 
-        // Track which coefficients need remaining level decoding
-        let mut needs_remaining = [false; 16];
-
-        for n in (0..=start_pos).rev() {
-            if !coeff_flags[n as usize] {
-                continue;
-            }
-
-            if g1_count >= max_g1 {
-                // Beyond first 8: base=1, always needs remaining for values > 1
-                needs_remaining[n as usize] = true;
-                continue;
-            }
-
-            // Update greater1Ctx BEFORE decoding, using PREVIOUS flag
-            // (skip for first coefficient in subblock)
-            // Per libde265: greater1Ctx increments without clamping (clamped in ctx calc)
-            if g1_count > 0 && greater1_ctx > 0 {
-                if last_greater1_flag {
-                    greater1_ctx = 0;
-                } else {
-                    greater1_ctx += 1;
-                }
-            }
-
+        for (g1_count, level) in coeff_values[..max_g1].iter_mut().enumerate() {
             // Use ctx_set (captured at subblock start) for ALL greater1_flags
             let g1 = decode_coeff_greater1_flag(cabac, ctx, c_idx, ctx_set, greater1_ctx)?;
             if rc_trace {
@@ -532,20 +501,18 @@ pub fn decode_residual(
                     _byte_pos
                 );
             }
-            last_greater1_flag = g1;
-
             if g1 {
-                coeff_values[n as usize] = 2;
-                g1_positions[n as usize] = true;
-                this_subblock_had_gt1 = true; // Track for next subblock's ctx_set
+                *level = 2;
+                greater1_ctx = 0;
                 if first_g1_idx.is_none() {
-                    first_g1_idx = Some(n);
+                    first_g1_idx = Some(g1_count);
                 } else {
                     // Non-first g1=1: base=2, needs remaining for values > 2
-                    needs_remaining[n as usize] = true;
+                    needs_remaining |= 1 << g1_count;
                 }
+            } else if greater1_ctx != 0 {
+                greater1_ctx += 1;
             }
-            g1_count += 1;
         }
 
         // Decode greater-2 flag (only for first coefficient with greater-1)
@@ -564,24 +531,13 @@ pub fn decode_residual(
                 );
             }
             if g2 {
-                coeff_values[g1_idx as usize] = 3;
-                needs_remaining[g1_idx as usize] = true;
+                coeff_values[g1_idx] = 3;
+                needs_remaining |= 1 << g1_idx;
             }
         }
-
-        // Find first and last significant positions in this sub-block
-        let mut first_sig_pos = None;
-        let mut last_sig_pos = None;
-        for n in 0..=start_pos {
-            if coeff_flags[n as usize] {
-                if first_sig_pos.is_none() {
-                    first_sig_pos = Some(n);
-                }
-                last_sig_pos = Some(n);
-            }
-        }
-        let first_sig_pos = first_sig_pos.unwrap_or(0);
-        let last_sig_pos = last_sig_pos.unwrap_or(start_pos);
+        let sig_positions = &sig_positions[..num_coeffs];
+        let first_sig_pos = sig_positions[num_coeffs - 1];
+        let last_sig_pos = sig_positions[0];
 
         // Determine if sign is hidden for this sub-block
         // Per H.265 9.3.4.3: sign is hidden if:
@@ -592,47 +548,21 @@ pub fn decode_residual(
         let sign_hidden =
             sign_data_hiding_enabled && !cu_transquant_bypass && (last_sig_pos - first_sig_pos) > 3;
 
-        // Decode signs (bypass mode)
-        // Following libde265's approach: decode signs in coefficient order (high scan pos to low)
-        // The LAST coefficient (at first_sig_pos) has its sign hidden when sign_hidden=true
-        //
-        // Build list of significant positions in reverse scan order (high to low)
-        let mut sig_positions = [0u8; 16];
-        let mut n_sig = 0usize;
-        for n in (0..=start_pos).rev() {
-            if coeff_flags[n as usize] {
-                sig_positions[n_sig] = n;
-                n_sig += 1;
-            }
-        }
-
-        // Decode signs following libde265 order:
-        // - Decode signs for coefficients 0 to n_sig-2 (high scan pos to low)
-        // - For coefficient at n_sig-1 (lowest scan pos, first in scan order):
-        //   - If sign_hidden: skip decoding, will infer from parity later
-        //   - Otherwise: decode the sign
-        //
-        // This matches the H.265 spec and libde265: the FIRST coefficient in
-        // scanning order (lowest scan position) has its sign hidden.
+        // Decode high-to-low. The lowest significant position uses parity
+        // inference when sign hiding applies.
         let mut coeff_signs = [0u8; 16];
-        for (i, sign) in coeff_signs[..n_sig.saturating_sub(1)]
-            .iter_mut()
-            .enumerate()
-        {
+        let sign_count = num_coeffs - usize::from(sign_hidden);
+        for sign in &mut coeff_signs[..sign_count] {
             *sign = cabac.decode_bypass()?;
-            let _ = i;
-        }
-        if n_sig > 0 && !sign_hidden {
-            coeff_signs[n_sig - 1] = cabac.decode_bypass()?;
         }
         if rc_trace {
             let (_range, _, _) = cabac.get_state_extended();
             let (_byte_pos, _, _) = cabac.get_position();
             rc_eprintln!(
                 "{_rcp}_SIGNS n_sig={} hidden={} signs={:?} range={} byte={}",
-                n_sig,
+                num_coeffs,
                 sign_hidden,
-                &coeff_signs[..n_sig],
+                &coeff_signs[..num_coeffs],
                 _range,
                 _byte_pos
             );
@@ -642,10 +572,10 @@ pub fn decode_residual(
         // Rice parameter starts at 0 and is updated adaptively
         let mut rice_param = 0u8;
 
-        // Decode remaining levels for coefficients that need it
-        for n in (0..=start_pos).rev() {
-            if coeff_flags[n as usize] && needs_remaining[n as usize] {
-                let base = coeff_values[n as usize];
+        let coeff_values = &mut coeff_values[..num_coeffs];
+        for (i, level) in coeff_values.iter_mut().enumerate() {
+            if needs_remaining & (1 << i) != 0 {
+                let base = *level;
                 let (remaining, new_rice) =
                     decode_coeff_abs_level_remaining(cabac, rice_param, base)?;
                 if rc_trace {
@@ -653,7 +583,7 @@ pub fn decode_residual(
                     let (_byte_pos, _, _) = cabac.get_position();
                     rc_eprintln!(
                         "{_rcp}_REM n={} base={} rice={} rem={} final={} range={} byte={}",
-                        n,
+                        sig_positions[i],
                         base,
                         rice_param,
                         remaining,
@@ -663,46 +593,37 @@ pub fn decode_residual(
                     );
                 }
                 rice_param = new_rice;
-                coeff_values[n as usize] = base.saturating_add(remaining);
+                *level = base.saturating_add(remaining);
             }
         }
 
-        // Apply signs and compute sum for parity inference
-        // At this point coeff_values[] are all positive (absolute values)
-        let mut sum_abs_level = 0i32;
-
-        for (i, &pos) in sig_positions[..n_sig].iter().enumerate() {
-            let pos = pos as usize;
-            if coeff_signs[i] != 0 {
-                coeff_values[pos] = -coeff_values[pos];
-            }
-            sum_abs_level += coeff_values[pos] as i32;
-
-            // Infer hidden sign at the last coefficient (first in scan order)
-            // Per H.265: if sum of signed coefficients is odd, flip the hidden sign
-            if i == n_sig - 1 && sign_hidden && (sum_abs_level & 1) != 0 {
-                coeff_values[pos] = -coeff_values[pos];
-            }
+        if sign_hidden {
+            // The sign of a level does not change its parity.
+            let parity = coeff_values.iter().fold(0, |parity, &level| parity ^ level);
+            coeff_signs[num_coeffs - 1] = (parity & 1) as u8;
         }
 
-        // Store coefficients in buffer
-        for (n, &(px, py)) in scan_pos.iter().enumerate() {
-            if coeff_flags[n] {
-                let x = sb_x as usize * 4 + px as usize;
-                let y = sb_y as usize * 4 + py as usize;
+        for ((&pos, &level), &sign) in sig_positions
+            .iter()
+            .zip(coeff_values.iter())
+            .zip(&coeff_signs[..num_coeffs])
+            .rev()
+        {
+            let (px, py) = scan_pos[pos as usize];
+            let x = sb_x as usize * 4 + px as usize;
+            let y = sb_y as usize * 4 + py as usize;
+            let level = if sign == 0 { level } else { -level };
+            buffer.set(x, y, level);
 
-                buffer.set(x, y, coeff_values[n]);
-
-                // Track large coefficients (indicates CABAC desync)
-                if coeff_values[n].abs() > 500 {
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    debug::track_large_coeff(_byte_pos);
-                }
+            // Track large coefficients (indicates CABAC desync).
+            if level.abs() > 500 {
+                let (_byte_pos, _, _) = cabac.get_position();
+                debug::track_large_coeff(_byte_pos);
             }
         }
 
         // Update prev_subblock_had_gt1 for the next subblock (lower scan index)
-        prev_subblock_had_gt1 = this_subblock_had_gt1;
+        prev_subblock_had_gt1 = first_g1_idx.is_some();
     }
 
     if rc_trace {

@@ -40,7 +40,10 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 - Reduce CPU HEVC decode work with a single CABAC renormalization shift,
   reusable coefficient storage, precomputed significance contexts, and
-  fewer counter updates in the bin decoder.
+  fewer counter updates in the bin decoder. Reuse the significant
+  coefficient scan order for level and sign reconstruction. Convert large
+  4:2:0 RGB8 software decodes in row bands when using the default Rayon
+  pool.
 
 - The source policy explicitly admits the pixel repository already pinned in the manifest, retaining denial of other undeclared Git sources.
 

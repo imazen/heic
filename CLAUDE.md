@@ -860,6 +860,22 @@ Nsight Compute found zero CUDA kernels on this workload. The SIMD128
 Wasm smoke executable grew by 1,573 bytes and decoded the same RGBA8
 checksum.
 
+#### Significant coefficients and RGB8 output
+
+Residual decoding records significant positions during CABAC decoding
+and reuses that scan order for levels, signs and coefficient writes.
+Large software-decoded 4:2:0 frames convert to RGB8 in row bands on the
+default Rayon pool. Even band heights preserve the starting chroma phase.
+
+Paired release-mode Zenbench runs compare against `6ad838a`, taking the
+median per-image latency change over seven rounds per input. On Ryzen 9
+7900X, the median across 16 photos fell 20.1% on one worker and 17.3% on
+four. On Apple M6, the median across five photos fell 17.0% on one worker
+and 21.7% on four. Every paired RGB8 buffer matched byte for byte.
+Supplemental RGB8 and RGBA8 checks cover 8- and 10-bit 4:2:2, Nokia
+4:4:4, lossless GBR and Apple HDR. The row-band test checks a 10-bit
+frame with an odd top and left crop on both x86-64 and Apple ARM.
+
 ### Metadata consolidation (2026-10-12)
 
 The published-source comparison and reusable validation commands live in
