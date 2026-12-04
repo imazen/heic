@@ -257,10 +257,12 @@ impl CabacTracker {
 static TRACKER: std::sync::Mutex<Option<CabacTracker>> = std::sync::Mutex::new(None);
 
 #[cfg(feature = "std")]
-fn tracker() -> std::sync::MutexGuard<'static, Option<CabacTracker>> {
+fn lock_tracker(
+    tracker: &std::sync::Mutex<Option<CabacTracker>>,
+) -> std::sync::MutexGuard<'_, Option<CabacTracker>> {
     // A CTU is appended as one tuple. A count overflow leaves the old value
     // intact, and printing only reads the tracker.
-    TRACKER
+    tracker
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -268,13 +270,13 @@ fn tracker() -> std::sync::MutexGuard<'static, Option<CabacTracker>> {
 /// Initialize global tracker
 #[cfg(feature = "std")]
 pub fn init_tracker() {
-    *tracker() = Some(CabacTracker::new());
+    *lock_tracker(&TRACKER) = Some(CabacTracker::new());
 }
 
 /// Record CTU start in global tracker
 #[cfg(feature = "std")]
 pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
-    if let Some(tracker) = tracker().as_mut() {
+    if let Some(tracker) = lock_tracker(&TRACKER).as_mut() {
         tracker.record_ctu_start(ctu_idx, byte_pos);
     }
 }
@@ -282,7 +284,7 @@ pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
 /// Record large coefficient in global tracker
 #[cfg(feature = "std")]
 pub fn track_large_coeff(byte_pos: usize) {
-    if let Some(tracker) = tracker().as_mut() {
+    if let Some(tracker) = lock_tracker(&TRACKER).as_mut() {
         tracker.record_large_coeff(byte_pos);
     }
 }
@@ -290,7 +292,7 @@ pub fn track_large_coeff(byte_pos: usize) {
 /// Print tracker summary
 #[cfg(feature = "std")]
 pub fn print_tracker_summary() {
-    if let Some(tracker) = tracker().as_ref() {
+    if let Some(tracker) = lock_tracker(&TRACKER).as_ref() {
         tracker.print_summary();
     }
 }
@@ -315,19 +317,22 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn tracker_keeps_completed_updates_after_unwind() {
-        init_tracker();
-        track_ctu_start(1, 4);
+        let tracker = std::sync::Mutex::new(Some(CabacTracker::new()));
+        lock_tracker(&tracker)
+            .as_mut()
+            .unwrap()
+            .record_ctu_start(1, 4);
         let unwind = std::panic::catch_unwind(|| {
-            let _guard = tracker();
+            let _guard = lock_tracker(&tracker);
             panic!("interrupted tracker read");
         });
         assert!(unwind.is_err());
-        assert!(TRACKER.is_poisoned());
+        assert!(tracker.is_poisoned());
 
-        track_ctu_start(2, 12);
-        track_large_coeff(14);
-        let tracked = tracker().take().unwrap();
-        TRACKER.clear_poison();
+        let mut guard = lock_tracker(&tracker);
+        let tracked = guard.as_mut().unwrap();
+        tracked.record_ctu_start(2, 12);
+        tracked.record_large_coeff(14);
         assert_eq!(tracked.ctu_positions, [(1, 4), (2, 12)]);
         assert_eq!(tracked.large_coeff_count, 1);
         assert_eq!(tracked.first_large_coeff_byte, Some(14));

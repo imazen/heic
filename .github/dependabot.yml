@@ -4,7 +4,8 @@ updates:
   directories:
   - "/"
   - "/apidoc"
-  - "/fuzz"
+  # The standalone fuzz workspace depends on the parent by path. Refresh
+  # fuzz/Cargo.lock from a full checkout when updating workspace dependencies.
   schedule:
     interval: monthly
   open-pull-requests-limit: 1
