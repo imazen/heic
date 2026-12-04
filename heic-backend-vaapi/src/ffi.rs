@@ -44,19 +44,19 @@ pub(crate) const VA_ENTRYPOINT_VLD: i32 = 1;
 /// `VA_RT_FORMAT_YUV420` — 4:2:0 8-bit chroma.
 pub(crate) const VA_RT_FORMAT_YUV420: c_uint = 0x0000_0001;
 /// `VA_RT_FORMAT_YUV420_10` — 4:2:0 10-bit chroma (P010 output).
-pub(crate) const VA_RT_FORMAT_YUV420_10: c_uint = 0x0010_0000;
+pub(crate) const VA_RT_FORMAT_YUV420_10: c_uint = 0x0000_0100;
 
 /// `VAProgressive` — interlace flag for `vaCreateContext`. HEIC tiles
 /// are always progressive single-frame.
-pub(crate) const VA_PROGRESSIVE: c_int = 0;
+pub(crate) const VA_PROGRESSIVE: c_int = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) enum VaBufferType {
     PictureParameterBufferType = 0,
     IQMatrixBufferType = 1,
-    SliceParameterBufferType = 3,
-    SliceDataBufferType = 4,
+    SliceParameterBufferType = 4,
+    SliceDataBufferType = 5,
 }
 
 /// `VAImage` — opaque libva image descriptor populated by
@@ -181,18 +181,31 @@ pub(crate) mod slice_flags {
     pub const SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED_FLAG: u32 = 1 << 13;
 }
 
+/// Attribute passed to vaGetConfigAttributes or vaCreateConfig.
+#[repr(C)]
+pub(crate) struct VaConfigAttrib {
+    kind: c_int,
+    pub value: c_uint,
+}
+
+impl VaConfigAttrib {
+    pub(crate) fn rt_format(value: c_uint) -> Self {
+        Self { kind: 0, value }
+    }
+}
+
 /// Bag of dlopen'd libva entry points.
 pub(crate) struct LibvaSymbols {
     pub va_initialize: unsafe extern "C" fn(VaDisplay, *mut c_int, *mut c_int) -> VaStatus,
     pub va_terminate: unsafe extern "C" fn(VaDisplay) -> VaStatus,
-    pub va_max_num_profiles: unsafe extern "C" fn(VaDisplay) -> c_int,
-    pub va_query_config_profiles: unsafe extern "C" fn(VaDisplay, *mut i32, *mut c_int) -> VaStatus,
+    pub va_get_config_attributes:
+        unsafe extern "C" fn(VaDisplay, i32, i32, *mut VaConfigAttrib, c_int) -> VaStatus,
     pub va_create_config: unsafe extern "C" fn(
         VaDisplay,
-        i32,         // profile
-        i32,         // entrypoint
-        *mut c_void, // attrib_list
-        c_int,       // num_attribs
+        i32,                 // profile
+        i32,                 // entrypoint
+        *mut VaConfigAttrib, // attrib_list
+        c_int,               // num_attribs
         *mut VaConfigId,
     ) -> VaStatus,
     pub va_destroy_config: unsafe extern "C" fn(VaDisplay, VaConfigId) -> VaStatus,
@@ -240,8 +253,6 @@ pub(crate) struct LibvaSymbols {
 
     // Kept alive so the function pointers above stay valid.
     _libva: Library,
-    _libva_x11: Option<Library>,
-    _libx11: Option<Library>,
 }
 
 impl LibvaSymbols {
@@ -262,8 +273,7 @@ impl LibvaSymbols {
         Ok(LibvaSymbols {
             va_initialize: sym!(b"vaInitialize\0"),
             va_terminate: sym!(b"vaTerminate\0"),
-            va_max_num_profiles: sym!(b"vaMaxNumProfiles\0"),
-            va_query_config_profiles: sym!(b"vaQueryConfigProfiles\0"),
+            va_get_config_attributes: sym!(b"vaGetConfigAttributes\0"),
             va_create_config: sym!(b"vaCreateConfig\0"),
             va_destroy_config: sym!(b"vaDestroyConfig\0"),
             va_create_surfaces: sym!(b"vaCreateSurfaces\0"),
@@ -281,17 +291,6 @@ impl LibvaSymbols {
             va_map_buffer: sym!(b"vaMapBuffer\0"),
             va_unmap_buffer: sym!(b"vaUnmapBuffer\0"),
             _libva: libva,
-            _libva_x11: None,
-            _libx11: None,
         })
-    }
-
-    /// Attach libva-x11 + libX11 handles so they stay alive for the
-    /// session's lifetime (required when the VADisplay was obtained
-    /// via the X11 path).
-    pub(crate) fn with_x11_libs(mut self, libva_x11: Library, libx11: Library) -> Self {
-        self._libva_x11 = Some(libva_x11);
-        self._libx11 = Some(libx11);
-        self
     }
 }

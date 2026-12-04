@@ -29,16 +29,10 @@ FFI backend crates. So CI has two jobs:
 from WSL via PowerShell (`just test-win`; $0, no extra hardware). `🖥️` = runs
 on a self-hosted Linux+GPU runner (any vendor; $0 marginal on owned hardware).
 
-**VA-API works on native Linux — it is not broken.** The earlier "⏳ gap"
-framing conflated two things: VA-API HEVC decode runs fine on any bare-metal
-Linux box with a GPU + driver (Mesa `radeonsi` on AMD — including the Ryzen
-7000-series RDNA2 iGPU on the dev box —, Intel `iHD`, or `nvidia-vaapi-driver`).
-What's *impossible* is real VA-API decode on a **GitHub-hosted** runner (no GPU,
-no `/dev/dri`) and in **WSL** (no `/dev/dri` render node). So hosted CI gets the
-compile-time FFI ABI gate (the `offset_of!` asserts in
-`heic-backend-vaapi/src/va_hevc.rs`, which run on every ubuntu build), and the
-*runtime* decode runs on a self-hosted GPU runner via `vaapi-runtime.yml`
-(which sets `HEIC_VAAPI_HW=1`).
+The Linux hardware gate was verified with Mesa's AMD driver on real
+NV12 and P010 surfaces. GitHub-hosted Linux jobs exercise the compile-time
+FFI ABI checks. The GPU workflow runs the pixels gate on a Linux host
+with a HEVC-capable render node.
 
 ## Tier 1 — hosted, free, already wired (`ci.yml`, `fuzz.yml`)
 
@@ -129,34 +123,20 @@ real decode-capable GPU, e.g. an RTX 5070, and the HEVC Video Extensions):
   CI, a self-hosted Windows+GPU runner via `d3d11va-runtime.yml` is still
   optional; the dev loop no longer needs it.)
 
-### Linux: VA-API → self-hosted GPU runner (works natively; WSL/hosted can't)
+### Linux VA-API hardware gate
 
-VA-API HEVC decode works on **any** bare-metal Linux box with a GPU + driver.
-The only places it can't run are **WSL** (no `/dev/dri`; only `/dev/dxg` —
-`vainfo` fails `vaInitialize`) and **GitHub-hosted runners** (no GPU at all).
-So the runtime decode lives on a self-hosted runner, **any GPU vendor — not
-Intel-specific**:
+Run `just test-vaapi` on a Linux machine whose render node supports
+HEVC Main and Main10 through libva. The gate forces VA-API on every
+fixture, then compares decoded pixels with Rust. It covers the bundled
+six-image corpus, Main10/P010, and grid decoding into caller buffers
+and row sinks. The gate runs with `parallel` enabled so the same
+backend selection is tested in the parallel build.
 
-- A real Linux box with a GPU + VA-API driver — **NVIDIA** (`nvidia-vaapi-driver`),
-  **AMD** (Mesa `radeonsi`, incl. the Ryzen 7000-series RDNA2 iGPU), or Intel
-  (`iHD`). `vaapi-runtime.yml` runs the `vaapi_decode_test` example **and** the
-  gated `backend_dispatch` tests (`vaapi_decodes_example_on_hardware` +
-  `vaapi_vs_rust_corpus_diff`, turned on by `HEIC_VAAPI_HW=1`) on a
-  `[self-hosted, linux, vaapi]` runner. $0 marginal on owned hardware. The
-  hosted ubuntu job still covers compile + clippy + the compile-time
-  `offset_of!` ABI gate on every push.
-- VA-API *inside* WSL — **investigated, currently blocked.** The Mesa D3D12
-  Gallium VA driver (`d3d12_drv_video.so`) and the NVIDIA VA driver are both
-  installed, and the WSL GPU libs (`/usr/lib/wsl/lib`: `libd3d12.so`,
-  `libnvcuvid.so`) are present, but both fail `vaInitialize` (`d3d12` →
-  "resource allocation failed"; `nvidia` → "operation failed"). Root cause:
-  there is **no `/dev/dri` render node** in WSL, so libva's DRM display path has
-  nothing to open, and stock Mesa **23.2.1** (newest for Ubuntu 22.04) lacks the
-  dxcore/Win32 display path that bridges VA-API to `/dev/dxg`. To unblock would
-  need Mesa **24.x** (e.g. the `kisak/kisak-mesa` PPA, or a source build) with
-  the d3d12 video + Win32-display support — a system-wide change with uncertain
-  HEVC-decode payoff on NVIDIA-in-WSL. Not pursued; a real Linux+GPU box (above)
-  is the reliable path.
+The `VA-API runtime decode` workflow uses the same command on a
+self-hosted Linux runner labeled `linux-vaapi`. The runner needs Rust,
+libva and a working GPU driver. It needs access to the render node as
+its own user. The default GitHub runner covers compilation and the ABI
+layout checks in `ci.yml`.
 
 **Org budget backstop (free, do regardless):** set an Actions product-level
 budget with "Stop usage when budget limit is reached" (e.g. $20/mo) so a
@@ -166,8 +146,8 @@ leaked token can't run up hosted-runner spend, regardless of the above.
 
 1. **Windows backends via the host bridge** — DONE: `just test-win` /
    `scripts/win-test.ps1` runs MF + D3D11VA on your Windows GPU from WSL today.
-2. **VA-API on a real Linux+GPU box** (any vendor) — the remaining gap; wire
-   `vaapi-runtime.yml` to it, or set up the WSL d3d12 VA-API driver.
+2. **VA-API on a Linux GPU** — run `just test-vaapi` or dispatch
+   `vaapi-runtime.yml` to a runner with a HEVC-capable render node.
 3. **Conformance goldens** — closes the "49/49 is local-only" gap cheaply.
 
 ## The locally-verifiable runtime tool

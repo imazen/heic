@@ -158,7 +158,7 @@ pub struct ParsedPps {
 /// * `dc_coef[sizeId-2][matrixId]` — DC coefficient for 16×16 / 32×32.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HevcScalingListData {
-    /// Scaling-list coefficients in raster scan, `[sizeId][matrixId][i]`.
+    /// Scaling-list coefficients in diagonal scan, `[sizeId][matrixId][i]`.
     /// sizeId 0 uses only the first 16 entries (4×4 matrices); 1/2/3
     /// use all 64.
     pub lists: [[[u8; 64]; 6]; 4],

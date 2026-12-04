@@ -30,32 +30,25 @@
 #![allow(clippy::type_complexity)] // libva fn types are intrinsically big
 
 use std::ffi::{c_int, c_uint, c_void};
-use std::fs::File;
-use std::os::fd::IntoRawFd;
 use std::vec;
 use std::vec::Vec;
 
 use heic_core::{BackendError, DecodedFrame, HvccParams};
-use libloading::Library;
 
 use crate::ffi::*;
+use crate::probe::Display;
 use crate::slice;
 use crate::va_hevc::from_sps_pps;
 
 /// Cached per-stream libva resources.
 pub(crate) struct Session {
-    pub(crate) sym: LibvaSymbols,
-    pub(crate) display: VaDisplay,
+    va: Display,
     pub(crate) config: VaConfigId,
     pub(crate) context: VaContextId,
     pub(crate) surface: VaSurfaceId,
     pub(crate) coded_width: u32,
     pub(crate) coded_height: u32,
     pub(crate) bit_depth: u8,
-    /// XOpenDisplay handle the X11 path produced; we close it on
-    /// drop. `None` on the DRM path.
-    x_display: *mut c_void,
-    x_close_display: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
 }
 
 // SAFETY: VADisplay + libva resources are documented thread-safe
@@ -70,22 +63,14 @@ impl Drop for Session {
         // function is the documented teardown.
         unsafe {
             if self.context != VA_INVALID_ID {
-                let _ = (self.sym.va_destroy_context)(self.display, self.context);
+                let _ = (self.va.sym.va_destroy_context)(self.va.handle, self.context);
             }
             if self.surface != VA_INVALID_SURFACE {
                 let mut s = self.surface;
-                let _ = (self.sym.va_destroy_surfaces)(self.display, &mut s, 1);
+                let _ = (self.va.sym.va_destroy_surfaces)(self.va.handle, &mut s, 1);
             }
             if self.config != VA_INVALID_ID {
-                let _ = (self.sym.va_destroy_config)(self.display, self.config);
-            }
-            if !self.display.is_null() {
-                let _ = (self.sym.va_terminate)(self.display);
-            }
-            if !self.x_display.is_null() {
-                if let Some(close) = self.x_close_display {
-                    close(self.x_display);
-                }
+                let _ = (self.va.sym.va_destroy_config)(self.va.handle, self.config);
             }
         }
     }
@@ -96,11 +81,14 @@ impl Session {
     /// Returns `Unavailable` if no usable VADisplay backend is found
     /// (no DRM + no X11), or `Decode` for libva errors.
     pub(crate) fn new(coded_w: u32, coded_h: u32, bit_depth: u8) -> Result<Self, BackendError> {
-        let sym = LibvaSymbols::load().map_err(|e| {
-            BackendError::Unavailable(string_leak(format!("libva symbol load: {e}")))
-        })?;
-        // Open a VADisplay. Try DRM render nodes first, then X11.
-        let (display, x_display, x_close) = open_display(&sym)?;
+        let (profile, rt_format) = if bit_depth >= 10 {
+            (VA_PROFILE_HEVC_MAIN_10, VA_RT_FORMAT_YUV420_10)
+        } else {
+            (VA_PROFILE_HEVC_MAIN, VA_RT_FORMAT_YUV420)
+        };
+        let va = Display::open(&[(profile, rt_format)]).ok_or(BackendError::Unavailable(
+            "no VA-API display supports the requested HEVC decode profile",
+        ))?;
 
         // Construct the Session struct UP-FRONT with sentinel handles
         // (`VA_INVALID_ID` / `VA_INVALID_SURFACE`). Each subsequent
@@ -112,45 +100,23 @@ impl Session {
         // `vaCreateSurfaces`) leaked because the local variables
         // weren't yet captured in a struct with a Drop impl.
         let mut session = Session {
-            sym,
-            display,
+            va,
             config: VA_INVALID_ID,
             context: VA_INVALID_ID,
             surface: VA_INVALID_SURFACE,
             coded_width: coded_w,
             coded_height: coded_h,
             bit_depth,
-            x_display,
-            x_close_display: x_close,
         };
 
-        // SAFETY: standard vaInitialize call against a freshly-opened display.
-        let mut major: c_int = 0;
-        let mut minor: c_int = 0;
-        let status =
-            unsafe { (session.sym.va_initialize)(session.display, &mut major, &mut minor) };
-        let _ = (major, minor);
-        if status != VA_STATUS_SUCCESS {
-            return Err(BackendError::Decode(format!(
-                "vaInitialize: status {status}"
-            )));
-        }
-
-        let (profile, rt_format) = if bit_depth >= 10 {
-            (VA_PROFILE_HEVC_MAIN_10, VA_RT_FORMAT_YUV420_10)
-        } else {
-            (VA_PROFILE_HEVC_MAIN, VA_RT_FORMAT_YUV420)
-        };
-
-        // vaCreateConfig — HEVC Main(/Main10), VLD entrypoint, no extra attribs.
-        // SAFETY: standard vaCreateConfig signature; null attrib_list.
+        let mut format = VaConfigAttrib::rt_format(rt_format);
         let status = unsafe {
-            (session.sym.va_create_config)(
-                session.display,
+            (session.va.sym.va_create_config)(
+                session.va.handle,
                 profile,
                 VA_ENTRYPOINT_VLD,
-                core::ptr::null_mut(),
-                0,
+                &mut format,
+                1,
                 &mut session.config,
             )
         };
@@ -163,8 +129,8 @@ impl Session {
         // vaCreateSurfaces — single surface sized to the coded dims.
         // SAFETY: standard vaCreateSurfaces signature.
         let status = unsafe {
-            (session.sym.va_create_surfaces)(
-                session.display,
+            (session.va.sym.va_create_surfaces)(
+                session.va.handle,
                 rt_format,
                 coded_w,
                 coded_h,
@@ -183,8 +149,8 @@ impl Session {
         // vaCreateContext — bound to the surface as the render target.
         // SAFETY: standard vaCreateContext signature.
         let status = unsafe {
-            (session.sym.va_create_context)(
-                session.display,
+            (session.va.sym.va_create_context)(
+                session.va.handle,
                 session.config,
                 coded_w as c_int,
                 coded_h as c_int,
@@ -206,104 +172,6 @@ impl Session {
     pub(crate) fn matches(&self, w: u32, h: u32, bd: u8) -> bool {
         self.coded_width == w && self.coded_height == h && self.bit_depth == bd
     }
-}
-
-/// Open a VADisplay via DRM (preferred) or X11 (WSL fallback).
-/// Returns `(display, x_display_handle_for_drop, x_close_fn)`.
-fn open_display(
-    sym: &LibvaSymbols,
-) -> Result<
-    (
-        VaDisplay,
-        *mut c_void,
-        Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    ),
-    BackendError,
-> {
-    // DRM path first.
-    if let Ok(libva_drm) = unsafe_lib("libva-drm.so.2") {
-        // SAFETY: libloading::get on a stable libva-drm symbol.
-        if let Ok(get_drm) = unsafe {
-            libva_drm.get::<unsafe extern "C" fn(c_int) -> *mut c_void>(b"vaGetDisplayDRM\0")
-        } {
-            for node in 128..136 {
-                let path = std::format!("/dev/dri/renderD{node}");
-                let Ok(file) = File::open(&path) else {
-                    continue;
-                };
-                let fd = file.into_raw_fd();
-                // SAFETY: fd just opened; vaGetDisplayDRM dup's internally.
-                let display = unsafe { get_drm(fd) };
-                // SAFETY: fd lifecycle ends here; libva owns its own dup.
-                unsafe { libc::close(fd) };
-                if !display.is_null() {
-                    // Leak libva_drm by detaching it from the let-binding;
-                    // sym already holds libva.so.2. The DRM handle is only
-                    // needed during vaGetDisplayDRM; the resulting display
-                    // is owned by libva itself.
-                    drop(libva_drm);
-                    let _ = sym; // sym ref used by call sites.
-                    return Ok((display, core::ptr::null_mut(), None));
-                }
-            }
-        }
-    }
-
-    // X11 fallback (WSL).
-    if std::env::var_os("DISPLAY").is_some() {
-        if let (Ok(libx11), Ok(libva_x11)) =
-            (unsafe_lib("libX11.so.6"), unsafe_lib("libva-x11.so.2"))
-        {
-            // SAFETY: libloading::get on stable symbols.
-            let x_open: libloading::Symbol<
-                unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void,
-            > = unsafe { libx11.get(b"XOpenDisplay\0") }
-                .map_err(|e| BackendError::Decode(format!("XOpenDisplay symbol: {e}")))?;
-            let x_close: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> c_int> =
-                unsafe { libx11.get(b"XCloseDisplay\0") }
-                    .map_err(|e| BackendError::Decode(format!("XCloseDisplay symbol: {e}")))?;
-            let va_get_display: libloading::Symbol<
-                unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-            > = unsafe { libva_x11.get(b"vaGetDisplay\0") }
-                .map_err(|e| BackendError::Decode(format!("vaGetDisplay symbol: {e}")))?;
-            // SAFETY: standard X11 + libva-x11 entry points.
-            let x_display = unsafe { x_open(core::ptr::null()) };
-            if !x_display.is_null() {
-                // SAFETY: x_display is a valid X11 connection.
-                let va_display = unsafe { va_get_display(x_display) };
-                if !va_display.is_null() {
-                    // Copy the close fn out before dropping libx11; the
-                    // Library handle stays alive in the Session via
-                    // sym._libx11 if we attached it earlier.
-                    let close_fn = *x_close;
-                    // Leak libx11 + libva_x11 into the symbol table by
-                    // forgetting them; the dlopen handles stay open for
-                    // the process lifetime, which is fine — libva /
-                    // libX11 are loaded by half the binary anyway.
-                    std::mem::forget(libx11);
-                    std::mem::forget(libva_x11);
-                    let _ = sym;
-                    return Ok((va_display, x_display, Some(close_fn)));
-                }
-                // SAFETY: close the orphan x_display before bailing.
-                unsafe { x_close(x_display) };
-            }
-        }
-    }
-
-    Err(BackendError::Unavailable(
-        "no VADisplay backend available — install nvidia-vaapi-driver or \
-         use a host with /dev/dri/renderD128",
-    ))
-}
-
-fn unsafe_lib(name: &str) -> Result<Library, libloading::Error> {
-    // SAFETY: dlopen on stable SONAMES.
-    unsafe { Library::new(name) }
-}
-
-fn string_leak(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
 }
 
 /// Per-frame decode. Builds and submits the picture / IQ-matrix /
@@ -328,72 +196,45 @@ pub(crate) fn decode_one_frame(
     // SAFETY: every call below uses sym pointers loaded from libva and
     // session handles created by Session::new (validated to be
     // non-INVALID).
-    let s = &session.sym;
-    let display = session.display;
+    let s = &session.va.sym;
+    let display = session.va.handle;
     let ctx = session.context;
     let surface = session.surface;
 
-    // vaBeginPicture
+    let mut buffers = PictureBuffers::new(s, display, ctx);
+    let mut picture = from_sps_pps(sps, config.pps);
+    picture.CurrPic.picture_id = surface;
+    picture.CurrPic.pic_order_cnt = 0;
+    buffers.push(VaBufferType::PictureParameterBufferType, &picture)?;
+
+    if sps.scaling_list_enabled_flag {
+        let iq = build_iq_matrix(sps, config.pps);
+        buffers.push(VaBufferType::IQMatrixBufferType, &iq)?;
+    }
+
+    let slice_nal_len = u32::try_from(slice_nal.len())
+        .map_err(|_| BackendError::Decode("VA-API slice exceeds 32-bit size".into()))?;
+    let slice_param = build_slice_param(sps, &slice_info, slice_nal_len);
+    buffers.push(VaBufferType::SliceParameterBufferType, &slice_param)?;
+    buffers.push(VaBufferType::SliceDataBufferType, slice_nal)?;
+
     let status = unsafe { (s.va_begin_picture)(display, ctx, surface) };
     if status != VA_STATUS_SUCCESS {
         return Err(BackendError::Decode(format!("vaBeginPicture: {status}")));
     }
-
-    // PICTURE_PARAMETERS — already populated by va_hevc::from_sps_pps.
-    let mut pic_param = from_sps_pps(sps, config.pps);
-    // Per-picture overrides: current pic POC, ref-list (all INVALID for IDR).
-    pic_param.CurrPic.picture_id = surface;
-    pic_param.CurrPic.pic_order_cnt = 0;
-    // ReferenceFrames already INVALID per Default.
-    submit_buffer(
-        s,
-        display,
-        ctx,
-        VaBufferType::PictureParameterBufferType,
-        bytes_of(&pic_param),
-        1,
-    )?;
-
-    // IQMatrix — submit when scaling lists enabled. For HEIC + nvidia-vaapi-driver
-    // through NVDEC, the driver implements its own scaling-list defaults if we
-    // skip this buffer, but the spec wants it whenever sps.scaling_list_enabled.
-    if sps.scaling_list_enabled_flag {
-        let iq = build_iq_matrix(sps, config.pps);
-        submit_buffer(
-            s,
-            display,
-            ctx,
-            VaBufferType::IQMatrixBufferType,
-            bytes_of(&iq),
-            1,
-        )?;
+    let render_status = unsafe {
+        (s.va_render_picture)(display, ctx, buffers.ids.as_mut_ptr(), buffers.len as c_int)
+    };
+    let end_status = unsafe { (s.va_end_picture)(display, ctx) };
+    if render_status != VA_STATUS_SUCCESS {
+        return Err(BackendError::Decode(format!(
+            "vaRenderPicture: {render_status}"
+        )));
     }
-
-    // SLICE_PARAMETER + SLICE_DATA.
-    let slice_param = build_slice_param(sps, &slice_info, slice_nal.len() as u32);
-    submit_buffer(
-        s,
-        display,
-        ctx,
-        VaBufferType::SliceParameterBufferType,
-        bytes_of(&slice_param),
-        1,
-    )?;
-    submit_buffer(
-        s,
-        display,
-        ctx,
-        VaBufferType::SliceDataBufferType,
-        slice_nal,
-        1,
-    )?;
-
-    // vaEndPicture — commits the decode.
-    // SAFETY: paired with vaBeginPicture; submits queued buffers.
-    let status = unsafe { (s.va_end_picture)(display, ctx) };
-    if status != VA_STATUS_SUCCESS {
-        return Err(BackendError::Decode(format!("vaEndPicture: {status}")));
+    if end_status != VA_STATUS_SUCCESS {
+        return Err(BackendError::Decode(format!("vaEndPicture: {end_status}")));
     }
+    drop(buffers);
 
     // 3. Wait for the surface to finish.
     // SAFETY: surface is valid; vaSyncSurface blocks until decode done.
@@ -418,18 +259,19 @@ pub(crate) fn decode_one_frame(
         return Err(BackendError::Decode(format!("vaMapBuffer: {status}")));
     }
 
-    let planes = unpack_planes(&image, mapped as *const u8, config)?;
+    let planes = unpack_planes(&image, mapped.cast(), config);
 
     // SAFETY: paired unmap + destroy.
     let _ = unsafe { (s.va_unmap_buffer)(display, image.buf) };
     let _ = unsafe { (s.va_destroy_image)(display, image.image_id) };
 
+    let (y_plane, cb_plane, cr_plane) = planes?;
     Ok(DecodedFrame {
         width: config.width,
         height: config.height,
-        y_plane: planes.0,
-        cb_plane: planes.1,
-        cr_plane: planes.2,
+        y_plane,
+        cb_plane,
+        cr_plane,
         bit_depth: session.bit_depth,
         chroma_format: config.chroma_format_idc,
         crop_left: 0,
@@ -483,16 +325,46 @@ fn build_iq_matrix(
     };
     let mut iq = VaIqMatrixBufferHevc::default();
     for m in 0..6 {
-        iq.ScalingList4x4[m].copy_from_slice(&s.lists[0][m][..16]);
-        iq.ScalingList8x8[m] = s.lists[1][m];
-        iq.ScalingList16x16[m] = s.lists[2][m];
+        iq.ScalingList4x4[m] = raster_scaling_list(&s.lists[0][m], &SCAN_4X4);
+        iq.ScalingList8x8[m] = raster_scaling_list(&s.lists[1][m], &SCAN_8X8);
+        iq.ScalingList16x16[m] = raster_scaling_list(&s.lists[2][m], &SCAN_8X8);
     }
-    iq.ScalingList32x32[0] = s.lists[3][0];
-    iq.ScalingList32x32[1] = s.lists[3][3];
+    iq.ScalingList32x32[0] = raster_scaling_list(&s.lists[3][0], &SCAN_8X8);
+    iq.ScalingList32x32[1] = raster_scaling_list(&s.lists[3][3], &SCAN_8X8);
     iq.ScalingListDC16x16 = s.dc_coef[0];
     iq.ScalingListDC32x32[0] = s.dc_coef[1][0];
     iq.ScalingListDC32x32[1] = s.dc_coef[1][3];
     iq
+}
+
+// The HEVC parser keeps the diagonal bitstream order. VA-API's matrix
+// buffer takes raster order, as in the FFmpeg VA-API hardware backend.
+const SCAN_4X4: [usize; 16] = diagonal_scan(4);
+const SCAN_8X8: [usize; 64] = diagonal_scan(8);
+
+const fn diagonal_scan<const N: usize>(side: usize) -> [usize; N] {
+    let mut scan = [0; N];
+    let mut coefficient = 0;
+    let mut diagonal = 0usize;
+    while diagonal < 2 * side - 1 {
+        let mut column = diagonal.saturating_sub(side - 1);
+        while column < side && column <= diagonal {
+            let row = diagonal - column;
+            scan[coefficient] = row * side + column;
+            coefficient += 1;
+            column += 1;
+        }
+        diagonal += 1;
+    }
+    scan
+}
+
+fn raster_scaling_list<const N: usize>(list: &[u8; 64], scan: &[usize; N]) -> [u8; N] {
+    let mut raster = [0; N];
+    for (coefficient, &index) in scan.iter().enumerate() {
+        raster[index] = list[coefficient];
+    }
+    raster
 }
 
 fn build_slice_param(
@@ -534,59 +406,57 @@ fn build_slice_param(
     p
 }
 
-fn bytes_of<T>(value: &T) -> &[u8] {
-    // SAFETY: every struct passed here is #[repr(C)] + Copy; we read
-    // its raw bytes for a memcpy into the libva buffer.
-    unsafe {
-        core::slice::from_raw_parts((value as *const T) as *const u8, core::mem::size_of::<T>())
+/// libva 2 leaves ownership with the client after the picture is submitted.
+struct PictureBuffers<'a> {
+    sym: &'a LibvaSymbols,
+    display: VaDisplay,
+    context: VaContextId,
+    ids: [VaBufferId; 4],
+    len: usize,
+}
+
+impl<'a> PictureBuffers<'a> {
+    fn new(sym: &'a LibvaSymbols, display: VaDisplay, context: VaContextId) -> Self {
+        Self {
+            sym,
+            display,
+            context,
+            ids: [VA_INVALID_ID; 4],
+            len: 0,
+        }
+    }
+
+    fn push<T: ?Sized>(&mut self, kind: VaBufferType, data: &T) -> Result<(), BackendError> {
+        let size = c_uint::try_from(core::mem::size_of_val(data))
+            .map_err(|_| BackendError::Decode("VA-API input buffer exceeds 32-bit size".into()))?;
+        let status = unsafe {
+            (self.sym.va_create_buffer)(
+                self.display,
+                self.context,
+                kind as c_int,
+                size,
+                1,
+                core::ptr::from_ref(data).cast(),
+                &mut self.ids[self.len],
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(BackendError::Decode(format!(
+                "vaCreateBuffer({}): status {status}",
+                kind as c_int
+            )));
+        }
+        self.len += 1;
+        Ok(())
     }
 }
 
-fn submit_buffer(
-    s: &LibvaSymbols,
-    display: VaDisplay,
-    ctx: VaContextId,
-    btype: VaBufferType,
-    data: &[u8],
-    num_elements: c_uint,
-) -> Result<(), BackendError> {
-    let mut buf: VaBufferId = VA_INVALID_ID;
-    let elem_size = if num_elements == 0 {
-        data.len() as c_uint
-    } else {
-        (data.len() / num_elements as usize) as c_uint
-    };
-    // SAFETY: standard vaCreateBuffer call.
-    let status = unsafe {
-        (s.va_create_buffer)(
-            display,
-            ctx,
-            btype as c_int,
-            elem_size,
-            num_elements.max(1),
-            data.as_ptr() as *const c_void,
-            &mut buf,
-        )
-    };
-    if status != VA_STATUS_SUCCESS {
-        return Err(BackendError::Decode(format!(
-            "vaCreateBuffer({btype:?}): status {status}",
-            btype = btype as i32,
-        )));
+impl Drop for PictureBuffers<'_> {
+    fn drop(&mut self) {
+        for &id in &self.ids[..self.len] {
+            unsafe { (self.sym.va_destroy_buffer)(self.display, id) };
+        }
     }
-    // SAFETY: vaRenderPicture takes ownership of the buffer ID list.
-    let mut buf_slot = buf;
-    let status = unsafe { (s.va_render_picture)(display, ctx, &mut buf_slot, 1) };
-    if status != VA_STATUS_SUCCESS {
-        // SAFETY: cleanup the buffer if render rejected it.
-        let _ = unsafe { (s.va_destroy_buffer)(display, buf) };
-        return Err(BackendError::Decode(format!(
-            "vaRenderPicture: status {status}"
-        )));
-    }
-    // libva is documented to destroy buffers as part of vaEndPicture,
-    // so we don't call vaDestroyBuffer here — duplicating would crash.
-    Ok(())
 }
 
 /// Unpack NV12 / P010 from the mapped VAImage into planar `u16`
@@ -600,15 +470,22 @@ fn unpack_planes(
     let h = config.height as usize;
     let cx = config.crop_left as usize;
     let cy = config.crop_top as usize;
-    let half_w = w / 2;
-    let half_h = h / 2;
+    let half_w = w.div_ceil(2);
+    let half_h = h.div_ceil(2);
     let chroma_cx = cx / 2;
     let chroma_cy = cy / 2;
     let bit_depth = config.bit_depth_luma;
 
-    if image.num_planes < 2 {
+    let expected_fourcc = if bit_depth <= 8 { *b"NV12" } else { *b"P010" };
+    if image.format.fourcc != u32::from_le_bytes(expected_fourcc) {
         return Err(BackendError::Decode(format!(
-            "VAImage has {} planes; expected 2 (NV12/P010)",
+            "unexpected VAImage format 0x{:08x}",
+            image.format.fourcc
+        )));
+    }
+    if base.is_null() || image.num_planes != 2 {
+        return Err(BackendError::Decode(format!(
+            "VAImage has no mapping or has {} planes; expected 2 (NV12/P010)",
             image.num_planes
         )));
     }
@@ -617,35 +494,34 @@ fn unpack_planes(
     let uv_pitch = image.pitches[1] as usize;
     let uv_offset = image.offsets[1] as usize;
 
-    // Validate the read region against the ACTUAL mapped VAImage geometry
-    // before any raw-pointer reads. config.width/height/crop_* come from the
-    // HEIF ispe box + SPS conformance window (attacker-controlled, parsed from
-    // independent boxes), while the surface was allocated from the SPS coded
-    // dimensions. If the ispe region exceeds the coded surface, the unchecked
-    // `base.add(...)` reads below would run past the mapped buffer (OOB / UB).
-    // libva guarantees the VAImage covers ITS OWN width/height — not the
-    // larger attacker-set visible region — so we must check explicitly.
-    let bps = if bit_depth <= 8 { 1usize } else { 2 };
+    // libva maps padded rows based on the coded surface. Bound both
+    // visible planes against those pitches and the actual mapping size.
+    let bytes_per_sample = if bit_depth <= 8 { 1 } else { 2 };
+    let extent = |offset: usize, row: usize, pitch: usize, cols: usize| {
+        if cols > pitch {
+            return None;
+        }
+        row.checked_mul(pitch)?
+            .checked_add(offset)?
+            .checked_add(cols)
+    };
+    let luma_end_x = cx.checked_add(w);
+    let luma_end_y = cy.checked_add(h);
     let data_size = image.data_size as usize;
-    // last byte read on a plane = off + (last_row)*pitch + last_col_bytes - 1;
-    // require off + last_row*pitch + last_col_bytes <= data_size (overflow-safe).
-    let plane_fits = |off: usize, last_row: usize, pitch: usize, last_col_bytes: usize| -> bool {
-        last_row
-            .checked_mul(pitch)
-            .and_then(|v| v.checked_add(off))
-            .and_then(|v| v.checked_add(last_col_bytes))
-            .is_some_and(|end| end <= data_size)
+    let data_end = |offset, rows: usize, pitch, cols| {
+        extent(offset, rows - 1, pitch, cols).is_some_and(|end| end <= data_size)
     };
     if w == 0
         || h == 0
-        || cx + w > image.width as usize
-        || cy + h > image.height as usize
-        || !plane_fits(y_offset, (cy + h) - 1, y_pitch, (cx + w) * bps)
-        || !plane_fits(
+        || luma_end_x.is_none_or(|end| end > image.width as usize)
+        || luma_end_y.is_none_or(|end| end > image.height as usize)
+        || data_size > isize::MAX as usize
+        || !data_end(y_offset, cy + h, y_pitch, (cx + w) * bytes_per_sample)
+        || !data_end(
             uv_offset,
-            (chroma_cy + half_h).saturating_sub(1),
+            chroma_cy + half_h,
             uv_pitch,
-            (chroma_cx + half_w) * 2 * bps,
+            (chroma_cx + half_w) * 2 * bytes_per_sample,
         )
     {
         return Err(BackendError::Decode(format!(
@@ -655,58 +531,51 @@ fn unpack_planes(
         )));
     }
 
+    // SAFETY: vaMapBuffer returned a non-null mapping of image.data_size bytes.
+    // The caller keeps it mapped until we return.
+    let bytes = unsafe { core::slice::from_raw_parts(base, data_size) };
     let mut y = vec![0u16; w * h];
     let mut cb = vec![0u16; half_w * half_h];
     let mut cr = vec![0u16; half_w * half_h];
 
-    if bit_depth <= 8 {
-        for row in 0..h {
-            // SAFETY: y_offset + (cy+h-1)*y_pitch + (cx+w) ≤ image.data_size,
-            // validated by the plane_fits checks above (cx+w ≤ image.width,
-            // cy+h ≤ image.height, and the byte extent ≤ data_size).
-            let src_row = unsafe { base.add(y_offset + (cy + row) * y_pitch) };
-            for col in 0..w {
-                // SAFETY: per-row pointer stays within the row.
-                y[row * w + col] = u16::from(unsafe { *src_row.add(cx + col) });
+    for (row, dst) in y.chunks_exact_mut(w).enumerate() {
+        let start = y_offset + (cy + row) * y_pitch + cx * bytes_per_sample;
+        let src = &bytes[start..start + w * bytes_per_sample];
+        if bit_depth <= 8 {
+            for (sample, &byte) in dst.iter_mut().zip(src) {
+                *sample = u16::from(byte);
+            }
+        } else {
+            for (sample, word) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                *sample = p010_word(word[0], word[1]);
             }
         }
-        for row in 0..half_h {
-            // SAFETY: chroma offsets within image bounds.
-            let src_row = unsafe { base.add(uv_offset + (chroma_cy + row) * uv_pitch) };
-            for col in 0..half_w {
-                // SAFETY: NV12 layout is interleaved Cb,Cr,Cb,Cr,...
-                let cb_v = unsafe { *src_row.add((chroma_cx + col) * 2) };
-                let cr_v = unsafe { *src_row.add((chroma_cx + col) * 2 + 1) };
-                cb[row * half_w + col] = u16::from(cb_v);
-                cr[row * half_w + col] = u16::from(cr_v);
+    }
+
+    let bytes_per_pair = 2 * bytes_per_sample;
+    for (row, (cb_row, cr_row)) in cb
+        .chunks_exact_mut(half_w)
+        .zip(cr.chunks_exact_mut(half_w))
+        .enumerate()
+    {
+        let start = uv_offset + (chroma_cy + row) * uv_pitch + chroma_cx * bytes_per_pair;
+        let src = &bytes[start..start + half_w * bytes_per_pair];
+        if bit_depth <= 8 {
+            for ((u, v), pair) in cb_row.iter_mut().zip(cr_row).zip(src.as_chunks::<2>().0) {
+                *u = u16::from(pair[0]);
+                *v = u16::from(pair[1]);
             }
-        }
-    } else {
-        // P010: 16-bit per sample, MSB-aligned 10-bit (low 6 bits = 0).
-        for row in 0..h {
-            // SAFETY: same bounds argument as the 8-bit path.
-            let src_row = unsafe { base.add(y_offset + (cy + row) * y_pitch) };
-            for col in 0..w {
-                // SAFETY: per-pixel read; pitch covers width*2 bytes.
-                let lo = unsafe { *src_row.add((cx + col) * 2) };
-                let hi = unsafe { *src_row.add((cx + col) * 2 + 1) };
-                y[row * w + col] = ((u16::from(hi) << 8) | u16::from(lo)) >> 6;
-            }
-        }
-        for row in 0..half_h {
-            // SAFETY: chroma half-pitch bounds.
-            let src_row = unsafe { base.add(uv_offset + (chroma_cy + row) * uv_pitch) };
-            for col in 0..half_w {
-                // SAFETY: P010 interleaved Cb16,Cr16 — 4 bytes per chroma pair.
-                let cb_lo = unsafe { *src_row.add((chroma_cx + col) * 4) };
-                let cb_hi = unsafe { *src_row.add((chroma_cx + col) * 4 + 1) };
-                let cr_lo = unsafe { *src_row.add((chroma_cx + col) * 4 + 2) };
-                let cr_hi = unsafe { *src_row.add((chroma_cx + col) * 4 + 3) };
-                cb[row * half_w + col] = ((u16::from(cb_hi) << 8) | u16::from(cb_lo)) >> 6;
-                cr[row * half_w + col] = ((u16::from(cr_hi) << 8) | u16::from(cr_lo)) >> 6;
+        } else {
+            for ((u, v), pair) in cb_row.iter_mut().zip(cr_row).zip(src.as_chunks::<4>().0) {
+                *u = p010_word(pair[0], pair[1]);
+                *v = p010_word(pair[2], pair[3]);
             }
         }
     }
 
     Ok((y, cb, cr))
+}
+
+fn p010_word(low: u8, high: u8) -> u16 {
+    u16::from_le_bytes([low, high]) >> 6
 }

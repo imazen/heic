@@ -908,6 +908,7 @@ fn parallel_grid_tiles_decode_under_the_callers_stop() {
 
     let decode_with = |stop: &dyn Stop| {
         DecoderConfig::new()
+            .with_backend(Backend::Rust)
             .decode_request(&data)
             .with_output_layout(PixelLayout::Rgba8)
             .with_max_threads(1)
@@ -994,19 +995,34 @@ fn hevc_ctu_loop_polls_stop_mid_frame() {
 
 #[test]
 fn empty_backend_list_errors_no_backend_selected() {
-    let Some(data) = read_fixture(GRID) else {
-        return;
-    };
+    let data = include_bytes!("../testdata/features/grid.heic");
     let cfg = DecoderConfig::new().with_backends(&[]);
-    assert!(cfg.backends().is_empty(), "backend list cleared");
-    let err = cfg
-        .decode(&data, PixelLayout::Rgba8)
-        .expect_err("empty backend list must error");
-    assert!(
-        matches!(err.error(), HeicError::NoBackendSelected),
-        "expected NoBackendSelected, got {:?}",
-        err.error(),
-    );
+    let request = || {
+        cfg.decode_request(data)
+            .with_output_layout(PixelLayout::Rgba8)
+    };
+    let mut output = vec![0; 96 * 96 * 4];
+    let mut sink = VecSink {
+        buf: Vec::new(),
+        rows_seen: 0,
+    };
+    let errors = [
+        request()
+            .decode()
+            .expect_err("empty backend list must error"),
+        request()
+            .decode_into(&mut output)
+            .expect_err("grid buffer decode must honor the allowlist"),
+        request()
+            .decode_rows(&mut sink)
+            .expect_err("grid row decode must honor the allowlist"),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error.error(), HeicError::NoBackendSelected),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]
