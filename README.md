@@ -1,4 +1,4 @@
-# heic
+# <img src="https://raw.githubusercontent.com/imazen/heic/main/assets/icon.svg" width="32" height="32" align="absmiddle" alt=""> heic
 
 <!-- crates.io:skip-start -->
 [![crates.io](https://img.shields.io/crates/v/heic?style=flat-square)](https://crates.io/crates/heic)

@@ -1,6 +1,6 @@
 <!-- GENERATED FROM README.md by zenutils gen-readme-crates.sh — DO NOT EDIT. -->
 
-# heic
+# <img src="https://raw.githubusercontent.com/imazen/heic/main/assets/icon.svg" width="32" height="32" align="absmiddle" alt=""> heic
 
 
 <a href="#license--support">
