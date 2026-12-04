@@ -566,7 +566,10 @@ fn apply_transform_dimensions(
 /// (`#[track_caller]`). Deliberately not `#[track_caller]` itself — passed
 /// by name to `map_err` it would record `FnOnce::call_once`, not the caller.
 fn probe_corrupt(e: At<HeicError>) -> At<ProbeError> {
-    e.map_error(ProbeError::Corrupt)
+    e.map_error(|error| match error {
+        HeicError::Truncated(_) => ProbeError::NeedMoreData,
+        other => ProbeError::Corrupt(other),
+    })
 }
 
 impl ImageInfo {
@@ -658,7 +661,7 @@ impl ImageInfo {
 
         // Extract CICP from colr nclx box on the primary item
         let (color_primaries, transfer_characteristics, matrix_coefficients, video_full_range) =
-            match container.item_nclx(primary_item.id) {
+            match container.rendition_nclx(&primary_item) {
                 Some(heif::ColorInfo::Nclx {
                     color_primaries,
                     transfer_characteristics,
@@ -672,12 +675,12 @@ impl ImageInfo {
                 ),
                 _ => (2, 2, 2, false), // unspecified defaults
             };
-        let has_icc_profile = container.item_icc(primary_item.id).is_some();
+        let icc_profile = container.rendition_icc(&primary_item).map(<[u8]>::to_vec);
+        let has_icc_profile = icc_profile.is_some();
 
         // Extract raw metadata bytes
-        let exif = Self::extract_exif_from_container(&container);
+        let exif = container.exif_data().map(Cow::into_owned);
         let xmp = Self::extract_xmp_from_container(&container);
-        let icc_profile = container.item_icc(primary_item.id).map(<[u8]>::to_vec);
 
         // Try to get info from HEVC config (fast path for direct HEVC items)
         if let Some(ref config) = primary_item.hevc_config
@@ -852,29 +855,6 @@ impl ImageInfo {
             xmp,
             icc_profile,
         })
-    }
-
-    /// Extract EXIF TIFF bytes from a pre-parsed HEIF container.
-    fn extract_exif_from_container(container: &heif::HeifContainer<'_>) -> Option<Vec<u8>> {
-        for info in &container.item_infos {
-            if info.item_type != FourCC(*b"Exif") {
-                continue;
-            }
-            let Ok(exif_data) = container.get_item_data(info.item_id) else {
-                continue;
-            };
-            if exif_data.len() < 4 {
-                continue;
-            }
-            let tiff_offset =
-                u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]])
-                    as usize;
-            let tiff_start = 4 + tiff_offset;
-            if tiff_start < exif_data.len() {
-                return Some(exif_data[tiff_start..].to_vec());
-            }
-        }
-        None
     }
 
     /// Extract XMP XML bytes from a pre-parsed HEIF container.
@@ -1220,7 +1200,7 @@ impl DecoderConfig {
         let primary_item = container
             .primary_item()
             .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
-        Ok(container.item_icc(primary_item.id).map(<[u8]>::to_vec))
+        Ok(container.rendition_icc(&primary_item).map(<[u8]>::to_vec))
     }
 
     /// Decode the thumbnail image from a HEIC file.

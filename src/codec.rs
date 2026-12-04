@@ -1422,8 +1422,8 @@ impl HeicStreamDecoder {
             .dimensions
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-        // Color override from grid item's colr nclx
-        let color_override = match container.item_nclx(primary_item.id) {
+        // Color override from the grid or its tiles
+        let color_override = match container.rendition_nclx(&primary_item) {
             Some(ColorInfo::Nclx {
                 full_range,
                 matrix_coefficients,
@@ -1869,7 +1869,7 @@ fn with_container_color(
 ) -> ImageInfo {
     info = with_source_cicp(info, pi, native_cicp(pi, Some(container)));
     if let Some(item) = primary_item
-        && let Some(icc) = container.item_icc(item.id)
+        && let Some(icc) = container.rendition_icc(item)
     {
         info = info
             .with_icc_profile(icc.to_vec())
@@ -1894,7 +1894,10 @@ fn native_cicp(
     pi: &crate::ImageInfo,
     container: Option<&crate::heif::HeifContainer<'_>>,
 ) -> Option<Cicp> {
-    if let Some(cicp) = container.and_then(|c| item_cicp(c, c.base_rendition_item()?.id)) {
+    if let Some(cicp) = container.and_then(|c| {
+        let primary = c.base_rendition_item()?;
+        nclx_to_cicp(c.rendition_nclx(&primary)?)
+    }) {
         return Some(cicp);
     }
     (pi.color_primaries != 2 || pi.transfer_characteristics != 2 || pi.matrix_coefficients != 2)
@@ -1909,12 +1912,16 @@ fn native_cicp(
 }
 
 fn item_cicp(container: &crate::heif::HeifContainer<'_>, item: u32) -> Option<Cicp> {
+    nclx_to_cicp(container.item_nclx(item)?)
+}
+
+fn nclx_to_cicp(color: &crate::heif::ColorInfo) -> Option<Cicp> {
     let crate::heif::ColorInfo::Nclx {
         color_primaries,
         transfer_characteristics,
         matrix_coefficients,
         full_range,
-    } = container.item_nclx(item)?
+    } = color
     else {
         return None;
     };
@@ -1946,25 +1953,7 @@ fn with_source_cicp(mut info: ImageInfo, pi: &crate::ImageInfo, cicp: Option<Cic
 fn extract_exif_from_container(
     container: &crate::heif::HeifContainer<'_>,
 ) -> Option<alloc::vec::Vec<u8>> {
-    use crate::heif::FourCC;
-    for item_info in &container.item_infos {
-        if item_info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(item_info.item_id) else {
-            continue;
-        };
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Some(exif_data[tiff_start..].to_vec());
-        }
-    }
-    None
+    container.exif_data().map(Cow::into_owned)
 }
 
 /// Extract XMP data from a pre-parsed HEIF container.

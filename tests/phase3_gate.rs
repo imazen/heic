@@ -589,6 +589,19 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
     let origin = stored.pixels().origin().unwrap();
     assert_eq!(origin.cicp(), Some(Cicp::new(1, 1, 1, false)));
     assert_eq!(origin.icc().map(AsRef::as_ref), Some(icc.as_slice()));
+    // Adding ICC changes color authority while the same nclx drives
+    // the conversion to packed RGB.
+    let mut nclx_only = image(GREY, W, H, 8, 0);
+    nclx_only.properties.push(nclx(1, 1, 1, false));
+    let nclx_only = heif(&[nclx_only], &[]);
+    let expected = decode(
+        &nclx_only,
+        OrientationHint::Preserve,
+        GainMapRender::BaseOnly,
+    );
+    for y in 0..H {
+        assert_eq!(stored.pixels().row(y), expected.pixels().row(y));
+    }
     let hdr = stored.pixels().hdr();
     assert_eq!(
         hdr.content_light_level,

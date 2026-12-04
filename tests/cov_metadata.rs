@@ -18,7 +18,7 @@
 
 #![cfg(all(feature = "backend-rust", feature = "std"))]
 
-use heic::{DecoderConfig, HeicError, ImageInfo, ProbeError};
+use heic::{DecoderConfig, HeicError, ImageInfo, PixelLayout, ProbeError};
 use std::borrow::Cow;
 
 const APPLE_HDR: &str = "testdata/apple-hdr/hdr-sample.heic";
@@ -216,6 +216,27 @@ fn extract_icc_present_is_valid_profile() {
         info.icc_profile.as_deref(),
         Some(icc.as_slice()),
         "ImageInfo.icc_profile and extract_icc must agree byte-for-byte"
+    );
+}
+
+#[test]
+fn restricted_icc_reaches_the_probe_and_extractor() {
+    let original = read_fixture(APPLE_HDR);
+    let mut restricted = original.clone();
+    let colr = restricted
+        .windows(8)
+        .position(|window| window == b"colrprof")
+        .expect("fixture has a prof box");
+    restricted[colr + 4..colr + 8].copy_from_slice(b"rICC");
+    let cfg = DecoderConfig::new();
+    let expected = cfg.extract_icc(&original).unwrap().unwrap();
+    assert_eq!(cfg.extract_icc(&restricted).unwrap().unwrap(), expected);
+    let info = ImageInfo::from_bytes(&restricted).unwrap();
+    assert_eq!(info.icc_profile.as_deref(), Some(expected.as_slice()));
+    let rgb = cfg.decode(&original, PixelLayout::Rgb8).unwrap();
+    assert_eq!(
+        cfg.decode(&restricted, PixelLayout::Rgb8).unwrap().data,
+        rgb.data
     );
 }
 

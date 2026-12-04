@@ -20,6 +20,6 @@ pub use parser::{HeifContainer, Item, ItemType, parse};
 pub(crate) use boxes::{Box as BmffBox, BoxHeader, ItemInfo, ItemLocation};
 #[cfg(feature = "inventory")]
 pub(crate) use parser::{
-    TrackRole, iloc_entries, iloc_layout, moov_track_roles, parse_infe, parse_property,
-    parse_traced,
+    TrackRole, exif_tiff_start, iloc_entries, iloc_layout, moov_track_roles, parse_infe,
+    parse_property, parse_traced,
 };

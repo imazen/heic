@@ -1614,7 +1614,7 @@ enum Role {
     Component { nclx: bool },
     /// A tile of an HEVC grid: only the first tile's `hvcC` and `ispe` are
     /// consulted (decode.rs `decode_grid`).
-    HevcGridTile { first: bool },
+    HevcGridTile { first: bool, nclx: bool, icc: bool },
     /// The alpha plane (decode.rs `decode_alpha_plane`).
     Alpha,
     /// The gain-map item when only its dimensions are reported.
@@ -1966,7 +1966,7 @@ impl Model {
                 m.set_item(
                     info.item_id,
                     Disposition::Dropped,
-                    "the 4-byte TIFF-header offset is missing or points past the item, so heic drops this EXIF",
+                    "the Exif item has neither an in-bounds TIFF offset nor a recognizable raw TIFF header",
                 );
             }
         }
@@ -2047,12 +2047,24 @@ impl Model {
                     .first()
                     .and_then(|&t| c.get_item(t))
                     .is_some_and(|t| t.hevc_config.is_some());
+                let inherited_nclx = !below && c.rendition_nclx(&item).is_some();
+                let inherited_icc = role == Role::Primary
+                    && c.item_icc(id).is_none()
+                    && c.rendition_icc(&item).is_some();
                 for (i, &t) in tiles.iter().enumerate() {
                     if hevc {
                         // decode.rs `decode_grid`: HEVC tiles decode from
                         // their bytes with the first tile's configuration.
                         self.set_item(t, data_disp, format!("HEVC grid tile of item {id}"));
-                        self.props_of(c, t, Role::HevcGridTile { first: i == 0 });
+                        self.props_of(
+                            c,
+                            t,
+                            Role::HevcGridTile {
+                                first: i == 0,
+                                nclx: inherited_nclx,
+                                icc: inherited_icc,
+                            },
+                        );
                         self.hevc_cfg.entry(t).or_insert(tiles[0]);
                     } else {
                         self.visit_image(
@@ -2241,6 +2253,15 @@ impl Model {
             // treat each codec field separately.
             let winners: Vec<usize> = if all {
                 idxs.clone()
+            } else if slot == Slot::Colr {
+                let mut seen = [false; 2];
+                idxs.iter()
+                    .copied()
+                    .filter(|&i| {
+                        let icc = is_icc_property(&c.properties[i]);
+                        !core::mem::replace(&mut seen[usize::from(icc)], true)
+                    })
+                    .collect()
             } else if slot == Slot::Codec {
                 let mut last: BTreeMap<u8, usize> = BTreeMap::new();
                 for &i in &idxs {
@@ -2258,13 +2279,22 @@ impl Model {
             };
             for &i in &idxs {
                 if !winners.contains(&i) {
-                    let last = winners.last().copied().unwrap_or(i);
+                    let winner = if slot == Slot::Colr {
+                        let icc = is_icc_property(&c.properties[i]);
+                        winners
+                            .iter()
+                            .copied()
+                            .find(|&j| is_icc_property(&c.properties[j]) == icc)
+                    } else {
+                        winners.last().copied()
+                    }
+                    .unwrap_or(i);
                     self.set_prop(
                         i,
                         Disposition::Dropped,
                         format!(
                             "superseded for item {id} by property #{} of the same kind",
-                            last + 1
+                            winner + 1
                         ),
                     );
                     continue;
@@ -2300,6 +2330,10 @@ fn set<K: Ord>(map: &mut BTreeMap<K, Use>, key: K, disp: Disposition, why: Strin
     }
 }
 
+fn is_icc_property(property: &ItemProperty) -> bool {
+    matches!(property, ItemProperty::ColorInfo(ColorInfo::IccProfile(_)))
+}
+
 /// What a property decides for an item in `role`, or `None` when that role
 /// does not consult it.
 fn prop_use(
@@ -2310,7 +2344,7 @@ fn prop_use(
 ) -> Option<(Disposition, &'static str)> {
     use Disposition as D;
     use MetadataKind as K;
-    let icc = matches!(prop, ItemProperty::ColorInfo(ColorInfo::IccProfile(_)));
+    let icc = is_icc_property(prop);
     // parser.rs `find_auxiliary_items` reads auxC only for items that
     // `auxl`-reference the primary; nothing reads it for an image's own
     // decode.
@@ -2373,7 +2407,20 @@ fn prop_use(
             ),
         }),
         // decode.rs `decode_grid`.
-        Role::HevcGridTile { first } => Some(match slot {
+        Role::HevcGridTile {
+            first,
+            nclx,
+            icc: inherits_icc,
+        } => Some(match slot {
+            Slot::Colr if icc && inherits_icc && opts.keep_icc => {
+                (D::Metadata(K::Icc), "ICC profile shared by the grid tiles")
+            }
+            Slot::Colr if icc && inherits_icc => {
+                (D::Dropped, "ICC profile removed by the DecodePolicy")
+            }
+            Slot::Colr if !icc && nclx => {
+                (D::Metadata(K::Cicp), "nclx colour shared by the grid tiles")
+            }
             Slot::Ispe | Slot::Codec if first => (
                 D::Structure,
                 "first HEVC grid tile: its configuration and size apply to every tile",
@@ -2418,17 +2465,10 @@ fn exif_item(c: &HeifContainer<'_>) -> Option<u32> {
         .map(|i| i.item_id)
 }
 
-/// Whether `extract_exif_from_container` can use this Exif item: its data
-/// resolves and its 4-byte TIFF-header offset points inside it.
+/// Whether the Exif item resolves to a TIFF payload.
 fn exif_usable(c: &HeifContainer<'_>, id: u32) -> bool {
-    let Ok(data) = c.get_item_data(id) else {
-        return false;
-    };
-    if data.len() < 4 {
-        return false;
-    }
-    let tiff_offset = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    4usize.saturating_add(tiff_offset) < data.len()
+    c.get_item_data(id)
+        .is_ok_and(|data| heif::exif_tiff_start(&data).is_some())
 }
 
 fn is_xmp(info: &ItemInfo) -> bool {
@@ -3518,33 +3558,30 @@ impl Walker<'_> {
                 }
             } else {
                 match (typ.as_ref(), disp) {
-                    // codec.rs `extract_exif_from_container` reports the
-                    // bytes from 4 + offset on.
                     (Some(b"Exif"), Disposition::Metadata(kind)) => {
-                        let d = self.item_bytes(&spans);
-                        if let Some(off) = be32(&d, 0) {
-                            let tiff = 4u64.saturating_add(off);
-                            if tiff < total {
+                        let data = self.item_bytes(&spans);
+                        if let Some(tiff) = heif::exif_tiff_start(&data).map(|n| n as u64) {
+                            if tiff > 0 {
                                 segs.push((
                                     0..4,
                                     Some(Disposition::Structure),
                                     "exif_tiff_header_offset".to_string(),
                                 ));
-                                if off > 0 {
+                                if tiff > 4 {
                                     segs.push((
                                         4..tiff,
                                         Some(Disposition::Dropped),
                                         "bytes the TIFF-header offset skips".to_string(),
                                     ));
                                 }
-                                let why = if kind == MetadataKind::Exif {
-                                    "TIFF data, reported in ImageInfo"
-                                } else {
-                                    "TIFF data: heic reads its Apple MakerNote HDR headroom for the gain-map parameters; the EXIF itself is not reported"
-                                };
-                                segs.push((tiff..total, Some(disp), why.to_string()));
-                                tile = true;
                             }
+                            let why = if kind == MetadataKind::Exif {
+                                "TIFF data, reported in ImageInfo"
+                            } else {
+                                "TIFF data: heic reads its Apple MakerNote HDR headroom for the gain-map parameters; the EXIF itself is not reported"
+                            };
+                            segs.push((tiff..total, Some(disp), why.to_string()));
+                            tile = true;
                         }
                     }
                     // codec.rs `extract_xmp_from_container` and decode.rs

@@ -473,7 +473,7 @@ fn decode_item(
             matrix_coefficients,
             color_primaries,
             transfer_characteristics,
-        }) = container.item_nclx(item.id)
+        }) = container.rendition_nclx(item)
     {
         frame.full_range = *full_range;
         frame.matrix_coeffs = *matrix_coefficients as u8;
@@ -1646,8 +1646,8 @@ pub(crate) fn try_decode_grid_streaming(
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
+    // Determine color conversion overrides from the grid or its tiles
+    let color_override = match container.rendition_nclx(&primary_item) {
         Some(ColorInfo::Nclx {
             full_range,
             matrix_coefficients,
@@ -1851,8 +1851,8 @@ pub(crate) fn try_decode_grid_to_sink(
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
+    // Determine color conversion overrides from the grid or its tiles
+    let color_override = match container.rendition_nclx(&primary_item) {
         Some(ColorInfo::Nclx {
             full_range,
             matrix_coefficients,
@@ -2521,34 +2521,7 @@ fn apply_clean_aperture(frame: &mut crate::hevc::DecodedFrame, clap: &CleanApert
 
 /// Extract EXIF TIFF data from HEIC container
 pub(crate) fn extract_exif<'a>(data: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
-    let container = heif::parse(data, &Unstoppable)?;
-
-    // Find Exif item(s)
-    for info in &container.item_infos {
-        if info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(info.item_id) else {
-            continue;
-        };
-        // HEIF EXIF format: 4 bytes big-endian offset to TIFF header, then data.
-        // The offset is from byte 4 (after the 4-byte offset field itself).
-        // Typically 0, meaning TIFF data starts at byte 4.
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Ok(Some(match exif_data {
-                Cow::Borrowed(b) => Cow::Borrowed(&b[tiff_start..]),
-                Cow::Owned(v) => Cow::Owned(v[tiff_start..].to_vec()),
-            }));
-        }
-    }
-
-    Ok(None)
+    Ok(heif::parse(data, &Unstoppable)?.exif_data())
 }
 
 /// Decode thumbnail image from HEIC container

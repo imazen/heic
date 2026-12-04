@@ -467,7 +467,7 @@ fn synthetic_heic() -> Vec<u8> {
         ]),
     );
     // item 1: hvcC, ispe, colr nclx, colr rICC, irot, pixi, clli, colr prof
-    // (the later colr supersedes the nclx); item 7: hvcC, ispe 16.
+    // (the ICC supplies color space and nclx supplies matrix/range); item 7: hvcC, ispe 16.
     let ipma = full(
         b"ipma",
         0,
@@ -643,7 +643,7 @@ box meta 24..928 structure
           coded-unit 0x5 593..595 malformed \"user_data_unregistered\"
       property ispe 595..618 structure
         gap - 615..618 dropped
-      property colr 618..637 dropped \"nclx\"
+      property colr 618..637 metadata(cicp) \"nclx\"
       property colr 637..665 malformed \"rICC\"
       property irot 665..674 metadata(orientation)
       property pixi 674..690 unknown
