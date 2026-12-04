@@ -13,6 +13,8 @@
 //! | `StreamingDecode` | [`HeicStreamDecoder`] |
 //! | `AnimationFrameDecoder` | `Unsupported<HeicError>` (HEIC has no animation) |
 
+mod apple_gain;
+
 use alloc::borrow::Cow;
 
 use zencodec::advanced::Supplements;
@@ -1986,7 +1988,7 @@ fn extract_xmp_from_container(
 }
 
 /// Apple HDR gain-map parameters from the primary item's EXIF MakerNote
-/// headroom (`ultrahdr_core::{parse_exif_for_apple_hdr, from_apple_headroom}`).
+/// headroom (`zenmeta::apple`).
 ///
 /// Legacy Apple aux-item HEICs carry no ISO 21496-1 payload and no `hdrgm:`
 /// XMP — the MakerNote HDR headroom is their canonical parameter source
@@ -2181,7 +2183,6 @@ fn reconstruct_hdr_base(
     preferred: &[PixelFormat],
     pulse: &dyn Pulse,
 ) -> Result<(PixelBuf, ImageInfo), At<HeicError>> {
-    use ultrahdr_core::gainmap::{HdrOutputFormat, apply_gainmap};
     use zenpixels::{ColorSpace, DiffuseWhite, Primaries, Transfer};
     use zenpixels_convert::gainmap::{GainMapApplyConfig, apply_gain_map_with};
 
@@ -2190,7 +2191,6 @@ fn reconstruct_hdr_base(
         .iter()
         .any(|d| d.layout().sample() == SampleType::F16);
     let params = &gain_info.params;
-    let boost = target.unwrap_or_else(|| ultrahdr_core::full_reconstruction_boost(params));
     let origin = base.origin().clone();
     let mut hdr = if gain.origin == crate::GainMapOrigin::HeifTmap {
         let pixels = gain_map_pixels(gain.data, gain.width, gain.height, gain.channels)?;
@@ -2223,8 +2223,8 @@ fn reconstruct_hdr_base(
             HeicError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
         })?
     } else {
-        // UltraHDR accepts sRGB-coded RGB. Use the recognized ICC gamut
-        // for Apple images, while keeping the original profile as provenance.
+        // Use the recognized ICC gamut for Apple images and retain the
+        // original profile on the output's color origin.
         let primaries = match &base.format().color() {
             ColorSpace::Icc { profile, .. } => zenpixels::icc::IccIdentification::from_icc(profile)
                 .filter(|id| id.transfer() == Transfer::Srgb)
@@ -2237,19 +2237,7 @@ fn reconstruct_hdr_base(
         let base = base
             .relabel_color(color)
             .map_err_at(|_| HeicError::InvalidData("invalid Apple gain-map base color"))?;
-        let gain = ultrahdr_core::GainMap {
-            width: gain.width,
-            height: gain.height,
-            channels: gain.channels,
-            data: gain.data,
-        };
-        let format = if wants_f16 {
-            HdrOutputFormat::LinearF16
-        } else {
-            HdrOutputFormat::LinearFloat
-        };
-        apply_gainmap(&base, &gain, params, boost, format, pulse)
-            .map_err_at(|_| HeicError::InvalidData("Apple gain-map apply failed"))?
+        apple_gain::reconstruct(&base, &gain, params, target, wants_f16, pulse)?
     };
     crate::error::check_stop(pulse)?;
     let cll = zenpixels_convert::measure_content_light_level(

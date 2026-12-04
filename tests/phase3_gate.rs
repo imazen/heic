@@ -679,6 +679,27 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
             target_headroom: None,
         },
     );
+    let half = HeicDecoderConfig::new()
+        .job()
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .decoder(data.as_slice().into(), &[PixelFormat::RGBAF16_LINEAR])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(
+        half.pixel_format().layout(),
+        zenpixels::SampleLayout::RGBAF16
+    );
+    let opaque = 225;
+    let half_row = half.pixels().row(opaque / W);
+    let a = (opaque % W) as usize * 8 + 6;
+    assert_eq!(
+        u16::from_ne_bytes(half_row[a..a + 2].try_into().unwrap()),
+        0x3c00
+    );
     let view = unity.pixels();
     assert!(matches!(
         view.format().color(),
@@ -704,7 +725,10 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
         .params
         .alternate_hdr_headroom()
         .to_f64();
-    let factor = (80.0 / 255.0 * stops).exp2();
+    let gain_sample = ((80.0f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let factor = 1.0 + (stops.exp2() - 1.0) * gain_sample;
+    let gain_codes = DecoderConfig::new().decode_gain_map(&data).unwrap();
+    assert!(gain_codes.data.iter().all(|&code| code == 80));
     for y in 0..H {
         let row = view.row_as::<f32>(y).unwrap().as_chunks::<4>().0;
         let bright = full.pixels().row_as::<f32>(y).unwrap().as_chunks::<4>().0;
@@ -723,8 +747,14 @@ fn apple_one_times_gain_is_exact_linear_base_and_separate_from_nominal_capacity(
                 ((f64::from(encoded) + 0.055) / 1.055).powf(2.4)
             };
             assert!((f64::from(linear) - mathematically_linear).abs() < 5e-6);
-            let expected = (f64::from(linear) + 1.0 / 64.0) * factor - 1.0 / 64.0;
-            assert!((f64::from(hdr[0]) - expected).abs() < 3e-6);
+            let expected = f64::from(linear) * factor;
+            assert!(
+                hdr[..3]
+                    .iter()
+                    .all(|&code| (f64::from(code) - expected).abs() < 3e-6),
+                "({x}, {y}) got {}, expected {expected}",
+                hdr[0]
+            );
             assert_eq!(hdr[3].to_bits(), encoded.to_bits());
             let nits = f64::from(hdr[0]) * 203.0;
             peak = peak.max(nits);
