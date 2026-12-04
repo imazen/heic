@@ -1946,25 +1946,7 @@ fn with_source_cicp(mut info: ImageInfo, pi: &crate::ImageInfo, cicp: Option<Cic
 fn extract_exif_from_container(
     container: &crate::heif::HeifContainer<'_>,
 ) -> Option<alloc::vec::Vec<u8>> {
-    use crate::heif::FourCC;
-    for item_info in &container.item_infos {
-        if item_info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(item_info.item_id) else {
-            continue;
-        };
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Some(exif_data[tiff_start..].to_vec());
-        }
-    }
-    None
+    container.exif_data().map(Cow::into_owned)
 }
 
 /// Extract XMP data from a pre-parsed HEIF container.

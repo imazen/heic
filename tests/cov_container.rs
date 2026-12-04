@@ -18,7 +18,7 @@
 //! These tests don't relax any expectation: a malformed input that the parser
 //! is documented to reject is asserted to be rejected with the right variant.
 
-use heic::{DecoderConfig, ImageInfo, PixelLayout, ProbeError};
+use heic::{DecoderConfig, HeicError, ImageInfo, PixelLayout, ProbeError};
 use std::path::{Path, PathBuf};
 
 fn manifest_dir() -> PathBuf {
@@ -241,44 +241,34 @@ fn probe_valid_ftyp_no_meta_has_no_primary() {
     );
 }
 
-/// A `meta` box declaring a size far larger than the bytes that follow. The
-/// box iterator must reject the over-long box (box_end > data.len()) and stop
-/// rather than reading out of bounds — the net effect is "no primary item",
-/// reported as a clean Err with no panic and no hang.
+/// A metadata box that extends beyond the available input needs more bytes.
 #[test]
-fn probe_meta_with_oversized_declared_size_no_panic() {
+fn probe_meta_with_oversized_declared_size_needs_more_data() {
     let mut data = ftyp(b"heic", &[b"mif1", b"heic"]);
-    // meta box header claiming 0x7FFF_FFFF bytes but only a few real bytes.
-    data.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+    data.extend_from_slice(&32u32.to_be_bytes());
     data.extend_from_slice(b"meta");
-    data.extend_from_slice(&[0u8; 8]); // far fewer than declared
-    // Must not panic, must not hang, must be a clean rejection.
-    let r = ImageInfo::from_bytes(&data);
-    assert!(r.is_err(), "oversized meta should not yield a usable image");
-    assert!(
-        DecoderConfig::new()
-            .decode(&data, PixelLayout::Rgba8)
-            .is_err()
-    );
+    data.extend_from_slice(&[0u8; 8]);
+    assert_truncated_container(&data);
 }
 
-/// A `meta` box using the 64-bit extended-size form (`size32 == 1`) but
-/// truncated before the 8-byte large-size field can be read. The box iterator
-/// must bail (returns None) instead of indexing past the end.
+/// The extended-size field is itself part of the required box header.
 #[test]
-fn probe_extended_size_meta_truncated_no_panic() {
+fn probe_extended_size_meta_truncated_needs_more_data() {
     let mut data = ftyp(b"heic", &[b"mif1", b"heic"]);
-    data.extend_from_slice(&1u32.to_be_bytes()); // size32 == 1 -> 64-bit size
+    data.extend_from_slice(&1u32.to_be_bytes());
     data.extend_from_slice(b"meta");
-    data.extend_from_slice(&[0u8; 4]); // only 4 of the needed 8 large-size bytes
-    let r = ImageInfo::from_bytes(&data);
-    assert!(r.is_err());
-    // decode path walks the same iterator.
-    assert!(
-        DecoderConfig::new()
-            .decode(&data, PixelLayout::Rgba8)
-            .is_err()
-    );
+    data.extend_from_slice(&[0u8; 4]);
+    assert_truncated_container(&data);
+}
+
+fn assert_truncated_container(data: &[u8]) {
+    let probe = ImageInfo::from_bytes(data).unwrap_err();
+    assert!(matches!(probe.error(), ProbeError::NeedMoreData));
+    let decode = DecoderConfig::new().decode(data, PixelLayout::Rgba8);
+    assert!(matches!(
+        decode.err().unwrap().error(),
+        HeicError::Truncated(_)
+    ));
 }
 
 /// A box whose 32-bit size field is `0` ("extends to end of file"). The

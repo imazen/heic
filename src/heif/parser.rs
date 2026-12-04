@@ -401,6 +401,24 @@ impl<'a> HeifContainer<'a> {
         Ok(Cow::Owned(buf))
     }
 
+    /// Find the first usable Exif item and return its TIFF bytes.
+    pub(crate) fn exif_data(&self) -> Option<Cow<'a, [u8]>> {
+        self.item_infos
+            .iter()
+            .filter(|info| info.item_type == FourCC(*b"Exif"))
+            .find_map(|info| {
+                let data = self.get_item_data(info.item_id).ok()?;
+                let start = exif_tiff_start(&data)?;
+                Some(match data {
+                    Cow::Borrowed(data) => Cow::Borrowed(&data[start..]),
+                    Cow::Owned(mut data) => {
+                        data.drain(..start);
+                        Cow::Owned(data)
+                    }
+                })
+            })
+    }
+
     /// Find auxiliary items that reference a given target item, filtered by aux type prefix.
     ///
     /// `auxl` references point FROM the auxiliary item TO the primary item.
@@ -493,6 +511,19 @@ impl<'a> HeifContainer<'a> {
     }
 }
 
+/// Exif normally starts with a big-endian offset measured from byte four.
+pub(crate) fn exif_tiff_start(data: &[u8]) -> Option<usize> {
+    let header = data.get(..4)?;
+    // Older writers, including the Nokia conformance files, can store TIFF
+    // directly. Require the complete fixed header and a classic TIFF marker.
+    if data.len() >= 8 && matches!(header, b"MM\0*" | b"II*\0") {
+        return Some(0);
+    }
+    let offset = u32::from_be_bytes(header.try_into().ok()?) as usize;
+    let start = 4usize.checked_add(offset)?;
+    (start < data.len()).then_some(start)
+}
+
 /// Parse a HEIF container
 pub fn parse<'a>(data: &'a [u8], stop: &dyn Stop) -> Result<HeifContainer<'a>> {
     parse_traced(data, stop, &mut None)
@@ -543,8 +574,27 @@ pub(crate) fn parse_traced<'a>(
     let mut moov_box: Option<Box<'a>> = None;
 
     // Parse top-level boxes
-    for top_box in BoxIterator::new(data) {
+    let mut boxes = BoxIterator::top_level(data);
+    loop {
+        let start = boxes.position();
+        let Some(top_box) = boxes.next() else { break };
         check_stop(stop)?;
+        let top_box = match top_box {
+            // Some files address raw trailing bytes with a file-relative
+            // extent. Those bytes can look like an incomplete box header.
+            Err(e)
+                if has_meta
+                    && matches!(e.error(), HeicError::Truncated(_))
+                    && has_raw_trailer_extent(&container, start, stop)? =>
+            {
+                break;
+            }
+            Err(e) => {
+                *failed = Some(start..data.len());
+                return Err(e);
+            }
+            Ok(b) => b,
+        };
         match top_box.box_type() {
             FourCC::FTYP => parse_ftyp(&top_box, &mut container)
                 .inspect_err(|_| mark_failed(failed, data, &top_box))?,
@@ -577,6 +627,38 @@ pub(crate) fn parse_traced<'a>(
     }
 
     Ok(container)
+}
+
+fn has_raw_trailer_extent(
+    container: &HeifContainer<'_>,
+    trailer_start: usize,
+    stop: &dyn Stop,
+) -> Result<bool> {
+    let box_type = &container.data[trailer_start + 4..trailer_start + 8];
+    if matches!(box_type, b"ftyp" | b"meta" | b"moov" | b"mdat") {
+        return Ok(false);
+    }
+    let file_end = container.data.len() as u64;
+    for location in &container.item_locations {
+        check_stop(stop)?;
+        if location.construction_method != 0 {
+            continue;
+        }
+        if location.extents.iter().any(|&(offset, len)| {
+            len != 0
+                && location
+                    .base_offset
+                    .checked_add(offset)
+                    .is_some_and(|start| {
+                        start >= trailer_start as u64
+                            && start <= file_end
+                            && len <= file_end - start
+                    })
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn parse_ftyp(ftyp: &Box<'_>, container: &mut HeifContainer<'_>) -> Result<()> {
@@ -644,6 +726,7 @@ fn parse_meta<'a>(
 
     for child in BoxIterator::new(content) {
         check_stop(stop)?;
+        let child = child?;
         let result = match child.box_type() {
             FourCC::PITM => parse_pitm(&child, container),
             FourCC::ILOC => parse_iloc(&child, container, stop).map(|_| ()),
@@ -749,20 +832,23 @@ fn parse_iloc_inner(
         )));
     }
 
+    let id_size = if version < 2 { 2 } else { 4 };
+    let header_bytes = id_size + 2 * usize::from(version >= 1) + 4 + usize::from(base_offset_size);
+    let extent_bytes =
+        usize::from(index_size) + usize::from(offset_size) + usize::from(length_size);
     let store = container.is_some();
     let mut locations = 0usize;
     if let Some(c) = container.as_deref_mut() {
         c.item_locations
-            .try_reserve(item_count as usize)
+            .try_reserve((item_count as usize).min((content.len() - pos) / header_bytes))
             .map_err(|_| at!(HeicError::OutOfMemory))?;
     }
 
     for _ in 0..item_count {
         check_stop(stop)?;
 
-        let id_size = if version < 2 { 2usize } else { 4 };
-        if pos + id_size > content.len() {
-            break;
+        if content.len() - pos < header_bytes {
+            return Err(at!(HeicError::Truncated("iloc item header")));
         }
         let item_id = if version < 2 {
             let id = u16::from_be_bytes([content[pos], content[pos + 1]]) as u32;
@@ -780,9 +866,6 @@ fn parse_iloc_inner(
         };
 
         let construction_method = if version >= 1 {
-            if pos + 2 > content.len() {
-                break;
-            }
             let method = content[pos + 1] & 0xF;
             pos += 2;
             method
@@ -790,25 +873,15 @@ fn parse_iloc_inner(
             0
         };
 
-        // Data reference index (2 bytes) - skip
-        if pos + 2 > content.len() {
-            break;
-        }
+        // Skip the data reference index.
         pos += 2;
 
         let base_offset = read_sized_int(content, &mut pos, base_offset_size as usize);
 
-        if pos + 2 > content.len() {
-            break;
-        }
         let extent_count = u16::from_be_bytes([content[pos], content[pos + 1]]);
         pos += 2;
 
-        if u32::from(extent_count) > MAX_EXTENTS_PER_ITEM {
-            return Err(at!(HeicError::LimitExceeded(
-                "extent count per item exceeds limit"
-            )));
-        }
+        check_extent_fields(extent_count, extent_bytes, content.len() - pos)?;
 
         let mut extents = Vec::new();
         if store {
@@ -817,14 +890,8 @@ fn parse_iloc_inner(
                 .map_err(|_| at!(HeicError::OutOfMemory))?;
         }
         for _ in 0..extent_count {
-            if version >= 1 && index_size > 0 {
-                // Extent index - skip
-                if pos + index_size as usize > content.len() {
-                    break;
-                }
-                pos += index_size as usize;
-            }
-
+            // The index is only present on versions 1 and 2.
+            pos += usize::from(index_size);
             let extent_offset = read_sized_int(content, &mut pos, offset_size as usize);
             let extent_length = read_sized_int(content, &mut pos, length_size as usize);
             if store {
@@ -844,6 +911,23 @@ fn parse_iloc_inner(
     }
 
     Ok((locations, pos))
+}
+
+fn check_extent_fields(count: u16, bytes_per_extent: usize, available: usize) -> Result<()> {
+    if u32::from(count) > MAX_EXTENTS_PER_ITEM {
+        return Err(at!(HeicError::LimitExceeded(
+            "extent count per item exceeds limit"
+        )));
+    }
+    if bytes_per_extent == 0 && count > 1 {
+        return Err(at!(HeicError::InvalidContainer(
+            "repeated extents without encoded fields"
+        )));
+    }
+    if usize::from(count) * bytes_per_extent > available {
+        return Err(at!(HeicError::Truncated("iloc extent fields")));
+    }
+    Ok(())
 }
 
 /// The item locations one `iloc` box declares, parsed exactly as [`parse`]
@@ -933,6 +1017,7 @@ fn parse_iinf(iinf: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
     let mut infe_count = 0;
     for child in BoxIterator::new(remaining) {
         check_stop(stop)?;
+        let child = child?;
         if child.box_type() == FourCC::INFE
             && let Ok(info) = parse_infe(&child)
         {
@@ -1044,6 +1129,7 @@ fn parse_iprp(
     let file = container.data;
     for child in BoxIterator::new(iprp.content) {
         check_stop(stop)?;
+        let child = child?;
         let result = match child.box_type() {
             FourCC::IPCO => parse_ipco(&child, container, stop),
             FourCC::IPMA => parse_ipma(&child, container, stop),
@@ -1058,6 +1144,7 @@ fn parse_ipco(ipco: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
     // Properties are stored in order - index is implicit (1-based in ipma, 0-based here)
     for (prop_count, child) in BoxIterator::new(ipco.content).enumerate() {
         check_stop(stop)?;
+        let child = child?;
         if prop_count >= MAX_PROPERTIES as usize {
             return Err(at!(HeicError::LimitExceeded(
                 "property count exceeds limit"
@@ -1511,6 +1598,7 @@ fn parse_iref(iref: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
     // iref contains child boxes, each is a reference type
     for child in BoxIterator::new(remaining) {
         check_stop(stop)?;
+        let child = child?;
         let ref_type = child.box_type();
         let data = child.content;
         let mut pos = 0;
@@ -2205,6 +2293,7 @@ fn parse_moov_tracks(
 
     for child in BoxIterator::new(moov.content) {
         check_stop(stop)?;
+        let child = child?;
         if child.box_type() == FourCC::TRAK {
             // Cap the number of accepted tracks: each track holds
             // independent sample / chunk / stsc tables individually
@@ -2315,6 +2404,7 @@ fn parse_trak(trak: &Box<'_>, stop: &dyn Stop) -> Result<TrackInfo> {
 
     for child in BoxIterator::new(trak.content) {
         check_stop(stop)?;
+        let child = child?;
         match child.box_type() {
             FourCC::TKHD => parse_tkhd(&child, &mut info)?,
             FourCC::MDIA => parse_mdia(&child, &mut info, stop)?,
@@ -2392,6 +2482,7 @@ fn parse_tkhd(tkhd: &Box<'_>, info: &mut TrackInfo) -> Result<()> {
 fn parse_mdia(mdia: &Box<'_>, info: &mut TrackInfo, stop: &dyn Stop) -> Result<()> {
     for child in BoxIterator::new(mdia.content) {
         check_stop(stop)?;
+        let child = child?;
         match child.box_type() {
             FourCC::HDLR => parse_hdlr_track(&child, info)?,
             FourCC::MINF => parse_minf(&child, info, stop)?,
@@ -2417,6 +2508,7 @@ fn parse_hdlr_track(hdlr: &Box<'_>, info: &mut TrackInfo) -> Result<()> {
 fn parse_minf(minf: &Box<'_>, info: &mut TrackInfo, stop: &dyn Stop) -> Result<()> {
     for child in BoxIterator::new(minf.content) {
         check_stop(stop)?;
+        let child = child?;
         if child.box_type() == FourCC::STBL {
             parse_stbl(&child, info, stop)?;
         }
@@ -2428,6 +2520,7 @@ fn parse_minf(minf: &Box<'_>, info: &mut TrackInfo, stop: &dyn Stop) -> Result<(
 fn parse_stbl(stbl: &Box<'_>, info: &mut TrackInfo, stop: &dyn Stop) -> Result<()> {
     for child in BoxIterator::new(stbl.content) {
         check_stop(stop)?;
+        let child = child?;
         match child.box_type() {
             FourCC::STSD => parse_stsd_track(&child, info, stop)?,
             FourCC::STSZ => parse_stsz(&child, info)?,
@@ -2507,6 +2600,7 @@ fn parse_visual_sample_entry(
     let nested_data = &entry_data[min_visual_entry..];
     for child in BoxIterator::new(nested_data) {
         check_stop(stop)?;
+        let child = child?;
         match child.box_type() {
             FourCC::HVCC => {
                 info.hevc_config = Some(parse_hvcc(&child)?);
@@ -2831,6 +2925,35 @@ fn resolve_sample_offset(
     Err(at!(HeicError::InvalidData(
         "sample not found in stsc mapping"
     )))
+}
+
+#[cfg(test)]
+mod item_layout_tests {
+    use super::*;
+
+    #[test]
+    fn extent_storage_requires_encoded_fields() {
+        assert!(check_extent_fields(0, 0, 0).is_ok());
+        assert!(check_extent_fields(1, 0, 0).is_ok());
+        assert!(matches!(
+            check_extent_fields(2, 0, 0).unwrap_err().error(),
+            HeicError::InvalidContainer(_)
+        ));
+        assert!(check_extent_fields(2, 4, 8).is_ok());
+        assert!(matches!(
+            check_extent_fields(2, 4, 7).unwrap_err().error(),
+            HeicError::Truncated(_)
+        ));
+    }
+
+    #[test]
+    fn exif_offset_accepts_prefixed_and_legacy_tiff() {
+        assert_eq!(exif_tiff_start(b"MM\0*\0\0\0\x08"), Some(0));
+        assert_eq!(exif_tiff_start(b"II*\0\x08\0\0\0"), Some(0));
+        assert_eq!(exif_tiff_start(b"\0\0\0\x02..MM\0*\0\0\0\x08"), Some(6));
+        assert_eq!(exif_tiff_start(b"MM\0*"), None);
+        assert_eq!(exif_tiff_start(b"\xff\xff\xff\xff"), None);
+    }
 }
 
 #[cfg(test)]

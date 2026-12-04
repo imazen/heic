@@ -2,8 +2,10 @@
 
 #![allow(dead_code)]
 
+use crate::{HeicError, Result};
 use alloc::string::String;
 use alloc::vec::Vec;
+use whereat::at;
 
 /// Four-character code identifying a box type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,71 +171,88 @@ impl<'a> Box<'a> {
     }
 }
 
-/// Box iterator for parsing sequential boxes
+/// Box iterator for parsing sequential boxes.
 pub struct BoxIterator<'a> {
     data: &'a [u8],
     offset: usize,
+    top_level: bool,
 }
 
 impl<'a> BoxIterator<'a> {
-    /// Create a new box iterator
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, offset: 0 }
+        Self {
+            data,
+            offset: 0,
+            top_level: false,
+        }
+    }
+
+    pub fn top_level(data: &'a [u8]) -> Self {
+        Self {
+            top_level: true,
+            ..Self::new(data)
+        }
+    }
+
+    pub fn position(&self) -> usize {
+        self.offset
+    }
+
+    fn next_box(&mut self) -> Result<Box<'a>> {
+        let data = &self.data[self.offset..];
+        let size_32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let box_type = FourCC([data[4], data[5], data[6], data[7]]);
+        let (size, header_size) = match size_32 {
+            0 => (data.len() as u64, 8),
+            1 => {
+                let extended = data
+                    .get(8..16)
+                    .ok_or_else(|| at!(HeicError::Truncated("extended box size")))?;
+                (u64::from_be_bytes(extended.try_into().unwrap()), 16)
+            }
+            size => (u64::from(size), 8),
+        };
+        if size < header_size as u64 {
+            return Err(at!(HeicError::InvalidContainer(
+                "box size is smaller than its header"
+            )));
+        }
+
+        // A final mdat can be incomplete while the requested item's extents
+        // are present. Item reads validate each extent against the source.
+        let available = if size <= data.len() as u64 {
+            size as usize
+        } else if self.top_level && box_type == FourCC::MDAT {
+            data.len()
+        } else {
+            return Err(at!(HeicError::Truncated("box extends past its container")));
+        };
+        let content_offset = self.offset + header_size;
+        self.offset += available;
+        Ok(Box {
+            header: BoxHeader {
+                box_type,
+                size,
+                content_offset,
+            },
+            content: &data[header_size..available],
+        })
     }
 }
 
 impl<'a> Iterator for BoxIterator<'a> {
-    type Item = Box<'a>;
+    type Item = Result<Box<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset + 8 > self.data.len() {
+        // Some writers leave a short padding tail after the last box.
+        if self.data.len() - self.offset < 8 {
             return None;
         }
-
-        let data = &self.data[self.offset..];
-
-        // Read size (4 bytes, big-endian)
-        let size_32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        let box_type = FourCC::from_bytes(&data[4..8])?;
-
-        let (size, header_size): (u64, usize) = if size_32 == 1 {
-            // Extended size (64-bit)
-            if data.len() < 16 {
-                return None;
-            }
-            let ext_size = u64::from_be_bytes([
-                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
-            ]);
-            (ext_size, 16)
-        } else if size_32 == 0 {
-            // Box extends to end of file
-            ((self.data.len() - self.offset) as u64, 8)
-        } else {
-            (size_32 as u64, 8)
-        };
-
-        let size_usize = usize::try_from(size).ok()?;
-        if size_usize < header_size {
-            return None;
+        let result = self.next_box();
+        if result.is_err() {
+            self.offset = self.data.len();
         }
-        let box_end = self.offset.checked_add(size_usize)?;
-        if box_end > self.data.len() {
-            return None;
-        }
-
-        let content = &data[header_size..size_usize];
-
-        let box_item = Box {
-            header: BoxHeader {
-                box_type,
-                size,
-                content_offset: self.offset + header_size,
-            },
-            content,
-        };
-
-        self.offset = box_end;
-        Some(box_item)
+        Some(result)
     }
 }
 

@@ -1966,7 +1966,7 @@ impl Model {
                 m.set_item(
                     info.item_id,
                     Disposition::Dropped,
-                    "the 4-byte TIFF-header offset is missing or points past the item, so heic drops this EXIF",
+                    "the Exif item has neither an in-bounds TIFF offset nor a recognizable raw TIFF header",
                 );
             }
         }
@@ -2418,17 +2418,10 @@ fn exif_item(c: &HeifContainer<'_>) -> Option<u32> {
         .map(|i| i.item_id)
 }
 
-/// Whether `extract_exif_from_container` can use this Exif item: its data
-/// resolves and its 4-byte TIFF-header offset points inside it.
+/// Whether the Exif item resolves to a TIFF payload.
 fn exif_usable(c: &HeifContainer<'_>, id: u32) -> bool {
-    let Ok(data) = c.get_item_data(id) else {
-        return false;
-    };
-    if data.len() < 4 {
-        return false;
-    }
-    let tiff_offset = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    4usize.saturating_add(tiff_offset) < data.len()
+    c.get_item_data(id)
+        .is_ok_and(|data| heif::exif_tiff_start(&data).is_some())
 }
 
 fn is_xmp(info: &ItemInfo) -> bool {
@@ -3518,33 +3511,30 @@ impl Walker<'_> {
                 }
             } else {
                 match (typ.as_ref(), disp) {
-                    // codec.rs `extract_exif_from_container` reports the
-                    // bytes from 4 + offset on.
                     (Some(b"Exif"), Disposition::Metadata(kind)) => {
-                        let d = self.item_bytes(&spans);
-                        if let Some(off) = be32(&d, 0) {
-                            let tiff = 4u64.saturating_add(off);
-                            if tiff < total {
+                        let data = self.item_bytes(&spans);
+                        if let Some(tiff) = heif::exif_tiff_start(&data).map(|n| n as u64) {
+                            if tiff > 0 {
                                 segs.push((
                                     0..4,
                                     Some(Disposition::Structure),
                                     "exif_tiff_header_offset".to_string(),
                                 ));
-                                if off > 0 {
+                                if tiff > 4 {
                                     segs.push((
                                         4..tiff,
                                         Some(Disposition::Dropped),
                                         "bytes the TIFF-header offset skips".to_string(),
                                     ));
                                 }
-                                let why = if kind == MetadataKind::Exif {
-                                    "TIFF data, reported in ImageInfo"
-                                } else {
-                                    "TIFF data: heic reads its Apple MakerNote HDR headroom for the gain-map parameters; the EXIF itself is not reported"
-                                };
-                                segs.push((tiff..total, Some(disp), why.to_string()));
-                                tile = true;
                             }
+                            let why = if kind == MetadataKind::Exif {
+                                "TIFF data, reported in ImageInfo"
+                            } else {
+                                "TIFF data: heic reads its Apple MakerNote HDR headroom for the gain-map parameters; the EXIF itself is not reported"
+                            };
+                            segs.push((tiff..total, Some(disp), why.to_string()));
+                            tile = true;
                         }
                     }
                     // codec.rs `extract_xmp_from_container` and decode.rs

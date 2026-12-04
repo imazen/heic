@@ -2521,34 +2521,7 @@ fn apply_clean_aperture(frame: &mut crate::hevc::DecodedFrame, clap: &CleanApert
 
 /// Extract EXIF TIFF data from HEIC container
 pub(crate) fn extract_exif<'a>(data: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
-    let container = heif::parse(data, &Unstoppable)?;
-
-    // Find Exif item(s)
-    for info in &container.item_infos {
-        if info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(info.item_id) else {
-            continue;
-        };
-        // HEIF EXIF format: 4 bytes big-endian offset to TIFF header, then data.
-        // The offset is from byte 4 (after the 4-byte offset field itself).
-        // Typically 0, meaning TIFF data starts at byte 4.
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Ok(Some(match exif_data {
-                Cow::Borrowed(b) => Cow::Borrowed(&b[tiff_start..]),
-                Cow::Owned(v) => Cow::Owned(v[tiff_start..].to_vec()),
-            }));
-        }
-    }
-
-    Ok(None)
+    Ok(heif::parse(data, &Unstoppable)?.exif_data())
 }
 
 /// Decode thumbnail image from HEIC container
