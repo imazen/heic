@@ -777,7 +777,7 @@ dependencies = [
 [[package]]
 name = "ultrahdr-core"
 version = "0.6.0"
-source = "git+https://github.com/imazen/ultrahdr?rev=7ad382093408c9d5f137cd4f61cc780d0a2f4500#7ad382093408c9d5f137cd4f61cc780d0a2f4500"
+source = "git+https://github.com/imazen/ultrahdr?rev=fc0e81a94765e8cd18bcc081ba960323e04486d0#fc0e81a94765e8cd18bcc081ba960323e04486d0"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -845,8 +845,8 @@ dependencies = [
 
 [[package]]
 name = "zencodec"
-version = "0.3.0"
-source = "git+https://github.com/imazen/zencodec?rev=ee9264a261ba13bb26d8d17199ed01c45f10b80d#ee9264a261ba13bb26d8d17199ed01c45f10b80d"
+version = "0.2.0"
+source = "git+https://github.com/imazen/zencodec?rev=41b7999542b8f3cbb34e0230139ae4c59e237e0c#41b7999542b8f3cbb34e0230139ae4c59e237e0c"
 dependencies = [
  "bytemuck",
  "enough",
@@ -867,8 +867,8 @@ dependencies = [
 
 [[package]]
 name = "zenmeta"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=ee9264a261ba13bb26d8d17199ed01c45f10b80d#ee9264a261ba13bb26d8d17199ed01c45f10b80d"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=41b7999542b8f3cbb34e0230139ae4c59e237e0c#41b7999542b8f3cbb34e0230139ae4c59e237e0c"
 dependencies = [
  "zencodec",
  "zenpixels",
