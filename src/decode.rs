@@ -418,13 +418,7 @@ fn decode_item(
                 let (w, h) = item.dimensions.unwrap_or((0, 0));
                 crate::backend::decode_one_tile(budget.backends, config, &image_data, w, h, stop)?
             } else if item.item_type == ItemType::Hvc1 {
-                // Annex-B raw path: no hvcC config separately, so the
-                // dispatcher trait can't be used (every native backend
-                // requires VPS/SPS/PPS through HvccParams.nal_units). Stay
-                // on the Rust path.
-                crate::hevc::decode(&image_data)
-                    .map_err(crate::error::hevc_at)
-                    .at()?
+                crate::backend::decode_without_config(budget.backends, &image_data, stop)?
             } else {
                 return Err(at!(HeicError::UnsupportedCodec(
                     "unknown item type with no decoder config"

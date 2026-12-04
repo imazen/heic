@@ -53,9 +53,13 @@ pub type Result<T> = core::result::Result<T, At<HevcError>>;
 
 /// Decode HEVC bitstream to pixels (Annex B or raw format)
 pub fn decode(data: &[u8]) -> Result<DecodedFrame> {
+    decode_with_stop(data, &enough::Unstoppable)
+}
+
+pub(crate) fn decode_with_stop(data: &[u8], stop: &dyn enough::Stop) -> Result<DecodedFrame> {
     // Parse NAL units
     let nal_units = bitstream::parse_nal_units(data)?;
-    decode_nal_units(&nal_units, &enough::Unstoppable)
+    decode_nal_units(&nal_units, stop)
 }
 
 /// Decode HEVC from HEIC container (config + image data)

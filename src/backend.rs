@@ -7,16 +7,6 @@
 //! decoding falls through to the next entry in the list when a backend reports
 //! unavailable or fails on the bitstream.
 //!
-//! ## Current status
-//!
-//! The `backend-rust` pure-Rust decoder is the only backend that ships today;
-//! native backends (Media Foundation on Windows, VideoToolbox on Apple,
-//! MediaCodec on Android, VA-API on Linux, D3D11VA on Windows) land in
-//! subsequent PRs. The [`Backend`] enum, the allowlist API, and the
-//! [`recommended_backends`] helper exist now so that downstream code can be
-//! written against the final shape; the dispatcher's per-tile fallthrough
-//! loop will start being honored as soon as a second backend variant lands.
-//!
 //! ## Allowlist semantics
 //!
 //! ```ignore
@@ -30,16 +20,16 @@
 //!
 //! - Empty allowlist → decode returns
 //!   [`HeicError::NoBackendSelected`](crate::HeicError::NoBackendSelected).
-//! - A backend variant that isn't compiled in (its feature is off or the
-//!   target_os doesn't match) is silently skipped.
 //! - Recoverable errors (`Unavailable`, `Decode`) fall through to the next
-//!   entry; terminal errors (`LimitsExceeded`, `Cancelled`) propagate.
+//!   entry for native backends. Limits, cancellation, and Rust decoder
+//!   errors propagate to the caller.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 use enough::Stop;
 use heic_core::{BackendError, DecodedFrame, HevcBackend, HvccParams};
@@ -53,12 +43,7 @@ use crate::heif::HevcDecoderConfig;
 
 /// A HEVC backend the parent `heic` crate can dispatch decode requests to.
 ///
-/// The set of variants is conditioned on Cargo features — variants whose
-/// feature isn't enabled (or whose `target_os` doesn't match) are not
-/// constructible. Today only [`Backend::Rust`] exists; native variants
-/// (`MediaFoundation`, `VideoToolbox`, `MediaCodec`, `Vaapi`, `D3d11va`) land
-/// in subsequent PRs and will appear here, each gated on its feature +
-/// target_os.
+/// Available variants depend on the enabled Cargo features and target OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
@@ -140,9 +125,7 @@ impl Backend {
 /// Build a sensible default allowlist for the current build & target.
 ///
 /// Order: native backends matching the host `target_os` first (when their
-/// feature is enabled), then [`Backend::Rust`] as a last-resort fallback.
-/// Currently only `Backend::Rust` is included because no native backends
-/// have been wired in yet.
+/// feature is enabled), followed by the Rust backend when enabled.
 ///
 /// Use this if you don't want to enumerate backends explicitly:
 ///
@@ -191,6 +174,18 @@ pub fn recommended_backends() -> Vec<Backend> {
 }
 
 impl Backend {
+    fn needs_parsed_pps(self) -> bool {
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        if self == Self::Vaapi {
+            return true;
+        }
+        #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+        if self == Self::D3d11va {
+            return true;
+        }
+        false
+    }
+
     /// Construct a boxed [`HevcBackend`] trait object for this variant.
     ///
     /// Each call allocates a fresh backend instance — backends with
@@ -287,7 +282,7 @@ impl HevcBackend for RustBackend {
 /// short-circuit.
 ///
 /// Fast path: when `backends == [Backend::Rust]` and `backend-rust` is
-/// compiled in, calls `crate::hevc::decode_with_config` directly without
+/// compiled in, calls `crate::hevc::decode_with_config_stop` directly without
 /// constructing a trait object — avoids the Box allocation on the hot
 /// per-tile path in the common case.
 pub(crate) fn decode_one_tile(
@@ -360,7 +355,7 @@ impl<'a> TileDecoder<'a> {
 
             let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
             let metadata = extract_sps_metadata(config);
-            let params = native_tile_params(config, &nal_refs, &metadata, width, height);
+            let mut params = native_tile_params(config, &nal_refs, &metadata, width, height);
             // Reserve headroom for both mapped surfaces and host planes.
             let surface_bytes = u64::from(params.coded_width)
                 .div_ceil(64)
@@ -371,6 +366,8 @@ impl<'a> TileDecoder<'a> {
                 .unwrap_or(0)
                 .min(VaApiBackend::MAX_TILE_BATCH as u64) as usize;
             if batch_size > 1 {
+                let pps = extract_pps(config);
+                params.pps = pps.as_ref();
                 let backend = self.vaapi_batches.get_or_insert_with(VaApiBackend::new);
                 let mut payloads = [&[][..]; VaApiBackend::MAX_TILE_BATCH];
                 for tiles in tiles.chunks(batch_size) {
@@ -438,7 +435,8 @@ impl<'a> TileDecoder<'a> {
 
         let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
         let sps_meta = extract_sps_metadata(config);
-        let params = native_tile_params(config, &nal_refs, &sps_meta, width, height);
+        let pps = OnceCell::new();
+        let mut params = native_tile_params(config, &nal_refs, &sps_meta, width, height);
 
         let mut last_err: Option<String> = None;
         // Set only when a backend was available and its `decode_hevc` call
@@ -473,6 +471,11 @@ impl<'a> TileDecoder<'a> {
                 )));
                 continue;
             }
+            params.pps = if b.needs_parsed_pps() {
+                pps.get_or_init(|| extract_pps(config)).as_ref()
+            } else {
+                None
+            };
             let result = inst.decode_hevc(&params, image_data, stop);
             if result.is_err() {
                 // A failed native submission can invalidate its session.
@@ -542,8 +545,31 @@ fn native_tile_params<'a>(
         color_primaries: sps_meta.color_primaries,
         transfer_characteristics: sps_meta.transfer_characteristics,
         sps: sps_meta.parsed.as_ref(),
-        pps: sps_meta.parsed_pps.as_ref(),
+        pps: None,
     }
+}
+
+/// Decode an item carrying in-band Annex B parameter sets without an hvcC record.
+pub(crate) fn decode_without_config(
+    backends: &[Backend],
+    image_data: &[u8],
+    stop: &dyn Stop,
+) -> Result<DecodedFrame> {
+    if backends.is_empty() {
+        return Err(at!(HeicError::NoBackendSelected));
+    }
+    crate::error::check_stop(stop)?;
+    #[cfg(feature = "backend-rust")]
+    if backends.contains(&Backend::Rust) {
+        return crate::hevc::decode_with_stop(image_data, stop)
+            .map_err(crate::error::hevc_at)
+            .at();
+    }
+    let _ = image_data;
+    Err(at!(HeicError::AllBackendsFailed {
+        detail: "No selected backend accepts HEVC items without hvcC".into(),
+        rejected_bitstream: false,
+    }))
 }
 
 /// Cap per-backend error message length so a misbehaving FFI string
@@ -592,9 +618,6 @@ struct SpsMetadata {
     /// VAPictureParameterBufferHEVC / DXVA_PicParams_HEVC. `None` when
     /// the SPS NAL couldn't be parsed (corrupt hvcC, no SPS).
     parsed: Option<heic_core::sps::ParsedSps>,
-    /// Fully-parsed PPS field set. `None` when no PPS NAL was found or
-    /// parsing failed.
-    parsed_pps: Option<heic_core::sps::ParsedPps>,
 }
 
 /// Parse the first SPS NAL we find in `config.nal_units` and return its
@@ -610,27 +633,6 @@ fn extract_sps_metadata(config: &HevcDecoderConfig) -> SpsMetadata {
         transfer_characteristics: 2,
         ..Default::default()
     };
-    // First pass: look for the SPS. Then a second loop catches the PPS.
-    // Order in the hvcC NAL list isn't guaranteed, so we don't bail on
-    // the first SPS — but we do stop scanning once we have both.
-    for nal_blob in &config.nal_units {
-        if nal_blob.len() < 3 {
-            continue;
-        }
-        let nal_type = (nal_blob[0] >> 1) & 0x3F;
-        if nal_type != 34 {
-            // PPS_NUT (try this branch first because the SPS branch
-            // `return`s when it finds one).
-            continue;
-        }
-        let Ok(nal) = crate::hevc::bitstream::parse_single_nal(nal_blob) else {
-            continue;
-        };
-        if let Ok(pps) = crate::hevc::params::parse_pps(&nal.payload) {
-            out.parsed_pps = Some(populate_parsed_pps(&pps));
-            break;
-        }
-    }
     for nal_blob in &config.nal_units {
         if nal_blob.len() < 3 {
             continue;
@@ -675,6 +677,22 @@ fn extract_sps_metadata(config: &HevcDecoderConfig) -> SpsMetadata {
         }
     }
     out
+}
+
+/// Parse the first usable PPS for backends that build driver picture parameters.
+fn extract_pps(config: &HevcDecoderConfig) -> Option<heic_core::sps::ParsedPps> {
+    for nal_blob in &config.nal_units {
+        if nal_blob.len() < 3 || (nal_blob[0] >> 1) & 0x3F != 34 {
+            continue;
+        }
+        let Ok(nal) = crate::hevc::bitstream::parse_single_nal(nal_blob) else {
+            continue;
+        };
+        if let Ok(pps) = crate::hevc::params::parse_pps(&nal.payload) {
+            return Some(populate_parsed_pps(&pps));
+        }
+    }
+    None
 }
 
 /// Build a [`heic_core::sps::ParsedSps`] from the parent crate's fully
@@ -840,6 +858,35 @@ fn populate_parsed_sps(sps: &crate::hevc::params::Sps) -> heic_core::sps::Parsed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "backend-rust")]
+    #[test]
+    fn in_band_parameter_sets_respect_backend_selection() {
+        let data = include_bytes!("../testdata/features/bt709.heic");
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(data, stop).unwrap();
+        let item = container.primary_item().unwrap();
+        let config = item.hevc_config.as_ref().unwrap();
+        let item_data = container.get_item_data(item.id).unwrap();
+        let nal_refs: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let mut annex_b = heic_core::nal::annexb_parameter_sets(&nal_refs);
+        annex_b.extend(
+            heic_core::nal::hvcc_to_annexb(&item_data, config.length_size_minus_one + 1).unwrap(),
+        );
+
+        let err = decode_without_config(&[], &annex_b, stop).unwrap_err();
+        assert!(matches!(err.error(), HeicError::NoBackendSelected));
+
+        let actual = decode_without_config(&[Backend::Rust], &annex_b, stop).unwrap();
+        let expected = crate::hevc::decode_with_config(config, &item_data).unwrap();
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        for component in 0..3 {
+            assert_eq!(actual.plane(component), expected.plane(component));
+        }
+    }
 
     #[cfg(feature = "backend-rust")]
     #[test]
