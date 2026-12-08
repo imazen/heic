@@ -1,11 +1,11 @@
-//! Convert pairs of 4:2:0 rows to RGBA with one chroma calculation per pair.
+//! Convert pairs of 4:2:0 rows to RGBA or BGRA with one chroma calculation per pair.
 
 use archmage::{NeonToken, arcane};
 
 use crate::hevc::{DecodedFrame, color_convert::get_coefficients};
 
 #[inline(never)]
-pub(super) fn convert_pairs<const SHIFT: bool>(
+pub(super) fn convert_pairs<const SHIFT: bool, const BGRA: bool>(
     token: NeonToken,
     frame: &DecodedFrame,
     top: u32,
@@ -18,7 +18,7 @@ pub(super) fn convert_pairs<const SHIFT: bool>(
         let (first, second) = pair.split_at_mut(row_bytes);
         [first, second]
     });
-    convert_pairs_neon::<SHIFT, _>(token, frame, top, width, color, pairs);
+    convert_pairs_neon::<SHIFT, BGRA, _>(token, frame, top, width, color, pairs);
 }
 
 /// Write directly into the tile's segments of the final output rows.
@@ -36,14 +36,19 @@ pub(in crate::decode) fn convert_disjoint_pairs(
         .iter_mut()
         .map(|[first, second]| [&mut **first, &mut **second]);
     if frame.bit_depth == 8 {
-        convert_pairs_neon::<false, _>(token, frame, frame.crop_top, width, color, pairs);
+        convert_pairs_neon::<false, false, _>(token, frame, frame.crop_top, width, color, pairs);
     } else {
-        convert_pairs_neon::<true, _>(token, frame, frame.crop_top, width, color, pairs);
+        convert_pairs_neon::<true, false, _>(token, frame, frame.crop_top, width, color, pairs);
     }
 }
 
 #[arcane(import_intrinsics)]
-fn convert_pairs_neon<'a, const SHIFT: bool, I: Iterator<Item = [&'a mut [u8]; 2]>>(
+fn convert_pairs_neon<
+    'a,
+    const SHIFT: bool,
+    const BGRA: bool,
+    I: Iterator<Item = [&'a mut [u8]; 2]>,
+>(
     _token: NeonToken,
     frame: &DecodedFrame,
     top: u32,
@@ -112,6 +117,7 @@ fn convert_pairs_neon<'a, const SHIFT: bool, I: Iterator<Item = [&'a mut [u8]; 2
                     let hi = vshlq_s32(vaddq_s32(y_hi, vzip2q_s32(c, c)), shr);
                     vqmovn_u16(vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi)))
                 });
+                let (r, b) = if BGRA { (b, r) } else { (r, b) };
                 let rg = vzip_u8(r, g);
                 let ba = vzip_u8(b, alpha);
                 let rg = vreinterpretq_u16_u8(vcombine_u8(rg.0, rg.1));
@@ -170,11 +176,24 @@ fn packed_neon_pairs_match_row_conversion() {
                         .map(|row| row.as_mut_slice()),
                 );
                 if depth == 8 {
-                    convert_pairs::<false>(token, &frame, 2, WIDTH, color, &mut actual);
+                    convert_pairs::<false, false>(token, &frame, 2, WIDTH, color, &mut actual);
                 } else {
-                    convert_pairs::<true>(token, &frame, 2, WIDTH, color, &mut actual);
+                    convert_pairs::<true, false>(token, &frame, 2, WIDTH, color, &mut actual);
                 }
                 assert!(actual == expected, "{depth} bit, {color:?}");
+                if depth == 8 {
+                    convert_pairs::<false, true>(token, &frame, 2, WIDTH, color, &mut actual);
+                } else {
+                    convert_pairs::<true, true>(token, &frame, 2, WIDTH, color, &mut actual);
+                }
+                for (pixel, &[r, g, b, a]) in actual
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<4>().0)
+                {
+                    assert_eq!(*pixel, [b, g, r, a], "{depth} bit, {color:?}");
+                }
                 #[cfg(all(target_os = "android", feature = "fast-transpose"))]
                 {
                     let mut padded = [[0xa5; ROW_BYTES + 8]; HEIGHT];

@@ -101,10 +101,13 @@ pub(crate) fn to_pixels_parallel(
         .c_stride()
         .saturating_mul(frame.height.div_ceil(2) as usize);
     let area = u64::from(width) * u64::from(height);
-    // Native parallel RGBA conversion pays off before the cutoff for RGB.
+    let simd_alpha_layout = layout == PixelLayout::Rgba8
+        || (cfg!(all(target_arch = "aarch64", target_os = "macos"))
+            && layout == PixelLayout::Bgra8);
+    // Native four-channel SIMD pays off before the cutoff for RGB.
     let small_frame = area < 1024 * 1024
         && (cfg!(target_arch = "wasm32")
-            || layout != PixelLayout::Rgba8
+            || !simd_alpha_layout
             || area < 512 * 1024
             || tile_worker_limit(max_threads) == 1);
     // The paired SIMD kernel makes even sub-megapixel RGBA conversion cheap
@@ -126,8 +129,13 @@ pub(crate) fn to_pixels_parallel(
         // An eligible medium frame can use one SIMD band when it falls
         // below the native threading cutoff.
         #[cfg(not(target_arch = "wasm32"))]
-        if can_pack && layout == PixelLayout::Rgba8 && area >= 512 * 1024 {
-            return pack_serial_rgba(frame, width as usize, area as usize);
+        if can_pack && simd_alpha_layout && area >= 512 * 1024 {
+            return pack_serial_rgba(
+                frame,
+                width as usize,
+                area as usize,
+                layout == PixelLayout::Bgra8,
+            );
         }
         return serial();
     }
@@ -222,6 +230,7 @@ fn pack_serial_rgba(
     frame: &crate::hevc::DecodedFrame,
     width: usize,
     area: usize,
+    swap_red_blue: bool,
 ) -> Result<Vec<u8>> {
     let mut pixels =
         bytemuck::allocation::try_zeroed_vec(area * 4).map_err(|()| at!(HeicError::OutOfMemory))?;
@@ -230,7 +239,7 @@ fn pack_serial_rgba(
         frame.crop_top,
         width,
         (frame.full_range, frame.matrix_coeffs),
-        false,
+        swap_red_blue,
         &mut pixels,
     );
     Ok(pixels)
@@ -264,7 +273,7 @@ pub(super) fn convert_420_to_rgba(
         target_arch = "aarch64",
         any(target_os = "macos", target_os = "android")
     ))]
-    if !swap_red_blue
+    if (!swap_red_blue || cfg!(target_os = "macos"))
         && width.is_multiple_of(8)
         && top.is_multiple_of(2)
         && frame.crop_left.is_multiple_of(2)
@@ -272,10 +281,19 @@ pub(super) fn convert_420_to_rgba(
         && let Some(token) = NeonToken::summon()
     {
         let color = (full_range, matrix);
-        if frame.bit_depth == 8 {
-            neon::convert_pairs::<false>(token, frame, top, width, color, output);
-        } else {
-            neon::convert_pairs::<true>(token, frame, top, width, color, output);
+        match (frame.bit_depth == 8, swap_red_blue) {
+            (true, false) => {
+                neon::convert_pairs::<false, false>(token, frame, top, width, color, output)
+            }
+            (true, true) => {
+                neon::convert_pairs::<false, true>(token, frame, top, width, color, output)
+            }
+            (false, false) => {
+                neon::convert_pairs::<true, false>(token, frame, top, width, color, output)
+            }
+            (false, true) => {
+                neon::convert_pairs::<true, true>(token, frame, top, width, color, output)
+            }
         }
         return;
     }
