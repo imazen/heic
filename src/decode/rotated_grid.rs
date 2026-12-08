@@ -390,8 +390,10 @@ fn serial_rotation_uses_the_rotated_grid_with_room_for_a_tile() {
         assert!(actual.cb_plane == expected.cb_plane);
         assert!(actual.cr_plane == expected.cr_plane);
 
-        let mut output_only = Limits::default();
-        output_only.max_memory_bytes = Some(u64::from(width) * u64::from(height) * 3);
+        let output_only = Limits {
+            max_memory_bytes: Some(u64::from(width) * u64::from(height) * 3),
+            ..Limits::default()
+        };
         assert!(
             rotated
                 .try_decode(

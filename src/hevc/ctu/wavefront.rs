@@ -695,12 +695,14 @@ mod tests {
             assert!(serial.cb_plane == parallel.cb_plane, "Cb");
             assert!(serial.cr_plane == parallel.cr_plane, "Cr");
 
-            let mut limits = Limits::default();
-            limits.max_memory_bytes = Some(DecoderConfig::estimate_memory(
-                serial.width,
-                serial.height,
-                PixelLayout::Rgba8,
-            ));
+            let limits = Limits {
+                max_memory_bytes: Some(DecoderConfig::estimate_memory(
+                    serial.width,
+                    serial.height,
+                    PixelLayout::Rgba8,
+                )),
+                ..Limits::default()
+            };
             let observer = ObserveWorkers::new(None);
             let limited = config
                 .decode_request(EXAMPLE)

@@ -2,15 +2,15 @@
 
 # Run unit tests
 test:
-    cargo test --lib
+    cargo test --lib --features backend-rust
 
-# Run all tests (requires test files + heic-wasm-rs)
+# Run the Rust decoder test suite
 test-all:
-    cargo test
+    cargo test --features backend-rust
 
 # Run tests with parallel feature
 test-parallel:
-    cargo test --lib --features parallel
+    cargo test --lib --features backend-rust,parallel
 
 # Run the Windows-native backend tests (MediaFoundation + D3D11VA) on the
 # Windows HOST via powershell.exe. Only does real work under WSL (the
@@ -18,22 +18,22 @@ test-parallel:
 # of which exists in WSL); a no-op elsewhere. See scripts/win-test.ps1.
 # Set HEIC_SKIP_WIN_HOST_TESTS=1 to skip during fast iteration.
 test-win:
-    cargo test --test backend_dispatch windows_backends_via_host -- --nocapture
+    cargo test --features backend-rust --test backend_dispatch windows_backends_via_host -- --nocapture
 
 # Run the forced VA-API runtime and pixel tests on a Linux GPU.
 test-vaapi:
     bash scripts/test-vaapi.sh
 
-# Check all feature permutations
+# Check default, optional, and alloc-only Rust decoder builds
 feature-check:
-    cargo check
-    cargo check --features parallel
-    cargo check --features zencodec
-    cargo check --no-default-features
+    cargo check --features backend-rust
+    cargo check --features backend-rust,parallel
+    cargo check --features backend-rust,zencodec
+    cargo check --no-default-features --features backend-rust
 
 # Clippy
 clippy:
-    cargo clippy --all-targets --features parallel -- -D warnings
+    cargo clippy --all-targets --features backend-rust,parallel -- -D warnings
 
 # Format (also regenerates the public-API surface snapshots).
 # The snapshot runner lives in the workspace-excluded apidoc/ package, so it
@@ -86,11 +86,11 @@ version:
 
 # Run reference comparison tests (requires test files)
 compare:
-    cargo test --test compare_reference -- --nocapture
+    cargo test --features backend-rust --test compare_reference -- --nocapture
 
 # Write comparison images (requires test files)
 compare-images:
-    cargo test --test compare_reference write_comparison_images -- --nocapture --ignored
+    cargo test --features backend-rust --test compare_reference write_comparison_images -- --nocapture --ignored
 
 # Run benchmarks
 bench *ARGS:
