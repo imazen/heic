@@ -258,11 +258,23 @@ impl Inner {
 
         let cached = self.cached.as_mut().expect("cached set above");
         let result = decode_one_frame(cached, config, image_data, !needs_reconfig, stop);
-        let result = if matches!(result, Ok(None)) {
-            // Some codecs hold the picture until EOS. Recreate the codec
-            // to discard the pending input, then retain EOS mode for this grid.
+        #[cfg(target_arch = "x86_64")]
+        let retry = cached.requires_eos
+            && cached.reader.is_some()
+            && matches!(
+                result,
+                Err(BackendError::Decode(_) | BackendError::Unavailable(_))
+            );
+        #[cfg(not(target_arch = "x86_64"))]
+        let retry = false;
+        let result = if retry || matches!(result, Ok(None)) {
+            // Retry an unavailable surface or a decoder that holds until EOS.
+            // Release the first codec and its window before starting another.
             self.cached = None;
-            let mut cached = build_codec(config, true, false)?;
+            if stop.should_stop() {
+                return Err(BackendError::Cancelled);
+            }
+            let mut cached = build_codec(config, true, false, false)?;
             let result = decode_one_frame(&mut cached, config, image_data, false, stop);
             self.cached = Some(cached);
             result
@@ -334,7 +346,14 @@ impl Inner {
 
         let needs_reconfig = self.cached.as_ref().is_none_or(|c| {
             #[cfg(target_arch = "x86_64")]
-            let reader_mismatch = c.reader.is_some() && !can_read_image(config);
+            let reader_mismatch = c.reader.as_ref().is_some_and(|reader| {
+                !reader.matches_size(config.width, config.height)
+                    || if c.requires_eos {
+                        !can_read_still_surface(config)
+                    } else {
+                        !can_read_image(config)
+                    }
+            });
             #[cfg(not(target_arch = "x86_64"))]
             let reader_mismatch = false;
             reader_mismatch
@@ -356,7 +375,14 @@ impl Inner {
         }
 
         self.cached = None; // Release the old codec before creating another.
-        let create = || build_codec(config, !self.prefer_undrained, optimize_stream);
+        let create = || {
+            build_codec(
+                config,
+                !self.prefer_undrained,
+                optimize_stream,
+                !self.prefer_undrained && !optimize_stream,
+            )
+        };
         #[cfg(target_arch = "x86_64")]
         let create = || {
             if self.prefer_undrained && optimize_stream && can_read_image(config) {
@@ -451,6 +477,7 @@ fn build_codec(
     config: &HvccParams<'_>,
     requires_eos: bool,
     optimize_stream: bool,
+    allow_still_surface: bool,
 ) -> Result<Cached, BackendError> {
     let coded_w = config.coded_width.max(config.width);
     let coded_h = config.coded_height.max(config.height);
@@ -459,26 +486,42 @@ fn build_codec(
     let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
     let format = build_format(coded_w, coded_h, bit_depth, &csd0)?;
 
-    let codec = create_default_codec()?;
-
-    // Goldfish decodes through the emulator host. Android's decoder runs in
-    // the guest and avoids that round trip for grids of independent pictures.
     #[cfg(target_arch = "x86_64")]
-    let (software, reader) = if optimize_stream && !requires_eos && is_goldfish_decoder(codec) {
-        start_emulator_decoder(config, &format)
-    } else {
-        (None, None)
+    let (codec, async_io, reader, emulator_software) = {
+        let still_surface =
+            allow_still_surface && can_read_still_surface(config) && emulator_mapper::is_emulator();
+        if let Some((codec, reader)) = still_surface
+            .then(|| start_emulator_surface(config, &format))
+            .flatten()
+        {
+            (codec, None, Some(reader), false)
+        } else {
+            let codec = create_default_codec()?;
+            // Android's software decoder runs in the guest and avoids the
+            // emulator-host round trip for grids of independent pictures.
+            let (software, reader) =
+                if optimize_stream && !requires_eos && is_goldfish_decoder(codec) {
+                    start_emulator_decoder(config, &format)
+                } else {
+                    (None, None)
+                };
+            if let Some(software) = software {
+                // SAFETY: the original unconfigured handle is owned here.
+                unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
+                (software, None, reader, true)
+            } else {
+                let (codec, async_io) = start_default_codec(codec, &format, false)?;
+                (codec, async_io, None, false)
+            }
+        }
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let software = None;
-    let emulator_software = software.is_some();
-    let (codec, async_io) = if let Some(software) = software {
-        // SAFETY: the original unconfigured handle is owned here.
-        unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
-        (software, None)
-    } else {
+    let (codec, async_io, emulator_software) = {
+        let _ = allow_still_surface;
         let use_callbacks = cfg!(target_arch = "aarch64") && optimize_stream && !requires_eos;
-        start_default_codec(codec, &format, use_callbacks)?
+        let (codec, async_io) =
+            start_default_codec(create_default_codec()?, &format, use_callbacks)?;
+        (codec, async_io, false)
     };
 
     Ok(Cached {
@@ -565,29 +608,57 @@ fn can_read_image(config: &HvccParams<'_>) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn can_read_still_surface(config: &HvccParams<'_>) -> bool {
+    // Keep surface allocations bounded. Smaller pictures save little by
+    // avoiding the ByteBuffer copy.
+    const MIN_PIXELS: u64 = 512 * 512;
+    const MAX_PIXELS: u64 = 1920 * 1088;
+    let pixels = u64::from(config.coded_width) * u64::from(config.coded_height);
+    config.bit_depth_luma == 8
+        && config.chroma_format_idc == 1
+        && config.crop_left == 0
+        && config.crop_top == 0
+        && config.width <= config.coded_width
+        && config.height <= config.coded_height
+        && (MIN_PIXELS..=MAX_PIXELS).contains(&pixels)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn create_emulator_decoder() -> Option<NonNull<ndk::AMediaCodec>> {
+    // SAFETY: the name is a valid NUL-terminated string.
+    NonNull::new(unsafe { ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr()) })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn start_emulator_surface(
+    config: &HvccParams<'_>,
+    format: &FormatHandle,
+) -> Option<(NonNull<ndk::AMediaCodec>, ImageReader)> {
+    let reader = ImageReader::new(config.width, config.height)?;
+    let window = reader.window()?;
+    let codec = create_emulator_decoder()?;
+    // The configure helper deletes the codec on failure, before the reader
+    // releases the window.
+    configure_and_start_with_window(codec, format, window.as_ptr()).ok()?;
+    Some((codec, reader))
+}
+
+#[cfg(target_arch = "x86_64")]
 fn start_emulator_decoder(
     config: &HvccParams<'_>,
     format: &FormatHandle,
 ) -> (Option<NonNull<ndk::AMediaCodec>>, Option<ImageReader>) {
-    let create = || {
-        // SAFETY: the name is a valid NUL-terminated string.
-        NonNull::new(unsafe {
-            ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr())
-        })
-    };
     // The emulator software decoder exposes its 8-bit 4:2:0 surface
     // directly. Synchronous ByteBuffer readback uses the NDK's buffer array,
     // which copies each surface before the caller can access it.
     if can_read_image(config)
-        && let Some(reader) = ImageReader::new(config.width, config.height)
-        && let Some(window) = reader.window()
-        && let Some(codec) = create()
-        && configure_and_start_with_window(codec, format, window.as_ptr()).is_ok()
+        && let Some((codec, reader)) = start_emulator_surface(config, format)
     {
         return (Some(codec), Some(reader));
     }
 
-    let software = create().filter(|&codec| configure_and_start(codec, format).is_ok());
+    let software =
+        create_emulator_decoder().filter(|&codec| configure_and_start(codec, format).is_ok());
     (software, None)
 }
 

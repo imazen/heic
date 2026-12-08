@@ -1264,6 +1264,57 @@ mod tests {
         assert_eq!(received, count);
     }
 
+    #[cfg(all(
+        feature = "backend-mediacodec",
+        target_os = "android",
+        target_arch = "x86_64"
+    ))]
+    #[test]
+    fn mediacodec_reuses_stills_with_a_changed_visible_width() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/libheif-examples/example.heic"),
+            stop,
+        )
+        .unwrap();
+        let item = container.primary_item().unwrap();
+        let config = item.hevc_config.as_ref().unwrap();
+        let (width, height) = item.dimensions.unwrap();
+        let payload = container.get_item_data(item.id).unwrap();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let mut backend = NativeTileBatch::new();
+        let first = backend.decode_hevc(&params, &payload, stop).unwrap();
+        let repeated = backend.decode_hevc(&params, &payload, stop).unwrap();
+        for component in 0..3 {
+            assert_eq!(repeated.plane(component), first.plane(component));
+        }
+
+        let clipped = backend
+            .decode_hevc(
+                &HvccParams {
+                    width: width - 1,
+                    ..params
+                },
+                &payload,
+                stop,
+            )
+            .unwrap();
+        assert_eq!((clipped.width, clipped.height), (width - 1, height));
+        assert_eq!(clipped.y_plane.len(), ((width - 1) * height) as usize);
+        assert_eq!(clipped.plane(1), first.plane(1));
+        assert_eq!(clipped.plane(2), first.plane(2));
+        for (row, first_row) in clipped
+            .y_plane
+            .chunks_exact((width - 1) as usize)
+            .zip(first.y_plane.chunks_exact(width as usize))
+        {
+            assert_eq!(row, &first_row[..(width - 1) as usize]);
+        }
+    }
+
     #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
     #[test]
     fn mediacodec_keeps_chroma_at_odd_visible_edges() {

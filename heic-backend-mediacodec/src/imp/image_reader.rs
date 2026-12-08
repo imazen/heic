@@ -10,6 +10,7 @@ const FORMAT: i32 = ndk::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32;
 
 pub(super) struct ImageReader {
     reader: NonNull<ndk::AImageReader>,
+    size: (i32, i32),
 }
 
 impl ImageReader {
@@ -25,7 +26,12 @@ impl ImageReader {
         }
         Some(Self {
             reader: NonNull::new(reader)?,
+            size: (width, height),
         })
+    }
+
+    pub(super) fn matches_size(&self, width: u32, height: u32) -> bool {
+        Ok(self.size.0) == i32::try_from(width) && Ok(self.size.1) == i32::try_from(height)
     }
 
     pub(super) fn window(&self) -> Option<NonNull<ndk::ANativeWindow>> {
