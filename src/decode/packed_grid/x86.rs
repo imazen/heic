@@ -2,7 +2,17 @@
 
 use alloc::vec::Vec;
 
+#[cfg(target_os = "android")]
+pub(super) use archmage::X64V2Token as RotationToken;
+#[cfg(not(target_os = "android"))]
+pub(super) use archmage::X64V3Token as RotationToken;
+use archmage::attune;
+#[cfg(target_os = "windows")]
 use archmage::{X64V3Token, arcane};
+#[cfg(target_os = "android")]
+use rotate_strip_v2_t as rotate_strip;
+#[cfg(not(target_os = "android"))]
+use rotate_strip_v3_t as rotate_strip;
 use whereat::at;
 use zenpixels::Orientation;
 
@@ -10,7 +20,7 @@ use super::convert_420_to_rgba;
 use crate::{HeicError, Result};
 
 pub(super) fn convert_rotated_tile(
-    token: X64V3Token,
+    token: RotationToken,
     tile: &crate::hevc::DecodedFrame,
     orientation: Orientation,
     color: (bool, u8),
@@ -48,9 +58,10 @@ pub(super) fn convert_rotated_tile(
     Ok(())
 }
 
-#[arcane(import_intrinsics)]
+#[cfg_attr(target_os = "android", attune(_v2_t, import_intrinsics))]
+#[cfg_attr(not(target_os = "android"), attune(_v3_t, import_intrinsics))]
 fn rotate_strip<const CLOCKWISE: bool>(
-    _token: X64V3Token,
+    _token: Token,
     src: &[u8],
     dst: &mut [&mut [u8]],
     left: usize,

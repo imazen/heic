@@ -7,7 +7,8 @@
 //! 2. `AMediaFormat` with MIME, coded width/height, and `csd-0` set to
 //!    Annex-B VPS+SPS+PPS.
 //! 3. `AMediaCodec_configure(format, null surface, null crypto, 0)` —
-//!    null surface forces ByteBuffer output mode.
+//!    null surface selects ByteBuffer output. Eligible x86-64 emulator
+//!    software tiles use a CPU-readable YUV surface instead.
 //! 4. `AMediaCodec_start`.
 //! 5. Input: `dequeueInputBuffer` → `getInputBuffer` → memcpy
 //!    Annex-B slice payload → `queueInputBuffer` with
@@ -87,11 +88,19 @@ const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const DEQUEUE_POLL_US: i64 = 20_000;
 
 mod async_io;
+#[cfg(target_arch = "x86_64")]
+mod emulator_mapper;
+#[cfg(target_arch = "x86_64")]
+mod image_reader;
+mod ndk_symbols;
 use async_io::{AsyncIo, Output as AsyncOutput};
+#[cfg(target_arch = "x86_64")]
+use image_reader::ImageReader;
 
 /// Reuse a single drained software codec across requests on the emulator.
 #[cfg(target_arch = "x86_64")]
-static IDLE_GRID_CODEC: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+static IDLE_GRID_CODECS: std::sync::Mutex<[Option<Cached>; 2]> =
+    std::sync::Mutex::new([None, None]);
 
 #[derive(Default)]
 pub(super) struct Inner {
@@ -106,6 +115,8 @@ struct Cached {
     bit_depth: u8,
     codec: NonNull<ndk::AMediaCodec>,
     async_io: Option<AsyncIo>,
+    #[cfg(target_arch = "x86_64")]
+    reader: Option<ImageReader>,
     codec_config: Vec<u8>,
     color_format: i32,
     stride: i32,
@@ -119,6 +130,13 @@ struct Cached {
 }
 
 impl Cached {
+    fn matches_grid_config(&self, config: &HvccParams<'_>) -> bool {
+        self.width == config.coded_width.max(config.width)
+            && self.height == config.coded_height.max(config.height)
+            && self.bit_depth == config.bit_depth_luma
+            && self.has_parameter_sets(config.nal_units)
+    }
+
     fn has_parameter_sets(&self, nal_units: &[&[u8]]) -> bool {
         let mut data = self.codec_config.as_slice();
         for &nal in nal_units {
@@ -153,19 +171,39 @@ impl Drop for Cached {
 #[cfg(target_arch = "x86_64")]
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Keep at most one drained software codec, for ordinary grid tile sizes.
-        // Active hardware sessions and large software decoders drop as usual.
-        if self.cached.as_ref().is_some_and(|codec| {
+        // Keep one drained software session. Two matching small surface
+        // sessions can be useful when the next image also decodes in parallel.
+        let Some(codec) = self.cached.as_ref().filter(|codec| {
             codec.emulator_software && codec.reusable && codec.width <= 1024 && codec.height <= 1024
-        }) {
-            let displaced = std::mem::replace(
-                &mut *IDLE_GRID_CODEC
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                self.cached.take(),
-            );
-            drop(displaced);
-        }
+        }) else {
+            return;
+        };
+        let mut idle = IDLE_GRID_CODECS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retain_pair = codec.reader.is_some()
+            && codec.width <= 512
+            && codec.height <= 512
+            && idle.iter().flatten().all(|other| {
+                other.reader.is_some()
+                    && other.width == codec.width
+                    && other.height == codec.height
+                    && other.bit_depth == codec.bit_depth
+                    && other.codec_config == codec.codec_config
+            });
+        let evicted = if retain_pair {
+            let slot = idle.iter_mut().find(|slot| slot.is_none());
+            if let Some(slot) = slot {
+                *slot = self.cached.take();
+                [None, None]
+            } else {
+                [std::mem::replace(&mut idle[0], self.cached.take()), None]
+            }
+        } else {
+            std::mem::replace(&mut *idle, [self.cached.take(), None])
+        };
+        drop(idle);
+        drop(evicted);
     }
 }
 
@@ -218,10 +256,19 @@ impl Inner {
         }
         #[cfg(target_arch = "x86_64")]
         let restored = if self.prefer_undrained && optimize_stream && self.cached.is_none() {
-            self.cached = IDLE_GRID_CODEC
+            let mut idle = IDLE_GRID_CODECS
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = idle.iter_mut().find(|slot| {
+                slot.as_ref()
+                    .is_some_and(|codec| codec.matches_grid_config(config))
+            }) {
+                self.cached = slot.take();
+            } else {
+                let evicted = std::mem::take(&mut *idle);
+                drop(idle);
+                drop(evicted);
+            }
             self.cached.is_some()
         } else {
             false
@@ -229,17 +276,15 @@ impl Inner {
         #[cfg(not(target_arch = "x86_64"))]
         let restored = false;
 
-        let coded_w = config.coded_width.max(config.width);
-        let coded_h = config.coded_height.max(config.height);
-        let bit_depth = config.bit_depth_luma;
-
         let needs_reconfig = self.cached.as_ref().is_none_or(|c| {
-            c.width != coded_w
-                || c.height != coded_h
-                || c.bit_depth != bit_depth
+            #[cfg(target_arch = "x86_64")]
+            let reader_mismatch = c.reader.is_some() && !can_read_image(config);
+            #[cfg(not(target_arch = "x86_64"))]
+            let reader_mismatch = false;
+            reader_mismatch
                 || (c.async_io.is_some() && !optimize_stream)
                 || (c.emulator_software && !optimize_stream)
-                || !c.has_parameter_sets(config.nal_units)
+                || !c.matches_grid_config(config)
         });
         if !needs_reconfig {
             if !restored {
@@ -255,11 +300,16 @@ impl Inner {
         }
 
         self.cached = None; // Release the old codec before creating another.
-        self.cached = Some(build_codec(
-            config,
-            !self.prefer_undrained,
-            optimize_stream,
-        )?);
+        let create = || build_codec(config, !self.prefer_undrained, optimize_stream);
+        #[cfg(target_arch = "x86_64")]
+        let create = || {
+            if self.prefer_undrained && optimize_stream && can_read_image(config) {
+                emulator_mapper::during_mapper_setup(config.width, config.height, create)
+            } else {
+                create()
+            }
+        };
+        self.cached = Some(create()?);
         Ok(true)
     }
 
@@ -358,14 +408,10 @@ fn build_codec(
     // Goldfish decodes through the emulator host. Android's decoder runs in
     // the guest and avoids that round trip for grids of independent pictures.
     #[cfg(target_arch = "x86_64")]
-    let software = if optimize_stream && !requires_eos && is_goldfish_decoder(codec) {
-        // SAFETY: the name is a valid NUL-terminated string.
-        NonNull::new(unsafe {
-            ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr())
-        })
-        .filter(|&candidate| configure_and_start(candidate, &format).is_ok())
+    let (software, reader) = if optimize_stream && !requires_eos && is_goldfish_decoder(codec) {
+        start_emulator_decoder(config, &format)
     } else {
-        None
+        (None, None)
     };
     #[cfg(not(target_arch = "x86_64"))]
     let software = None;
@@ -385,6 +431,8 @@ fn build_codec(
         bit_depth,
         codec,
         async_io,
+        #[cfg(target_arch = "x86_64")]
+        reader,
         codec_config: csd0,
         color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
         stride: coded_w as i32,
@@ -445,10 +493,62 @@ fn is_goldfish_decoder(codec: NonNull<ndk::AMediaCodec>) -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) fn supports_parallel_grid(config: &HvccParams<'_>) -> bool {
+    can_read_image(config) && emulator_mapper::is_emulator()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn can_read_image(config: &HvccParams<'_>) -> bool {
+    config.bit_depth_luma == 8
+        && config.chroma_format_idc == 1
+        && config.crop_left == 0
+        && config.crop_top == 0
+        && config.width == config.coded_width
+        && config.height == config.coded_height
+}
+
+#[cfg(target_arch = "x86_64")]
+fn start_emulator_decoder(
+    config: &HvccParams<'_>,
+    format: &FormatHandle,
+) -> (Option<NonNull<ndk::AMediaCodec>>, Option<ImageReader>) {
+    let create = || {
+        // SAFETY: the name is a valid NUL-terminated string.
+        NonNull::new(unsafe {
+            ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr())
+        })
+    };
+    // The emulator software decoder exposes its 8-bit 4:2:0 surface
+    // directly. Synchronous ByteBuffer readback uses the NDK's buffer array,
+    // which copies each surface before the caller can access it.
+    if can_read_image(config)
+        && let Some(reader) = ImageReader::new(config.width, config.height)
+        && let Some(window) = reader.window()
+        && let Some(codec) = create()
+        && configure_and_start_with_window(codec, format, window.as_ptr()).is_ok()
+    {
+        return (Some(codec), Some(reader));
+    }
+
+    let software = create().filter(|&codec| configure_and_start(codec, format).is_ok());
+    (software, None)
+}
+
 /// Delete the codec on failure. The caller owns a successful codec.
 fn configure_and_start(
     codec: NonNull<ndk::AMediaCodec>,
     format: &FormatHandle,
+) -> Result<(), BackendError> {
+    configure_and_start_with_window(codec, format, ptr::null_mut())
+}
+
+/// Delete the codec on failure. The caller keeps any window alive until
+/// after the codec is released.
+fn configure_and_start_with_window(
+    codec: NonNull<ndk::AMediaCodec>,
+    format: &FormatHandle,
+    window: *mut ndk::ANativeWindow,
 ) -> Result<(), BackendError> {
     // SAFETY: codec and format are live. Configure copies the format
     // contents before returning.
@@ -456,7 +556,7 @@ fn configure_and_start(
         ndk::AMediaCodec_configure(
             codec.as_ptr(),
             format.as_ptr(),
-            ptr::null_mut(), // ANativeWindow surface — null = ByteBuffer mode
+            window,
             ptr::null_mut(), // AMediaCrypto — none
             0,               // flags
         )
@@ -602,10 +702,22 @@ fn try_queue_frame(
         return Err(BackendError::Cancelled);
     }
 
-    // Convert hvcC length-prefixed slices to Annex B for the input buffer.
-    let slice_annexb = heic_core::nal::hvcc_to_annexb(image_data, config.length_size).ok_or(
-        BackendError::Decode("malformed hvcC length-prefixed slice data".into()),
-    )?;
+    // A complete, four-byte-length NAL fits in the same amount of space
+    // after Annex B framing. Copy it as-is and replace the length in the
+    // codec's input buffer to avoid staging an extra allocation.
+    #[cfg(target_arch = "x86_64")]
+    let single_nal = cached.reader.is_some() && is_single_nal(image_data, config.length_size);
+    #[cfg(not(target_arch = "x86_64"))]
+    let single_nal = false;
+    let staged;
+    let slices = if single_nal {
+        image_data
+    } else {
+        staged = heic_core::nal::hvcc_to_annexb(image_data, config.length_size).ok_or(
+            BackendError::Decode("malformed hvcC length-prefixed slice data".into()),
+        )?;
+        staged.as_slice()
+    };
 
     if reuse && cached.requires_eos {
         flush_codec(codec)?;
@@ -618,7 +730,7 @@ fn try_queue_frame(
     };
     let input_size = parameter_sets
         .len()
-        .checked_add(slice_annexb.len())
+        .checked_add(slices.len())
         .ok_or_else(|| BackendError::Decode("MediaCodec input size overflow".into()))?;
 
     // ── Input ──────────────────────────────────────────────────────────
@@ -660,11 +772,11 @@ fn try_queue_frame(
     // SAFETY: buf_ptr is valid for buf_size bytes per the API contract.
     unsafe {
         ptr::copy_nonoverlapping(parameter_sets.as_ptr(), buf_ptr, parameter_sets.len());
-        ptr::copy_nonoverlapping(
-            slice_annexb.as_ptr(),
-            buf_ptr.add(parameter_sets.len()),
-            slice_annexb.len(),
-        );
+        let destination = buf_ptr.add(parameter_sets.len());
+        ptr::copy_nonoverlapping(slices.as_ptr(), destination, slices.len());
+        if single_nal {
+            ptr::copy_nonoverlapping([0, 0, 0, 1].as_ptr(), destination, 4);
+        }
     }
     // Keep independent pictures in one stream when the codec can output
     // them as they arrive. Associate output with the tile just submitted.
@@ -694,6 +806,31 @@ fn try_queue_frame(
 
     cached.resend_parameter_sets = false;
     Ok(Some(timestamp_us))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_single_nal(data: &[u8], length_size: u8) -> bool {
+    length_size == 4
+        && data
+            .split_first_chunk::<4>()
+            .is_some_and(|(length, payload)| {
+                u32::try_from(payload.len()) == Ok(u32::from_be_bytes(*length))
+            })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn single_nal_requires_an_exact_four_byte_length() {
+    let nal = [0, 0, 0, 3, 0x26, 0x01, 0xAB];
+    assert!(is_single_nal(&nal, 4));
+    assert!(!is_single_nal(&nal, 2));
+    assert!(!is_single_nal(&nal[..6], 4));
+    assert!(!is_single_nal(&nal[..3], 4));
+
+    let mut two_nals = nal.to_vec();
+    two_nals.extend_from_slice(&nal);
+    assert!(!is_single_nal(&two_nals, 4));
+    assert!(is_single_nal(&[0, 0, 0, 0], 4));
 }
 
 fn read_frame(
@@ -779,42 +916,7 @@ fn read_frame(
                         "MediaCodec returned an unexpected presentation timestamp".into(),
                     ));
                 }
-                let mut size: usize = 0;
-                // SAFETY: out_idx is a valid output buffer index.
-                let out_ptr =
-                    unsafe { ndk::AMediaCodec_getOutputBuffer(codec.as_ptr(), out_idx, &mut size) };
-                if out_ptr.is_null() {
-                    return Err(BackendError::Decode("getOutputBuffer returned null".into()));
-                }
-                // SAFETY: out_ptr is valid for `size` bytes per the NDK
-                // contract. unpack_planes validates every plane read against
-                // `bytes.len()` (== size), so a vendor driver that returns a
-                // short buffer surfaces as BackendError::Decode, not an OOB —
-                // no separate (and previously WRONG) size pre-check needed.
-                let bytes = unsafe { core::slice::from_raw_parts(out_ptr, size) };
-                // Pass the decoder's REPORTED buffer geometry (stride /
-                // slice_height) — NOT max()'d up to the SPS coded size. When the
-                // decoder crops to the visible region it reports
-                // slice_height < coded_h (example.heic: coded 856 -> emitted
-                // 854 rows); demanding coded_h wrongly rejected that legitimate
-                // buffer as "undersized". unpack_planes handles the
-                // already-cropped-vs-coded distinction.
-                let planes = unpack_planes(
-                    bytes,
-                    cached.color_format,
-                    cached.stride.max(1) as u32,
-                    cached.slice_height.max(1) as u32,
-                    config.width,
-                    config.height,
-                    config.crop_left,
-                    config.crop_top,
-                    bit_depth,
-                    recycle(),
-                );
-                // SAFETY: out_idx is the buffer we just read.
-                unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, false) };
-
-                let planes = planes?;
+                let planes = readback_planes(cached, config, out_idx, stop, recycle())?;
                 return Ok(Some(DecodedFrame {
                     width: config.width,
                     height: config.height,
@@ -844,6 +946,64 @@ fn read_frame(
             }
         }
     }
+}
+
+fn readback_planes(
+    cached: &Cached,
+    config: &HvccParams<'_>,
+    out_idx: usize,
+    _stop: &dyn enough::Stop,
+    recycled: Option<DecodedFrame>,
+) -> Result<OutputPlanes, BackendError> {
+    let codec = cached.codec;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(reader) = &cached.reader {
+        // SAFETY: the output index was acquired from this codec and the
+        // reader remains live. Only one output is rendered at a time.
+        let status = unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, true) };
+        if status != ndk::media_status_t::AMEDIA_OK {
+            return Err(BackendError::Decode(format!(
+                "MediaCodec could not render the tile: {status:?}"
+            )));
+        }
+        return reader.read((config.width, config.height), _stop, recycled);
+    }
+    let bit_depth = cached.bit_depth;
+    let mut size: usize = 0;
+    // SAFETY: out_idx is a valid output buffer index.
+    let out_ptr = unsafe { ndk::AMediaCodec_getOutputBuffer(codec.as_ptr(), out_idx, &mut size) };
+    if out_ptr.is_null() {
+        return Err(BackendError::Decode("getOutputBuffer returned null".into()));
+    }
+    // SAFETY: out_ptr is valid for `size` bytes per the NDK
+    // contract. unpack_planes validates every plane read against
+    // `bytes.len()` (== size), so a vendor driver that returns a
+    // short buffer surfaces as BackendError::Decode, not an OOB —
+    // no separate (and previously WRONG) size pre-check needed.
+    let bytes = unsafe { core::slice::from_raw_parts(out_ptr, size) };
+    // Pass the decoder's REPORTED buffer geometry (stride /
+    // slice_height) — NOT max()'d up to the SPS coded size. When the
+    // decoder crops to the visible region it reports
+    // slice_height < coded_h (example.heic: coded 856 -> emitted
+    // 854 rows); demanding coded_h wrongly rejected that legitimate
+    // buffer as "undersized". unpack_planes handles the
+    // already-cropped-vs-coded distinction.
+    let planes = unpack_planes(
+        bytes,
+        cached.color_format,
+        cached.stride.max(1) as u32,
+        cached.slice_height.max(1) as u32,
+        config.width,
+        config.height,
+        config.crop_left,
+        config.crop_top,
+        bit_depth,
+        recycled,
+    );
+    // SAFETY: out_idx is the buffer we just read.
+    unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, false) };
+
+    planes
 }
 
 fn read_int(format: *mut ndk::AMediaFormat, key: &[u8]) -> Option<i32> {

@@ -229,8 +229,8 @@ harness = false
 # rav1d-safe 0.7 replaces the original paste macro with pastey.
 rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
 # zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "bb1b14ffd1bc2bf17bf39fd4e34f698961df2719" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "bb1b14ffd1bc2bf17bf39fd4e34f698961df2719" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d93e9858cb9bdb2646f578a3b99612c90379a660" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "d93e9858cb9bdb2646f578a3b99612c90379a660" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
 zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }

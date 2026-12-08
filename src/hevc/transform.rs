@@ -25,6 +25,13 @@ use archmage::incant;
 #[cfg(target_arch = "aarch64")]
 use archmage::{NeonToken, SimdToken};
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(super) mod odd;
+#[cfg(target_arch = "x86_64")]
+mod v2;
+#[cfg(target_arch = "x86_64")]
+use v2::{idct8_v2, idct16_v2, idct32_v2};
+
 /// Maximum number of coefficients (32x32 transform)
 pub const MAX_COEFF: usize = 32 * 32;
 
@@ -172,11 +179,12 @@ fn idct8_1d(src: [i32; 8], shift: i32) -> [i32; 8] {
 pub fn idct8(coeffs: &[i16; 64], output: &mut [i16; 64], bit_depth: u8) {
     incant!(
         idct8(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
 /// Scalar 8x8 IDCT using partial butterfly (called by SIMD scalar fallback)
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct8_inner(coeffs: &[i16; 64], output: &mut [i16; 64], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;
@@ -305,11 +313,12 @@ fn idct16_1d(src: [i32; 16], shift: i32) -> [i32; 16] {
 pub fn idct16(coeffs: &[i16; 256], output: &mut [i16; 256], bit_depth: u8) {
     incant!(
         idct16(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
 /// Scalar 16x16 IDCT using partial butterfly (called by SIMD scalar fallback)
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct16_inner(coeffs: &[i16; 256], output: &mut [i16; 256], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;
@@ -636,15 +645,17 @@ fn idct32_1d(src: [i32; 32], shift: i32) -> [i32; 32] {
     ]
 }
 
-/// Inverse 32x32 DCT — dispatches to AVX2 when available, scalar fallback otherwise
+/// Inverse 32x32 DCT with SIMD dispatch.
 pub fn idct32(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_depth: u8) {
     incant!(
         idct32(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
 /// Scalar 32x32 IDCT using partial butterfly (called by SIMD scalar fallback)
+// Keep the fallback's scratch stack out of the x86 SIMD dispatch.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct32_inner(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;

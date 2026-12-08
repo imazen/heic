@@ -422,7 +422,7 @@ fn apply_sao_edge(
                 &offset_table,
                 max_val as u16
             ),
-            [v3, neon, wasm128, scalar]
+            [v3, v2, neon, wasm128, scalar]
         );
     }
 
@@ -549,21 +549,177 @@ fn sao_edge_interior(
             let filtered = sample.saturating_add(below).saturating_sub(above).min(max);
             U16x8::blend((below | above).simd_ne(zero), filtered, sample).store(d);
         }
-        for x in vector_width..width {
-            let sample = i32::from(samples[x]);
-            let sign0 = (sample - i32::from(before[x])).signum();
-            let sign1 = (sample - i32::from(after[x])).signum();
-            let offset = offset_table[(2 + sign0 + sign1) as usize];
-            if offset != 0 {
-                dest[x] = (sample + offset).clamp(0, i32::from(max_sample)) as u16;
-            }
+        sao_edge_scalar_row(
+            &samples[vector_width..],
+            &before[vector_width..],
+            &after[vector_width..],
+            &mut dest[vector_width..],
+            offset_table,
+            max_sample,
+        );
+    }
+}
+
+#[inline]
+fn sao_edge_scalar_row(
+    samples: &[u16],
+    before: &[u16],
+    after: &[u16],
+    dest: &mut [u16],
+    offset_table: &[i32; 5],
+    max_sample: u16,
+) {
+    for (((&sample, &left), &right), dest) in samples.iter().zip(before).zip(after).zip(dest) {
+        let sample = i32::from(sample);
+        let sign0 = (sample - i32::from(left)).signum();
+        let sign1 = (sample - i32::from(right)).signum();
+        let offset = offset_table[(2 + sign0 + sign1) as usize];
+        if offset != 0 {
+            *dest = (sample + offset).clamp(0, i32::from(max_sample)) as u16;
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane(import_intrinsics)]
+#[allow(clippy::too_many_arguments)]
+fn sao_edge_interior_v2(
+    _token: X64V2Token,
+    src: &[u16],
+    dst: &mut [u16],
+    stride: usize,
+    rows: core::ops::Range<usize>,
+    x_start: usize,
+    width: usize,
+    neighbors: [isize; 2],
+    offset_table: &[i32; 5],
+    max_sample: u16,
+) {
+    let [a, b, c, d, e] = offset_table.map(|x| x as i16);
+    if offset_table[3] > i32::from(i16::MAX) || offset_table[4] > i32::from(i16::MAX) {
+        return sao_edge_interior_scalar(
+            ScalarToken::summon().unwrap(),
+            src,
+            dst,
+            stride,
+            rows,
+            x_start,
+            width,
+            neighbors,
+            offset_table,
+            max_sample,
+        );
+    }
+    let offsets = _mm_setr_epi16(a, b, c, d, e, 0, 0, 0);
+    let zero = _mm_setzero_si128();
+    let bias = _mm_set1_epi16(i16::MIN);
+    let max = _mm_set1_epi16(max_sample as i16);
+    let middle = _mm_set1_epi16(2);
+    let byte_pair = _mm_set1_epi16(0x0202);
+    let high_byte = _mm_set1_epi16(0x0100);
+    let vector_width = width / 8 * 8;
+    for y in rows {
+        let start = y * stride + x_start;
+        let n0 = start.wrapping_add_signed(neighbors[0]);
+        let n1 = start.wrapping_add_signed(neighbors[1]);
+        let samples = &src[start..start + width];
+        let before = &src[n0..n0 + width];
+        let after = &src[n1..n1 + width];
+        let dest = &mut dst[start..start + width];
+        for (((s, l), r), dest) in samples
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(before.as_chunks::<8>().0)
+            .zip(after.as_chunks::<8>().0)
+            .zip(dest.as_chunks_mut::<8>().0)
+        {
+            let sample = _mm_loadu_si128(s);
+            let signed = _mm_xor_si128(sample, bias);
+            let left = _mm_xor_si128(_mm_loadu_si128(l), bias);
+            let right = _mm_xor_si128(_mm_loadu_si128(r), bias);
+            // SIMD comparisons return -1 for true. Subtract the masks to
+            // obtain each neighbor's signed classification.
+            let left_sign =
+                _mm_sub_epi16(_mm_cmpgt_epi16(left, signed), _mm_cmpgt_epi16(signed, left));
+            let right_sign = _mm_sub_epi16(
+                _mm_cmpgt_epi16(right, signed),
+                _mm_cmpgt_epi16(signed, right),
+            );
+            let edge = _mm_add_epi16(_mm_add_epi16(left_sign, right_sign), middle);
+            let indices = _mm_add_epi16(_mm_mullo_epi16(edge, byte_pair), high_byte);
+            let adjustment = _mm_shuffle_epi8(offsets, indices);
+            let clamped =
+                _mm_min_epu16(_mm_xor_si128(_mm_adds_epi16(signed, adjustment), bias), max);
+            let unchanged = _mm_cmpeq_epi16(adjustment, zero);
+            _mm_storeu_si128(dest, _mm_blendv_epi8(clamped, sample, unchanged));
+        }
+        sao_edge_scalar_row(
+            &samples[vector_width..],
+            &before[vector_width..],
+            &after[vector_width..],
+            &mut dest[vector_width..],
+            offset_table,
+            max_sample,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sao_edge_v2_matches_scalar_with_tail_and_extreme_offsets() {
+        let Some(token) = X64V2Token::summon() else {
+            return;
+        };
+        let stride = 48;
+        for max in [255, 1023, 4095, u16::MAX] {
+            let src: Vec<u16> = (0..stride * 6)
+                .map(|i| match (i + i / stride) % 9 {
+                    0 | 1 => 0,
+                    2 | 3 => max,
+                    4 => 1,
+                    5 => max - 1,
+                    6 => max / 2,
+                    _ => (i as u16).wrapping_mul(7927) & max,
+                })
+                .collect();
+            for neighbors in [[-1, 1], [-48, 48], [-49, 49], [-47, 47]] {
+                for offsets in [[7, 2, 0, -3, -13], [-32768, 32767, 0, 32768, -32767]] {
+                    let mut expected = src.clone();
+                    let mut actual = src.clone();
+                    sao_edge_interior_scalar(
+                        ScalarToken::summon().unwrap(),
+                        &src,
+                        &mut expected,
+                        stride,
+                        1..5,
+                        2,
+                        39,
+                        neighbors,
+                        &offsets,
+                        max,
+                    );
+                    sao_edge_interior_v2(
+                        token,
+                        &src,
+                        &mut actual,
+                        stride,
+                        1..5,
+                        2,
+                        39,
+                        neighbors,
+                        &offsets,
+                        max,
+                    );
+                    assert_eq!(actual, expected, "{max}, {neighbors:?}, {offsets:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn sao_edge_interior_matches_per_pixel_filter_for_all_edge_classes() {

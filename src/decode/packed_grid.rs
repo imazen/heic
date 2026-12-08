@@ -15,13 +15,22 @@ use archmage::{NeonToken, SimdToken};
 
 #[cfg(all(
     target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+    any(target_os = "linux", target_os = "windows", target_os = "android")
 ))]
-use archmage::{SimdToken, X64V3Token};
+use archmage::SimdToken;
+
+#[cfg(all(target_arch = "x86_64", target_os = "android"))]
+use archmage::X64V2Token;
 
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
+))]
+use archmage::X64V3Token;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows", target_os = "android")
 ))]
 mod x86;
 
@@ -30,7 +39,7 @@ mod x86;
     all(target_arch = "aarch64", target_os = "android"),
     all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
 use super::parallel::convert_420_rgba_rows;
@@ -51,6 +60,12 @@ pub(super) fn supports_backend(backend: Option<&Backend>) -> bool {
 
 fn supports_native_backend(backend: Option<&Backend>) -> bool {
     match backend {
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "backend-videotoolbox"
+        ))]
+        Some(Backend::VideoToolbox) => true,
         #[cfg(all(target_os = "windows", feature = "backend-mediafoundation"))]
         Some(Backend::MediaFoundation) => true,
         #[cfg(all(target_os = "windows", feature = "backend-d3d11va"))]
@@ -95,8 +110,16 @@ pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
         orientation,
         Orientation::Identity | Orientation::Rotate90 | Orientation::Rotate270
     ) && NeonToken::summon().is_some();
+    #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+    return matches!(
+        orientation,
+        Orientation::Identity | Orientation::Rotate90 | Orientation::Rotate270
+    ) && X64V2Token::summon().is_some();
     #[cfg(not(any(
-        all(target_arch = "x86_64", target_os = "linux"),
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "android")
+        ),
         all(target_arch = "aarch64", target_os = "android"),
     )))]
     {
@@ -110,7 +133,7 @@ pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
     all(target_arch = "aarch64", target_os = "android"),
     all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
 type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
@@ -120,13 +143,13 @@ type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
     all(target_arch = "aarch64", target_os = "android"),
     all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
 enum RowPlacement {
     Identity,
     #[cfg(target_arch = "x86_64")]
-    Rotated(X64V3Token),
+    Rotated(x86::RotationToken),
 }
 
 #[cfg(any(
@@ -134,7 +157,7 @@ enum RowPlacement {
     all(target_arch = "aarch64", target_os = "android"),
     all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
 impl RowPlacement {
@@ -151,6 +174,8 @@ impl RowPlacement {
         };
         match orientation {
             Orientation::Identity if workers >= identity_workers => {
+                #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+                X64V2Token::summon()?;
                 #[cfg(target_arch = "wasm32")]
                 Wasm128Token::summon()?;
                 Some((Self::Identity, identity_workers))
@@ -158,7 +183,7 @@ impl RowPlacement {
             #[cfg(target_arch = "x86_64")]
             Orientation::Rotate90 | Orientation::Rotate270 => {
                 // Whole-tile placement avoids strip overhead at intermediate Linux counts.
-                let rotation_workers = if workers == 1 {
+                let rotation_workers = if workers == 1 || cfg!(target_os = "android") {
                     1
                 } else if cfg!(target_os = "linux") {
                     24
@@ -168,7 +193,11 @@ impl RowPlacement {
                 if workers < rotation_workers {
                     return None;
                 }
-                Some((Self::Rotated(X64V3Token::summon()?), rotation_workers))
+                #[cfg(target_os = "android")]
+                let token = X64V2Token::summon()?;
+                #[cfg(not(target_os = "android"))]
+                let token = X64V3Token::summon()?;
+                Some((Self::Rotated(token), rotation_workers))
             }
             _ => None,
         }
@@ -263,6 +292,11 @@ impl Grid {
                 || (cfg!(all(target_arch = "aarch64", target_os = "android")) && !use_native));
         #[cfg(any(
             all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "backend-videotoolbox"
+            ),
+            all(
                 any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
                 feature = "backend-mediacodec"
@@ -302,7 +336,7 @@ impl Grid {
             all(target_arch = "aarch64", target_os = "android"),
             all(
                 target_arch = "x86_64",
-                any(target_os = "linux", target_os = "windows")
+                any(target_os = "linux", target_os = "windows", target_os = "android")
             )
         ))]
         let row_placement = if use_native {
@@ -337,7 +371,7 @@ impl Grid {
         };
         #[cfg(all(
             target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows")
+            any(target_os = "linux", target_os = "windows", target_os = "android")
         ))]
         if workers == 1 && row_placement.is_none() {
             return Ok(None);
@@ -369,7 +403,7 @@ impl Grid {
             all(target_arch = "aarch64", target_os = "android"),
             all(
                 target_arch = "x86_64",
-                any(target_os = "linux", target_os = "windows")
+                any(target_os = "linux", target_os = "windows", target_os = "android")
             )
         ))]
         if let Some((placement, row_workers)) = row_placement {
@@ -576,6 +610,11 @@ impl Grid {
         };
         #[cfg(any(
             all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "backend-videotoolbox"
+            ),
+            all(
                 any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
                 feature = "backend-mediacodec"
@@ -586,18 +625,67 @@ impl Grid {
             )
         ))]
         let native = if use_native {
-            Some(self.decode_native_tiles(
-                config,
-                tiles,
-                backends,
-                native_scratch,
-                stop,
-                |index, tile, scratch| place_tile(Some(scratch), index, tile),
-            )?)
+            let place = |index: usize, tile: &crate::hevc::DecodedFrame, scratch: &mut Vec<u8>| {
+                place_tile(Some(scratch), index, tile)
+            };
+            #[cfg(all(
+                target_os = "android",
+                target_arch = "x86_64",
+                feature = "backend-mediacodec"
+            ))]
+            let partitions = dense_grid_split(tiles, workers).and_then(|split| {
+                let capacity = crate::backend::mediacodec_grid_session_capacity(
+                    config,
+                    (self.tile_width, self.tile_height),
+                    native_scratch,
+                );
+                if capacity < 2 {
+                    return None;
+                }
+                let (first, second) = tiles.split_at(split);
+                let pixels = u64::from(self.width) * u64::from(self.height);
+                let [first, second, third] = if capacity >= 3 {
+                    dense_grid_thirds(tiles, workers, pixels).unwrap_or([first, second, &[]])
+                } else {
+                    [first, second, &[]]
+                };
+                Some(([first, second, third], if third.is_empty() { 2 } else { 3 }))
+            });
+            #[cfg(not(all(
+                target_os = "android",
+                target_arch = "x86_64",
+                feature = "backend-mediacodec"
+            )))]
+            let partitions = None::<()>;
+
+            Some(match partitions {
+                #[cfg(all(
+                    target_os = "android",
+                    target_arch = "x86_64",
+                    feature = "backend-mediacodec"
+                ))]
+                Some((partitions, count)) => Self::decode_native_partitions(
+                    config,
+                    &partitions[..count],
+                    (self.tile_width, self.tile_height),
+                    backends,
+                    native_scratch,
+                    stop,
+                    place,
+                )?,
+                _ => {
+                    self.decode_native_tiles(config, tiles, backends, native_scratch, stop, place)?
+                }
+            })
         } else {
             None
         };
         #[cfg(not(any(
+            all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "backend-videotoolbox"
+            ),
             all(
                 any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
@@ -639,6 +727,11 @@ impl Grid {
     /// Overlap bounded native readback with conversion of the preceding tile.
     /// On MediaCodec, a finished tile can supply its planes to the next readback.
     #[cfg(any(
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "backend-videotoolbox"
+        ),
         all(
             any(target_arch = "x86_64", target_arch = "aarch64"),
             target_os = "android",
@@ -700,12 +793,98 @@ impl Grid {
         })
     }
 
+    #[cfg(all(
+        target_os = "android",
+        target_arch = "x86_64",
+        feature = "backend-mediacodec"
+    ))]
+    fn decode_native_partitions(
+        config: &HevcDecoderConfig,
+        partitions: &[&[Cow<'_, [u8]>]],
+        tile_size: (u32, u32),
+        backends: &[Backend],
+        scratch: u64,
+        stop: &dyn Stop,
+        place: impl Fn(usize, &crate::hevc::DecodedFrame, &mut Vec<u8>) -> Result<bool> + Sync,
+    ) -> Result<bool> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct PartitionStop<'a> {
+            caller: &'a dyn Stop,
+            failed: AtomicBool,
+        }
+
+        impl Stop for PartitionStop<'_> {
+            fn check(&self) -> core::result::Result<(), enough::StopReason> {
+                self.caller.check()?;
+                if self.failed.load(Ordering::Relaxed) {
+                    return Err(enough::StopReason::Cancelled);
+                }
+                Ok(())
+            }
+        }
+
+        let stop = PartitionStop {
+            caller: stop,
+            failed: AtomicBool::new(false),
+        };
+        let failure = Mutex::new(None);
+        let decode_partition = |offset, tiles: &[Cow<'_, [u8]>]| {
+            let (recycle, recycled) = std::sync::mpsc::sync_channel(1);
+            let mut decoder =
+                crate::backend::TileDecoder::new(backends, true).with_recycled_frames(recycled);
+            let mut tile_scratch = Vec::new();
+            let mut complete = true;
+            let result = decoder.for_each_tile(
+                config,
+                tiles,
+                tile_size,
+                scratch / partitions.len() as u64,
+                &stop,
+                |index, tile| {
+                    complete = place(offset + index, &tile, &mut tile_scratch)?;
+                    if !complete {
+                        return Err(at!(HeicError::InvalidData("Packed tile geometry rejected")));
+                    }
+                    let _ = recycle.try_send(tile);
+                    Ok(())
+                },
+            );
+            let result = if complete {
+                result.map(|()| true)
+            } else {
+                Ok(false)
+            };
+            // Only the first failed partition provides the returned result.
+            if !matches!(result, Ok(true)) && !stop.failed.swap(true, Ordering::Relaxed) {
+                *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            }
+        };
+        std::thread::scope(|scope| {
+            let [first, remaining @ ..] = partitions else {
+                unreachable!("native decode has at least two partitions");
+            };
+            let mut offset = first.len();
+            for &partition in remaining {
+                let start = offset;
+                let decode_partition = &decode_partition;
+                scope.spawn(move || decode_partition(start, partition));
+                offset += partition.len();
+            }
+            decode_partition(0, first);
+        });
+        failure
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(Ok(true))
+    }
+
     #[cfg(any(
         target_arch = "wasm32",
         all(target_arch = "aarch64", target_os = "android"),
         all(
             target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows")
+            any(target_os = "linux", target_os = "windows", target_os = "android")
         )
     ))]
     fn split_tile_rows<'a>(
@@ -785,6 +964,218 @@ impl Grid {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "android",
+        target_arch = "x86_64",
+        feature = "backend-mediacodec"
+    )
+))]
+fn dense_grid_split(tiles: &[Cow<'_, [u8]>], workers: usize) -> Option<usize> {
+    // Keep enough work in each session to amortize a second codec.
+    if workers < 4 || tiles.len() < 8 {
+        return None;
+    }
+    let total = tiles
+        .iter()
+        .fold(0u64, |sum, tile| sum.saturating_add(tile.len() as u64));
+    // With eight available workers, two codec sessions can overlap on
+    // smaller grids without competing for the four-worker path's CPU budget.
+    let minimum_bytes = if workers >= 8 {
+        512 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    if total < minimum_bytes {
+        return None;
+    }
+    // Every tile has some fixed reconstruction cost. Use payload size to
+    // distribute the variable work while keeping each partition contiguous.
+    let overhead = (total / tiles.len() as u64) / 2;
+    let half = total.saturating_add(overhead * tiles.len() as u64) / 2;
+    let mut accumulated = 0u64;
+    let mut split = tiles.len().div_ceil(2);
+    let mut best = u64::MAX;
+    for (i, tile) in tiles.iter().enumerate().take(tiles.len() - 2) {
+        accumulated = accumulated
+            .saturating_add(tile.len() as u64)
+            .saturating_add(overhead);
+        let distance = accumulated.abs_diff(half);
+        if i != 0 && distance < best {
+            best = distance;
+            split = i + 1;
+        }
+    }
+    Some(split)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "android",
+        target_arch = "x86_64",
+        feature = "backend-mediacodec"
+    )
+))]
+fn dense_grid_thirds<'a, 'b>(
+    tiles: &'a [Cow<'b, [u8]>],
+    workers: usize,
+    pixels: u64,
+) -> Option<[&'a [Cow<'b, [u8]>]; 3]> {
+    // Each codec has its own startup and queued surfaces. A third one
+    // pays off when a high-resolution grid keeps it busy for many tiles.
+    if workers < 8 || tiles.len() < 128 || pixels < 48_000_000 {
+        return None;
+    }
+    let payload = tiles
+        .iter()
+        .fold(0u64, |sum, tile| sum.saturating_add(tile.len() as u64));
+    // Sparse pictures can have many tiles while still keeping two
+    // sessions busy for too little time to amortize another startup.
+    let overhead = payload / tiles.len() as u64;
+    if payload < 8 * 1024 * 1024 || overhead < 48 * 1024 {
+        return None;
+    }
+
+    let total = payload.saturating_add(overhead * tiles.len() as u64);
+    let mut next = 0;
+    let mut used = 0u64;
+    let mut splits = [0; 2];
+    for (part, split) in splits.iter_mut().enumerate() {
+        let target = (total / 3) * (part as u64 + 1);
+        let start = next;
+        let end = tiles.len() - (2 - part) * 2;
+        while next < end {
+            let weight = (tiles[next].len() as u64).saturating_add(overhead);
+            let with_tile = used.saturating_add(weight);
+            if next >= start + 2 && with_tile.abs_diff(target) > used.abs_diff(target) {
+                break;
+            }
+            used = with_tile;
+            next += 1;
+        }
+        *split = next;
+    }
+    let [first, second] = splits;
+    Some([&tiles[..first], &tiles[first..second], &tiles[second..]])
+}
+
+#[cfg(test)]
+#[test]
+fn dense_grid_thirds_require_enough_tiles_payload_and_workers() {
+    let large = vec![0; 64 * 1024];
+    let grid = vec![Cow::Borrowed(large.as_slice()); 192];
+    assert!(dense_grid_thirds(&grid, 7, 48_000_000).is_none());
+    assert!(dense_grid_thirds(&grid[..127], 8, 48_000_000).is_none());
+    assert!(dense_grid_thirds(&grid, 8, 47_999_999).is_none());
+    let sparse = vec![Cow::Borrowed(&large[..16 * 1024]); 192];
+    assert!(dense_grid_thirds(&sparse, 8, 48_000_000).is_none());
+    let low_density = vec![Cow::Borrowed(&large[..32 * 1024]); 480];
+    assert!(dense_grid_thirds(&low_density, 120, 124_000_000).is_none());
+    let parts = dense_grid_thirds(&grid, 8, 48_000_000).unwrap();
+    assert_eq!(parts.map(<[_]>::len), [64; 3]);
+}
+
+#[cfg(all(
+    test,
+    target_os = "android",
+    target_arch = "x86_64",
+    feature = "backend-mediacodec"
+))]
+#[test]
+fn parallel_mediacodec_partitions_deliver_exact_tiles() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use enough::Unstoppable;
+
+    let container = crate::heif::parse(
+        include_bytes!("../../testdata/apple-hdr/hdr-sample.heic"),
+        &Unstoppable,
+    )
+    .unwrap();
+    let image = container.primary_item().unwrap();
+    let ids = container.get_item_references(image.id, crate::heif::FourCC::DIMG);
+    let first = container.get_item(ids[0]).unwrap();
+    let config = first.hevc_config.as_ref().unwrap();
+    let size = first.dimensions.unwrap();
+    // Refill both codec queues and reuse plane storage across tiles.
+    let tiles: Vec<_> = ids
+        .iter()
+        .cycle()
+        .take(18)
+        .map(|&id| container.get_item_data(id).unwrap())
+        .collect();
+    let backends = &[Backend::MediaCodec];
+    let mut expected = Vec::new();
+    crate::backend::TileDecoder::new(backends, true)
+        .for_each_tile(config, &tiles, size, u64::MAX, &Unstoppable, |_, frame| {
+            expected.push(frame);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(expected.len(), tiles.len());
+
+    for partitions in [
+        &[&tiles[..9], &tiles[9..]][..],
+        &[&tiles[..6], &tiles[6..12], &tiles[12..]][..],
+    ] {
+        let received = AtomicUsize::new(0);
+        assert!(
+            Grid::decode_native_partitions(
+                config,
+                partitions,
+                size,
+                backends,
+                u64::MAX,
+                &Unstoppable,
+                |index, frame, _| {
+                    for component in 0..3 {
+                        assert_eq!(frame.plane(component), expected[index].plane(component));
+                    }
+                    received.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(received.into_inner(), tiles.len());
+
+        let rejected = Grid::decode_native_partitions(
+            config,
+            partitions,
+            size,
+            backends,
+            u64::MAX,
+            &Unstoppable,
+            |index, _, _| Ok(index != 0),
+        )
+        .unwrap();
+        assert!(!rejected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_grid_split_accounts_for_payload_and_workers() {
+    let small = vec![0; 16 * 1024];
+    let large = vec![0; 512 * 1024];
+    let light: Vec<_> = (0..10).map(|_| Cow::Borrowed(small.as_slice())).collect();
+    assert_eq!(dense_grid_split(&light, 4), None);
+    assert_eq!(dense_grid_split(&light, 8), None);
+    let medium = vec![0; 64 * 1024];
+    let medium_grid = vec![Cow::Borrowed(medium.as_slice()); 8];
+    assert_eq!(dense_grid_split(&medium_grid, 7), None);
+    assert_eq!(dense_grid_split(&medium_grid, 8), Some(4));
+    let heavy: Vec<_> = light
+        .iter()
+        .take(6)
+        .cloned()
+        .chain((0..4).map(|_| Cow::Borrowed(large.as_slice())))
+        .collect();
+    assert_eq!(dense_grid_split(&heavy, 3), None);
+    assert_eq!(dense_grid_split(&heavy, 4), Some(7));
+}
+
 fn rendition_color(color: Option<&ColorInfo>) -> Option<(bool, u8)> {
     match color {
         Some(ColorInfo::Nclx {
@@ -812,14 +1203,14 @@ fn sps_color(config: &HevcDecoderConfig) -> Option<(bool, u8)> {
 fn packed_grid_matches_full_frame_in_each_orientation() {
     #[cfg(all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     ))]
     for (columns, rows) in [(4, 2), (1, 8), (8, 1)] {
         assert_packed_grid_matches_full_frame(columns, rows, 8);
     }
     #[cfg(not(all(
         target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "android")
     )))]
     assert_packed_grid_matches_full_frame(2, 2, 4);
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
@@ -931,6 +1322,17 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
 
         #[cfg(all(target_arch = "aarch64", target_os = "android"))]
         assert!(supports_serial_grid(orientation));
+        #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+        if X64V2Token::summon().is_some() {
+            assert!(supports_serial_grid(orientation));
+            let (placement, minimum) =
+                RowPlacement::for_grid(orientation, 1).expect("SSE can place disjoint tile rows");
+            assert_eq!(minimum, 1);
+            assert_eq!(
+                matches!(placement, RowPlacement::Identity),
+                orientation == Orientation::Identity,
+            );
+        }
         if supports_serial_grid(orientation) {
             let decode = |limits| {
                 grid.try_decode(
@@ -961,6 +1363,17 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
 #[test]
 fn primary_rgba_request_uses_packed_grid() {
     assert_packed_grid_matches_frame(Backend::Rust);
+}
+
+#[cfg(all(
+    test,
+    target_os = "macos",
+    target_arch = "aarch64",
+    feature = "backend-videotoolbox"
+))]
+#[test]
+fn videotoolbox_primary_rgba_request_uses_packed_grid() {
+    assert_packed_grid_matches_frame(Backend::VideoToolbox);
 }
 
 #[cfg(all(
@@ -996,6 +1409,11 @@ fn d3d11va_primary_rgba_request_uses_packed_grid() {
     test,
     any(
         feature = "backend-rust",
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "backend-videotoolbox"
+        ),
         all(
             target_os = "windows",
             any(feature = "backend-mediafoundation", feature = "backend-d3d11va")

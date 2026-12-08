@@ -153,13 +153,32 @@ static CONTEXT_TRANSITION: [u8; 256] = {
     table
 };
 
+const COMBINE_BIN_TABLES: bool = cfg!(all(target_arch = "x86_64", target_os = "linux"));
+
+// Low to high bytes hold the LPS range, its normalization shift, the MPS
+// transition, and the LPS transition. One lookup serves both outcomes.
+static BIN_TABLE: [u32; 512] = {
+    let mut table = [0; 512];
+    let mut index = 0;
+    while index < table.len() {
+        let context = index / 4;
+        let lps = LPS_TABLE[context / 2][index % 4] as u32;
+        let shift = lps.leading_zeros() - 23;
+        let mps_context = CONTEXT_TRANSITION[context] as u32;
+        let lps_context = CONTEXT_TRANSITION[context + 128] as u32;
+        table[index] = lps | (shift << 8) | (mps_context << 16) | (lps_context << 24);
+        index += 1;
+    }
+    table
+};
+
 /// CABAC context model. The six-bit state index sits above the MPS bit.
 #[derive(Clone, Copy)]
 pub struct ContextModel(u8);
 
-// For a run of up to seven bypass bins, the unscaled numerator is less than
-// 510 * 128. In this domain ceil(2^32 / range) gives the exact quotient via
-// multiply-high: its error is less than 1 / range, even before truncation.
+// A batch of up to eight bypass bins has an unscaled numerator below 131,072.
+// With a range of 256 through 510, rounding the reciprocal up introduces less
+// than 1 / range of error in the multiplied quotient.
 static BYPASS_RECIPROCAL: [u32; 255] = {
     let mut table = [0; 255];
     let mut i = 0;
@@ -352,15 +371,25 @@ impl<'a> CabacDecoder<'a> {
     pub fn decode_bin(&mut self, ctx: &mut ContextModel) -> Result<u8> {
         let packed = ctx.0;
         let q_range_idx = (self.range >> 6) & 3;
-        let lps_range = u32::from(LPS_TABLE[usize::from((packed >> 1) & 63)][q_range_idx as usize]);
+        let combined = if COMBINE_BIN_TABLES {
+            BIN_TABLE[((usize::from(packed) & 127) << 2) | q_range_idx as usize]
+        } else {
+            0
+        };
+        let lps_range = if COMBINE_BIN_TABLES {
+            combined & 255
+        } else {
+            u32::from(LPS_TABLE[usize::from((packed >> 1) & 63)][q_range_idx as usize])
+        };
         let mps_range = self.range - lps_range;
         let scaled_range = mps_range << 7;
 
-        let use_local_registers = cfg!(any(
-            target_arch = "wasm32",
-            all(target_arch = "aarch64", target_vendor = "apple"),
-            all(target_arch = "x86_64", target_os = "windows"),
-        ));
+        let use_local_registers = COMBINE_BIN_TABLES
+            || cfg!(any(
+                target_arch = "wasm32",
+                all(target_arch = "aarch64", target_vendor = "apple"),
+                all(target_arch = "x86_64", target_os = "windows"),
+            ));
         let is_lps = self.value >= scaled_range;
         let range = if is_lps { lps_range } else { mps_range };
         let value = if use_local_registers {
@@ -373,11 +402,19 @@ impl<'a> CabacDecoder<'a> {
             self.value
         };
         let bin_val = (packed & 1) ^ u8::from(is_lps);
-        ctx.0 = CONTEXT_TRANSITION[usize::from(packed | (u8::from(is_lps) << 7))];
+        ctx.0 = if COMBINE_BIN_TABLES {
+            (combined >> if is_lps { 24 } else { 16 }) as u8
+        } else {
+            CONTEXT_TRANSITION[usize::from(packed | (u8::from(is_lps) << 7))]
+        };
 
         if use_local_registers && range != 0 {
             // Normalize into locals so the common path writes each register once.
-            let shift = range.leading_zeros().saturating_sub(23);
+            let shift = if COMBINE_BIN_TABLES && is_lps {
+                (combined >> 8) & 255
+            } else {
+                range.leading_zeros().saturating_sub(23)
+            };
             let shifted = value << shift;
             self.range = range << shift;
             let needed = self.bits_needed + shift as i32;
@@ -520,17 +557,50 @@ impl<'a> CabacDecoder<'a> {
             }
             return Ok(bins);
         }
-        while n >= 3 {
-            let run = self.bypass_run(n);
-            if run >= 3
-                && let Some(bits) = self.peek_bypass(run)
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            // A batch of up to eight bins crosses at most one byte refill.
+            // Renormalized interval subtractions are above the incoming byte.
+            if n >= 3
+                && let Some(&reciprocal) =
+                    BYPASS_RECIPROCAL.get(self.range.wrapping_sub(256) as usize)
             {
-                bins = (bins << run) | bits;
-                self.consume_bypass(run, bits);
-                n -= run;
-            } else {
-                bins = (bins << 1) | u32::from(self.decode_bypass_bin());
-                n -= 1;
+                let threshold = self.range << 7;
+                while n >= 3 && self.value < threshold && (-8..=-1).contains(&self.bits_needed) {
+                    let run = n.min(8);
+                    let mut needed = self.bits_needed + i32::from(run);
+                    let mut value = self.value << run;
+                    if needed >= 0 {
+                        if let Some(&byte) = self.data.get(self.byte_pos) {
+                            value |= u32::from(byte) << needed;
+                            self.byte_pos += 1;
+                        } else {
+                            self.overread_bytes = self.overread_bytes.saturating_add(1);
+                        }
+                        needed -= 8;
+                    }
+                    let numerator = value >> 7;
+                    let quotient = ((u64::from(numerator) * u64::from(reciprocal)) >> 32) as u32;
+                    // A malformed state can still cross the range at refill.
+                    let chunk = quotient.min((1 << run) - 1);
+                    self.value = value - chunk * threshold;
+                    self.bits_needed = needed;
+                    bins = (bins << run) | chunk;
+                    n -= run;
+                }
+            }
+        } else {
+            while n >= 3 {
+                let run = self.bypass_run(n);
+                if run >= 3
+                    && let Some(bits) = self.peek_bypass(run)
+                {
+                    bins = (bins << run) | bits;
+                    self.consume_bypass(run, bits);
+                    n -= run;
+                } else {
+                    bins = (bins << 1) | u32::from(self.decode_bypass_bin());
+                    n -= 1;
+                }
             }
         }
         for _ in 0..n {
@@ -964,7 +1034,7 @@ mod tests {
                     let threshold = range << 7;
                     for value in [0, 1, threshold / 3, threshold - 1, threshold, threshold + 1] {
                         for bits_needed in -8..=0 {
-                            for n in [0, 1, 2, 3, 7, 8, 9, 16, 33] {
+                            for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33] {
                                 let mut actual = make_decoder(value, bits_needed);
                                 let mut expected = make_decoder(value, bits_needed);
                                 let mut bins = 0;

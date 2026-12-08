@@ -8,8 +8,13 @@ pub(crate) mod cabac;
 pub(crate) mod color_convert;
 mod ctu;
 mod deblock;
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_vendor = "apple", target_os = "android")
+))]
 mod deblock_neon;
+#[cfg(all(target_arch = "x86_64", target_os = "android"))]
+mod deblock_x86;
 pub(crate) mod debug;
 pub(crate) mod dpb;
 pub(crate) mod inter;

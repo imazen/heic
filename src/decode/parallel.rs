@@ -248,7 +248,33 @@ pub(super) fn convert_420_to_rgba(
     );
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "android"))]
+mod sse;
+
 pub(super) fn convert_420_rgba_rows<'a>(
+    frame: &crate::hevc::DecodedFrame,
+    top: u32,
+    color: (bool, u8),
+    swap_red_blue: bool,
+    rows: impl IntoIterator<Item = &'a mut [u8]>,
+) {
+    #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+    {
+        use archmage::{SimdToken, X64V2Token, X64V3Token};
+        if !swap_red_blue
+            && frame.crop_left.is_multiple_of(2)
+            && top.is_multiple_of(2)
+            && X64V3Token::summon().is_none()
+            && let Some(token) = X64V2Token::summon()
+        {
+            sse::convert_rows(token, frame, top, color, rows.into_iter());
+            return;
+        }
+    }
+    convert_rows_via_rgb(frame, top, color, swap_red_blue, rows);
+}
+
+fn convert_rows_via_rgb<'a>(
     frame: &crate::hevc::DecodedFrame,
     top: u32,
     (full_range, matrix): (bool, u8),
@@ -472,23 +498,29 @@ pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
 ) -> Result<bool> {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    const REUSE_ANDROID_FRAMES: bool = cfg!(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        target_os = "android",
+    ));
+    let decode_tile = |data: &[u8], recycled: &mut Option<crate::hevc::DecodedFrame>| {
+        if REUSE_ANDROID_FRAMES {
+            crate::hevc::decode_with_config_reusing(config, data, stop, recycled.take())
+                .map_err(crate::error::hevc_at)
+                .at()
+        } else {
+            decode_rust_tile(config, data, stop)
+        }
+    };
+
     if workers == 1 {
         let mut scratch = prepare();
-        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
         let mut recycled = None;
         for (index, tile_data) in data.iter().enumerate() {
-            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
-            let tile =
-                crate::hevc::decode_with_config_reusing(config, tile_data, stop, recycled.take())
-                    .map_err(crate::error::hevc_at)
-                    .at()?;
-            #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
-            let tile = decode_rust_tile(config, tile_data, stop)?;
+            let tile = decode_tile(tile_data, &mut recycled)?;
             if !consume(&mut scratch, index, &tile)? {
                 return Ok(false);
             }
-            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
-            {
+            if REUSE_ANDROID_FRAMES {
                 recycled = Some(tile);
             }
         }
@@ -520,7 +552,6 @@ pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
         .into_par_iter()
         .try_for_each(|_| -> Result<()> {
             let mut scratch = prepare();
-            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
             let mut recycled = None;
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
@@ -529,22 +560,10 @@ pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
                 let Some(tile_data) = data.get(index) else {
                     return Ok(());
                 };
-                #[cfg(all(target_arch = "aarch64", target_os = "android"))]
-                let tile = crate::hevc::decode_with_config_reusing(
-                    config,
-                    tile_data,
-                    stop,
-                    recycled.take(),
-                )
-                .map_err(crate::error::hevc_at)
-                .at();
-                #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
-                let tile = decode_rust_tile(config, tile_data, stop);
-                let accepted = tile
+                let accepted = decode_tile(tile_data, &mut recycled)
                     .and_then(|tile| {
                         let accepted = consume(&mut scratch, index, &tile)?;
-                        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
-                        {
+                        if REUSE_ANDROID_FRAMES {
                             recycled = Some(tile);
                         }
                         Ok(accepted)

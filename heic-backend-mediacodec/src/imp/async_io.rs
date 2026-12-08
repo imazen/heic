@@ -1,8 +1,12 @@
 //! Bounded MediaCodec input and output notifications.
 
-use super::{BackendError, FormatHandle, NonNull, ndk, read_int};
+use super::{
+    BackendError, FormatHandle, NonNull, ndk,
+    ndk_symbols::{LibraryLifetime, with_symbol},
+    read_int,
+};
 use core::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{c_char, c_void},
     ptr,
 };
 use std::{
@@ -21,31 +25,19 @@ pub(super) type Register = unsafe extern "C" fn(
     *mut c_void,
 ) -> ndk::media_status_t;
 
-#[link(name = "dl")]
-unsafe extern "C" {
-    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-}
-
 pub(super) fn registration() -> Option<Register> {
     static REGISTER: OnceLock<Option<Register>> = OnceLock::new();
     *REGISTER.get_or_init(|| {
-        const RTLD_NOW: c_int = 2;
-        // SAFETY: these are static C strings and a valid Android loader flag.
-        // The crate's other MediaCodec calls link libmediandk, keeping it loaded
-        // after this temporary handle is closed.
-        let symbol = unsafe {
-            let library = NonNull::new(dlopen(c"libmediandk.so".as_ptr(), RTLD_NOW))?;
-            let symbol = dlsym(
-                library.as_ptr(),
-                c"AMediaCodec_setAsyncNotifyCallback".as_ptr(),
-            );
-            dlclose(library.as_ptr());
-            NonNull::new(symbol)?
-        };
-        // SAFETY: the named symbol has the signature declared in NdkMediaCodec.h.
-        Some(unsafe { core::mem::transmute::<*mut c_void, Register>(symbol.as_ptr()) })
+        with_symbol(
+            c"libmediandk.so",
+            c"AMediaCodec_setAsyncNotifyCallback",
+            LibraryLifetime::Scoped,
+            |symbol| {
+                // SAFETY: the named symbol has the NDK signature, and calls to other
+                // MediaCodec entry points keep libmediandk linked for this pointer.
+                unsafe { core::mem::transmute::<*mut c_void, Register>(symbol.as_ptr()) }
+            },
+        )
     })
 }
 

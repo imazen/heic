@@ -10,7 +10,13 @@ use super::picture::{
     DecodedFrame,
 };
 use super::slice::PredMode;
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_vendor = "apple", target_os = "android")
+    ),
+    all(target_arch = "x86_64", target_os = "android")
+))]
 use archmage::SimdToken;
 
 #[cfg(feature = "std")]
@@ -520,7 +526,10 @@ fn filter_edge_luma<const SIMD: bool>(
         return;
     }
 
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_vendor = "apple", target_os = "android")
+    ))]
     if SIMD
         && bit_depth <= 10
         && {
@@ -535,6 +544,34 @@ fn filter_edge_luma<const SIMD: bool>(
         }
         && let Some(token) = archmage::NeonToken::summon()
         && super::deblock_neon::filter_luma_neon(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
+        return;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+    if SIMD
+        && bit_depth <= 10
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::X64V2Token::summon()
+        && super::deblock_x86::filter_luma(
             token,
             plane,
             base_q - 4 * step_across,
@@ -917,7 +954,11 @@ fn apply_chroma_deblocking(
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64", target_vendor = "apple"))]
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    any(target_vendor = "apple", target_os = "android")
+))]
 #[test]
 fn neon_luma_edges_match_scalar() {
     let token = archmage::NeonToken::summon().expect("AArch64 NEON");
@@ -998,6 +1039,86 @@ fn neon_luma_edges_match_scalar() {
             assert_eq!(
                 candidate.y_plane, previous,
                 "out-of-range sample leaves the fallback intact"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "android"))]
+#[test]
+fn x86_luma_edges_match_scalar() {
+    let token =
+        archmage::X64V2Token::summon().expect("SSE4.1 deblocking requires an x86-64-v2 CPU");
+    const WIDTH: usize = 21;
+    const HEIGHT: usize = 17;
+    const EDGE: usize = 8;
+
+    for bit_depth in 8..=10 {
+        let scale = 1 << (bit_depth - 8);
+        for vertical in [false, true] {
+            let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+            let max = (1_i16 << bit_depth) - 1;
+            let mut reference =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            let mut candidate = reference.clone();
+            let mut changed = 0;
+            for seed in 0..180 {
+                let middle = (seed * 47 + 19) % 240;
+                for (index, sample) in reference.y_plane.iter_mut().enumerate() {
+                    let (x, y) = (index % WIDTH, index / WIDTH);
+                    let (along, across) = if vertical { (y, x) } else { (x, y) };
+                    let noise = (across * 73 + along * 31 + seed * 43) % (3 + seed % 18);
+                    let step = usize::from(across >= EDGE) * (seed % 33);
+                    *sample =
+                        ((middle + noise + step).min(255) * scale + (index + seed) % scale) as u16;
+                }
+                candidate.y_plane.copy_from_slice(&reference.y_plane);
+                let qp = 31 + (seed % 21) as i32;
+                filter_edge_luma::<false>(
+                    &mut reference,
+                    EDGE as u32,
+                    EDGE as u32,
+                    vertical,
+                    qp,
+                    qp,
+                    0,
+                    0,
+                    2,
+                );
+                changed += usize::from(candidate.y_plane != reference.y_plane);
+                let beta = BETA_PRIME[qp as usize] as i16 * scale as i16;
+                let tc = TC_PRIME[(qp + 2) as usize] as i16 * scale as i16;
+                assert!(super::deblock_x86::filter_luma(
+                    token,
+                    &mut candidate.y_plane,
+                    base,
+                    WIDTH,
+                    vertical,
+                    beta,
+                    tc,
+                    max,
+                ));
+                assert_eq!(
+                    candidate.y_plane, reference.y_plane,
+                    "depth {bit_depth}, vertical {vertical}, seed {seed}"
+                );
+            }
+            assert!(changed > 0);
+            candidate.y_plane[base] = u16::MAX;
+            let previous = candidate.y_plane.clone();
+            assert!(!super::deblock_x86::filter_luma(
+                token,
+                &mut candidate.y_plane,
+                base,
+                WIDTH,
+                vertical,
+                64,
+                24,
+                max,
+            ));
+            assert_eq!(
+                candidate.y_plane, previous,
+                "leave invalid samples for scalar filtering"
             );
         }
     }

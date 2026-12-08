@@ -420,10 +420,7 @@ impl<'a> TileDecoder<'a> {
             let metadata = extract_sps_metadata(config);
             let params = native_tile_params(config, &nal_refs, &metadata, width, height);
             // Reserve headroom for both mapped surfaces and host planes.
-            let surface_bytes = u64::from(params.coded_width)
-                .div_ceil(64)
-                .saturating_mul(u64::from(params.coded_height).div_ceil(64))
-                .saturating_mul(64 * 64 * 16);
+            let surface_bytes = native_surface_bytes(params.coded_width, params.coded_height);
             #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
             let queue_limit = NativeTileBatch::MAX_IN_FLIGHT_TILES as u64;
             #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
@@ -630,6 +627,42 @@ impl<'a> TileDecoder<'a> {
             rejected_bitstream,
         }))
     }
+}
+
+#[cfg(any(
+    all(feature = "backend-vaapi", target_os = "linux"),
+    all(feature = "backend-mediacodec", target_os = "android"),
+    all(feature = "backend-d3d11va", target_os = "windows")
+))]
+fn native_surface_bytes(coded_width: u32, coded_height: u32) -> u64 {
+    u64::from(coded_width)
+        .div_ceil(64)
+        .saturating_mul(u64::from(coded_height).div_ceil(64))
+        .saturating_mul(64 * 64 * 16)
+}
+
+/// Number of emulator codec sessions that can each queue two tiles.
+#[cfg(all(
+    feature = "backend-mediacodec",
+    feature = "fast-transpose",
+    feature = "parallel",
+    target_os = "android",
+    target_arch = "x86_64"
+))]
+pub(crate) fn mediacodec_grid_session_capacity(
+    config: &HevcDecoderConfig,
+    (width, height): (u32, u32),
+    scratch_budget: u64,
+) -> u64 {
+    let metadata = extract_sps_metadata(config);
+    let nal_refs: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+    let params = native_tile_params(config, &nal_refs, &metadata, width, height);
+    if !NativeTileBatch::supports_parallel_grid(&params) {
+        return 0;
+    }
+    let per_session =
+        native_surface_bytes(params.coded_width, params.coded_height).saturating_mul(2);
+    scratch_budget.checked_div(per_session).unwrap_or(0)
 }
 
 fn native_tile_params<'a>(

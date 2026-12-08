@@ -60,6 +60,13 @@ impl MediaCodecBackend {
             inner: imp::Inner::for_grid(),
         }
     }
+    /// Whether this grid can use independent software sessions on the x86-64 emulator.
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    #[doc(hidden)]
+    pub fn supports_parallel_grid(config: &HvccParams<'_>) -> bool {
+        imp::supports_parallel_grid(config)
+    }
+
     /// Maximum number of picture buffers queued by `decode_tiles`.
     pub const MAX_TILE_BATCH: usize = 4;
 
