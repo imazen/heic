@@ -2199,12 +2199,11 @@ fn reconstruct_hdr_base(
     let mut hdr = if gain.origin == crate::GainMapOrigin::HeifTmap {
         let pixels = gain_map_pixels(gain.data, gain.width, gain.height, gain.channels)?;
         let alternate = gain_map_alternate_space(&gain_info)?;
-        let dual = zenpixels::DualLayerHdrView::new(
-            base.as_view(),
-            pixels.as_view(),
+        let dual = zenpixels::ImageView::with_gain_map(
+            base.as_view().with_orientation(Orientation::Identity),
+            pixels.as_view().with_orientation(Orientation::Identity),
             *params,
-            alternate.as_ref(),
-            Orientation::Identity,
+            alternate.map(alloc::sync::Arc::new),
         )
         .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
         let mut config = target.map_or_else(

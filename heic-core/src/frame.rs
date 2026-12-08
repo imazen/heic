@@ -1266,7 +1266,7 @@ impl DecodedFrame {
             let format = format
                 .try_with_packing(BitPacking::Lsb { bits })
                 .map_err(|_| HevcError::PlaneLayout)?;
-            PlaneView::from_samples(samples, width, height, format)
+            PlaneView::from_samples(samples, width, height, width as usize, format)
                 .map_err(|_| HevcError::PlaneLayout)
         };
         let (width, height) = (self.width, self.height);

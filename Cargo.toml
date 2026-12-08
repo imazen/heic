@@ -125,8 +125,8 @@ rayon = { version = "1.12.0", optional = true }
 # Version-only edges let a downstream workspace select one coordinated family.
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple", "gainmap"], optional = true }
-zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, optional = true }
-zenpixels-convert = { version = "0.5.0", optional = true, default-features = false }
+zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
+zenpixels-convert = { version = "0.6.0", optional = true, default-features = false }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }
@@ -140,7 +140,7 @@ codec-corpus = "1.1.0"
 sha2 = "0.11.1"
 
 how-far-along = "0.1.0"
-zenpixels-convert = { version = "0.5.0", features = ["icc-db"] }
+zenpixels-convert = { version = "0.6.0", features = ["icc-db"] }
 linear-srgb = "0.6.13"
 zenbench = "0.1.10"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
@@ -230,13 +230,12 @@ harness = false
 [patch.crates-io]
 # rav1d-safe 0.7 replaces the original paste macro with pastey.
 rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
-# zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d93e9858cb9bdb2646f578a3b99612c90379a660" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "d93e9858cb9bdb2646f578a3b99612c90379a660" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "91581ee390e9fab529555a807f40386c293fec66" }
 
 [[example]]
 name = "gm20_probe"

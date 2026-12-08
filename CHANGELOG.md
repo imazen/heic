@@ -69,13 +69,10 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 - Preserve native HDR-base precision on gain-map decode and carry separate
   HDR gain sample and ISO curve arity. Alternate color and measured content
   light levels accompany reconstructed output.
-- Adopt the pinned zencodec 0.3 and zenpixels 0.5 cohort on this branch.
-
-
-- Port the optional zencodec adapter to zenpixels 0.5 and the coordinated
-  zencodec/UltraHDR revisions. Decoded owners carry the source color claims,
-  active RGB color and HDR metadata. Native YUV conversion and gain-map
-  rendering retain their existing sample paths.
+- Use Zenpixels 0.6 in the optional zencodec adapter and gain-map renderer.
+  Decoded images retain their source color claims and active RGB color.
+  ISO gain-map reconstruction preserves orientation, gain parameters and
+  alternate color.
 - Push and pull decoding honor Preserve and Correct on transformed images.
   The push adapter respects caller-declared row bounds and destination strides.
   Gain-map components carry an untagged numeric pixel spec.

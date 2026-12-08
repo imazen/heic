@@ -127,6 +127,7 @@ let output = DecoderConfig::new()
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `backend-rust` | no | Pure-Rust HEVC decoder. Always available; runs on every target. |
+| `backend-external` | no | Application-provided HEVC backend. Implies `std`. |
 | `backend-mediafoundation` | no | Windows Media Foundation HEVC MFT (requires HEVC Video Extensions). |
 | `backend-videotoolbox` | no | Apple VideoToolbox HEVC decoder (macOS / iOS / tvOS / visionOS). |
 | `backend-mediacodec` | no | Android NDK `AMediaCodec` HEVC decoder (API 21+, with API 28+ required on x86-64). |
