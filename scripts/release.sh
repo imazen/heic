@@ -3,9 +3,8 @@
 # Single-command workspace publish for the heic crates.
 #
 # Reads the current workspace version from Cargo.toml's
-# [workspace.package].version, validates everything per CLAUDE.md's
-# release rules, and publishes each crate to crates.io in dependency
-# order. The version itself is set by the human before running this
+# [workspace.package].version, runs the release checks and publishes each
+# crate to crates.io in dependency order. The version itself is set by the human before running this
 # (one edit, then `cargo update`, then commit + push so CI runs).
 #
 # Flow (each step is a hard gate — failure exits non-zero before any
@@ -21,7 +20,7 @@
 #      step).
 #   7. If PUBLISH_DRY=true, exit successfully here.
 #   8. Tag + push tag + create GitHub release.
-#   9. Explicit `PUBLISH` confirmation prompt (per CLAUDE.md —
+#   9. Explicit `PUBLISH` confirmation prompt (press Ctrl+C to cancel —
 #      `cargo publish` is irreversible, must require explicit OK).
 #  10. cargo publish each crate in topological order with a 30s
 #      gap so crates.io has time to index between dependent uploads.
@@ -29,7 +28,7 @@
 # Env vars:
 #   PUBLISH_DRY=true      run steps 1–7 then exit
 #   PUBLISH_SKIP_CI=true  skip step 5 (use only for emergencies —
-#                         CI green is a CLAUDE.md hard requirement)
+#                         CI is required for standard releases)
 #   PUBLISH_FORCE=true    skip the interactive confirmation prompt
 #                         (do NOT use in interactive shells — meant
 #                         for fully-automated release pipelines that
@@ -101,9 +100,7 @@ echo "    Crates to publish: ${CRATES[*]}"
 # ── 3. Local tests ───────────────────────────────────────────────────────
 
 step "Running local tests (lib + doc + all-targets)"
-# Per CLAUDE.md: "REJECT publish requests when tests haven't passed
-# locally". --all-targets covers examples + benchmarks; --doc runs
-# doctests separately because cargo doesn't combine them.
+# Run the target suite and the doctests separately.
 cargo test --workspace --features "backend-rust,std" --all-targets
 cargo test --workspace --features "backend-rust,std" --doc
 
@@ -128,7 +125,7 @@ if [ "${PUBLISH_SKIP_CI:-false}" != "true" ]; then
     fi
     echo "    CI is green on $SHA"
 else
-    warn "PUBLISH_SKIP_CI=true — skipping CI verification (CLAUDE.md hard requirement)"
+    warn "PUBLISH_SKIP_CI=true — skipping CI verification"
 fi
 
 # ── 6. Dry-run packaging ─────────────────────────────────────────────────

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 fn heic_base_dir() -> String {
-    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into())
+    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| ".".into())
 }
 
 fn find_heic_files(dir: &std::path::Path) -> Vec<PathBuf> {

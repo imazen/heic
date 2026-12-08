@@ -101,7 +101,7 @@ fn parse_last_batch(stderr: &str, max_bins: usize) -> Vec<BinEntry> {
 
 /// Get bin trace from dec265 (only traces first B-frame)
 fn get_dec265_bins(bitstream: &Path, max_bins: usize) -> Vec<BinEntry> {
-    let dec265_trace = Path::new("/home/lilith/work/heic/libde265-src/build-trace/dec265/dec265");
+    let dec265_trace = Path::new("libde265-src/build-trace/dec265/dec265");
     assert!(
         dec265_trace.exists(),
         "dec265 trace build not found at {}",

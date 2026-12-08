@@ -11,11 +11,7 @@
   </picture>
 </a>
 
-HEIC/HEIF image decoder for Rust. Ships with a pure-Rust HEVC backend AND optional native backends for Windows (Media Foundation), Apple (VideoToolbox), Android (MediaCodec), and Linux (VA-API) — pick the patent-licensed path that ships with the platform, or fall back to the pure-Rust decoder. The parent crate is `#![forbid(unsafe_code)]`; FFI lives in isolated subcrates.
-
-> ⚠️ **Patent notice:** HEVC/HEIF may be covered by third-party patents
-> (Access Advance and others). Imazen grants copyright permissions
-> only — see [Patents](#patents).
+HEIC/HEIF image decoder for Rust. Ships with a pure-Rust HEVC backend AND optional native backends for Windows (Media Foundation), Apple (VideoToolbox), Android (MediaCodec), and Linux (VA-API). The parent crate is `#![forbid(unsafe_code)]`; FFI lives in isolated subcrates.
 
 - `#![forbid(unsafe_code)]` — zero unsafe blocks in the entire codebase
 - `no_std + alloc` compatible (compiles for wasm32-unknown-unknown)
@@ -364,24 +360,6 @@ Designed for untrusted input. All decode paths enforce resource limits before al
 - **Fuzz targets** — 5 libfuzzer targets covering decode, decode-with-limits, probe, AV1 decode, and unci decode
 
 Use `DecoderConfig::estimate_memory(width, height, layout)` to check memory requirements before decoding. Pass `Limits` to reject files that exceed your resource budget. Pass an `enough::Stop` token for cooperative cancellation of long-running decodes.
-
-## Patents
-
-HEVC (H.265) and its use in HEIF containers may be covered by patents
-held by third parties, including (but not limited to) members of the
-[Access Advance](https://accessadvance.com/) HEVC patent pool. This
-decoder may or may not be subject to those patents depending on your
-jurisdiction, use case, and distribution model.
-
-**Imazen holds no patents** — only copyrights on the code we wrote.
-The dual license (AGPL-3.0 / commercial) grants **copyright** permissions
-for the implementation in this repository. It does **not** grant, and
-cannot grant, any rights under third-party patents.
-
-This codec is **decode-only**. If you ship this crate in a product,
-you may need to determine whether a patent license is required for your
-use and obtain one if so. We are not lawyers; consult a patent attorney
-for legal advice.
 
 ## License & Support
 Dual-licensed: [AGPL-3.0](https://github.com/imazen/heic/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/heic/blob/main/LICENSE-COMMERCIAL).

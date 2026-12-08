@@ -50,7 +50,7 @@ cargo update
 $EDITOR CHANGELOG.md
 
 # 3. Commit + push. CI must go green BEFORE step 4 — `just publish`
-#    refuses to release against a non-green commit per CLAUDE.md.
+#    refuses to release against a non-green commit.
 jj commit -m "release: vX.Y.Z"
 jj git push
 
@@ -64,7 +64,7 @@ just publish
 
 ### What `just publish` does
 
-The script enforces every guardrail in CLAUDE.md's release section:
+The release script runs these checks.
 
 1. **Working tree clean + on main** — refuses to release from a
    side branch or with uncommitted edits.
@@ -81,7 +81,7 @@ The script enforces every guardrail in CLAUDE.md's release section:
 6. **`git tag v<VERSION>` + `git push origin v<VERSION>`** —
    tag-then-release pairing required.
 7. **`gh release create v<VERSION>` with auto-generated notes** —
-   CLAUDE.md mandates a GitHub release page per published version,
+   Create a GitHub release page for each published version,
    not just a tag.
 8. **Explicit "PUBLISH" confirmation prompt** — last gate before
    the irreversible step.
@@ -98,7 +98,7 @@ PUBLISH_FORCE=true ./scripts/release.sh   # skip the interactive prompt
                                           #   that already gate manually
 ```
 
-CLAUDE.md hard rules: **`PUBLISH_SKIP_CI=true` should never be used
+**`PUBLISH_SKIP_CI=true` should never be used
 on the standard release path.** It exists for the case where the GH
 Actions provider has degraded service and a critical security patch
 must ship despite. Use a fresh signed commit + a manually-verified

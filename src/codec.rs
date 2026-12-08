@@ -2323,6 +2323,14 @@ fn state_widened_depth(mut buffer: PixelBuf, color: u8, alpha: u8) -> PixelBuf {
 
 #[cfg(test)]
 mod tests {
+    fn read_example_fixture() -> Vec<u8> {
+        let file = std::env::var("HEIC_TEST_DIR").map_or_else(
+            |_| "testdata/libheif-examples/example.heic".into(),
+            |dir| format!("{dir}/libheif/examples/example.heic"),
+        );
+        std::fs::read(&file).unwrap_or_else(|error| panic!("cannot read {file}: {error}"))
+    }
+
     use rgb::{Rgb, Rgba};
     /// ICC outranks nclx when both exist. Readers measured in image-compat round 14
     /// that use color at all do the same, and AVIF's adapter already does.
@@ -2713,13 +2721,7 @@ mod tests {
     fn single_thread_decode_via_adapter() {
         use zencodec::decode::{Decode, DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
@@ -2743,13 +2745,7 @@ mod tests {
     /// Verify SingleThread native decode via with_max_threads on DecodeRequest.
     #[test]
     fn single_thread_native_decode() {
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = crate::DecoderConfig::new();
         let output = config
@@ -2771,13 +2767,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         // Set max_input_bytes to 100 bytes — much smaller than the file
@@ -2799,13 +2789,7 @@ mod tests {
     fn probe_allows_within_max_input_bytes() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         // Set max_input_bytes large enough to allow the file
@@ -2820,13 +2804,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_max_input_bytes(100);
@@ -2848,13 +2826,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_max_input_bytes(100);
@@ -2877,13 +2849,7 @@ mod tests {
     fn probe_returns_lightweight_info() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let job = config.job();
@@ -2915,8 +2881,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
         // Use iPhone test file which has EXIF metadata
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
+        let path = std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| ".".into());
         let file = format!("{path}/test-images/classic-car-iphone12pro.heic");
         let Ok(data) = std::fs::read(&file) else {
             eprintln!("Skipping test: {file} not found");
@@ -2953,13 +2918,7 @@ mod tests {
     fn probe_and_probe_full_agree_on_dimensions() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let job_light = config.clone().job();

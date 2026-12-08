@@ -7,11 +7,7 @@
 use heic::{DecoderConfig, ImageInfo, PixelLayout};
 
 /// Directories to search for `.HEIC` test files, in priority order.
-const SEARCH_DIRS: &[&str] = &[
-    "/mnt/v/heic",
-    "/home/lilith/work/heic/libheif/examples",
-    "/home/lilith/work/heic/test-images",
-];
+const SEARCH_DIRS: &[&str] = &["testdata/libheif-examples", "test-images"];
 
 /// Collect HEIC files from the search directories.
 fn find_heic_files() -> Vec<std::path::PathBuf> {

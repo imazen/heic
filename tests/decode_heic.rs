@@ -23,8 +23,7 @@ fn heic_base_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("HEIC_TEST_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let default = PathBuf::from("/home/lilith/work/heic");
-    default.exists().then_some(default)
+    None
 }
 
 /// Path to the libheif example image, if it can be located. Looks under

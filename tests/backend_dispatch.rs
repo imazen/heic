@@ -308,9 +308,7 @@ fn d3d11va_decodes_example_on_hardware() {
 /// pipeline (slice submission, NV12 readback, color conversion)
 /// without the larger-tile + conformance-window edge cases that
 /// trip up the current implementation on example.heic /
-/// apple-hdr/hdr-sample.heic. The latter are tracked as known
-/// limitations in CLAUDE.md until the sign-data-hiding /
-/// scaling-list-data / 10-bit-P010 corner cases are debugged.
+/// apple-hdr/hdr-sample.heic.
 #[cfg(all(
     feature = "backend-rust",
     feature = "backend-d3d11va",
@@ -540,7 +538,7 @@ fn vaapi_vs_rust_corpus_diff() {
 /// the codepath against diverse real-world fixtures, not gate on
 /// exact pixel parity which depends on per-driver chroma upsampling).
 ///
-/// Set `HEIC_EXTENDED_CORPUS=/mnt/v/heic` or any other path. Files
+/// Set `HEIC_EXTENDED_CORPUS` to the directory containing the files. Files
 /// failing to decode are reported but don't fail the test (we want a
 /// survey, not a hard gate). The test skips cleanly when the env
 /// variable is unset.

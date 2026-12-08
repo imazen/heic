@@ -10,7 +10,7 @@ use std::time::Instant;
 fn main() {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "/mnt/v/heic/22BB086F-C17C-4A9D-897B-4AE72FB2B9A0.HEIC".to_string());
+        .unwrap_or_else(|| "testdata/libheif-examples/example.heic".to_string());
     let heic_data = std::fs::read(&path).expect("read heic");
     let container = heic::heif::parse(&heic_data, &heic::Unstoppable).expect("parse heic");
     // Find any item that has hvcC config (grid items don't; their tiles do).

@@ -7,7 +7,7 @@ use std::path::Path;
 #[test]
 #[ignore]
 fn compare_nofilter() {
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;
@@ -127,7 +127,7 @@ fn compare_nofilter() {
 #[test]
 #[ignore]
 fn trace_girlshy_p_frame_mvs() {
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;
@@ -144,7 +144,7 @@ fn trace_girlshy_p_frame_mvs() {
 #[test]
 #[ignore]
 fn compare_cabac_bins() {
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;
@@ -162,7 +162,7 @@ fn compare_cabac_bins() {
 #[test]
 #[ignore]
 fn trace_girlshy_frame1() {
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;

@@ -7,7 +7,7 @@ use std::path::Path;
 #[test]
 #[ignore]
 fn compare_display_order() {
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;

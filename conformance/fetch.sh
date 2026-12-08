@@ -11,7 +11,7 @@ set -euo pipefail
 
 VECTORS_DIR="$(dirname "$0")/vectors"
 ITU_BASE="https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1"
-DEC265="/home/lilith/work/heic/libde265-src/build/dec265/dec265"
+DEC265="${HEIC_DEC265:-libde265-src/build/dec265/dec265}"
 
 mkdir -p "$VECTORS_DIR"
 
