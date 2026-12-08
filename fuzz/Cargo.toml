@@ -80,11 +80,11 @@ bench = false
 # Standalone roots must repeat the parent family pins.
 [patch.crates-io]
 rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "91581ee390e9fab529555a807f40386c293fec66" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "352d9186d2f2ae17729d4273a6cbc55eff00e7a1" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "352d9186d2f2ae17729d4273a6cbc55eff00e7a1" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "8170c9ece3da60e16eff97752c485b905b53259b" }
 
 [[bin]]
 name = "fuzz_inventory"

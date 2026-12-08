@@ -138,16 +138,16 @@ fn main() {
     f32_diff_summary(
         "adapter vs raw(v2 boost)        ",
         adapter_bytes,
-        raw_v2.as_view().as_strided_bytes(),
+        raw_v2.as_view().as_strided().unwrap().0,
     );
     f32_diff_summary(
         "adapter vs raw(adapter boost)   ",
         adapter_bytes,
-        raw_adapter_boost.as_view().as_strided_bytes(),
+        raw_adapter_boost.as_view().as_strided().unwrap().0,
     );
     f32_diff_summary(
         "raw(v2 boost) vs raw(adapter boost)",
-        raw_v2.as_view().as_strided_bytes(),
-        raw_adapter_boost.as_view().as_strided_bytes(),
+        raw_v2.as_view().as_strided().unwrap().0,
+        raw_adapter_boost.as_view().as_strided().unwrap().0,
     );
 }

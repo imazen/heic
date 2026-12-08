@@ -856,7 +856,7 @@ impl RowSinkAdapter<'_> {
                 &self.descriptor,
             )
             .map_err_at(|_| HeicError::InvalidData("invalid decoded strip"))?
-            .with_hdr(self.hdr)
+            .with_hdr(self.hdr.clone())
             .with_origin(&self.origin);
             self.inner
                 .push_rows(zencodec::decode::BatchMeta::final_rows(y), pixels)
@@ -2199,13 +2199,23 @@ fn reconstruct_hdr_base(
     let mut hdr = if gain.origin == crate::GainMapOrigin::HeifTmap {
         let pixels = gain_map_pixels(gain.data, gain.width, gain.height, gain.channels)?;
         let alternate = gain_map_alternate_space(&gain_info)?;
-        let dual = zenpixels::ImageView::with_gain_map(
-            base.as_view().with_orientation(Orientation::Identity),
-            pixels.as_view().with_orientation(Orientation::Identity),
-            *params,
-            alternate.map(alloc::sync::Arc::new),
-        )
-        .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
+        let base_view = base.as_view().with_orientation(Orientation::Identity);
+        let gm_view = pixels.as_view().with_orientation(Orientation::Identity);
+        let registration = if base_view.size() == gm_view.size() {
+            zenpixels::GridRegistration::CoSited
+        } else {
+            zenpixels::GridRegistration::Proportional
+        };
+        let groups = [zenpixels::PlaneGroupView::new(
+            zenpixels::GroupRole::GainMap {
+                metadata: params.clone(),
+                alternate_color: alternate,
+            },
+            registration,
+            gm_view,
+        )];
+        let dual = zenpixels::ImageView::with_groups(base_view, &groups)
+            .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
         let mut config = target.map_or_else(
             GainMapApplyConfig::alternate_rendition,
             GainMapApplyConfig::from_display_boost_linear,
