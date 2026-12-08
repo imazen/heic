@@ -64,9 +64,8 @@ ci: fmt clippy feature-check test test-parallel test-win
 # without touching crates.io or pushing tags. Safe to run any time.
 #
 # `just publish` is the real ship: runs the full validation flow,
-# tags the commit, creates a GitHub release, and uploads every
-# crate to crates.io in topological order. Prompts for an explicit
-# "PUBLISH" confirmation before the irreversible step.
+# asks for "PUBLISH" before tagging, creating the GitHub release,
+# and uploading the crates in topological order.
 #
 # Both delegate to `scripts/release.sh`. See its docstring for the
 # full sequence + env-var knobs (PUBLISH_DRY, PUBLISH_SKIP_CI,

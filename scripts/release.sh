@@ -19,9 +19,8 @@
 #      README / metadata / unpublished path deps before the network
 #      step).
 #   7. If PUBLISH_DRY=true, exit successfully here.
-#   8. Tag + push tag + create GitHub release.
-#   9. Explicit `PUBLISH` confirmation prompt (press Ctrl+C to cancel —
-#      `cargo publish` is irreversible, must require explicit OK).
+#   8. Explicit `PUBLISH` confirmation before making the release public.
+#   9. Tag + push tag + create GitHub release.
 #  10. cargo publish each crate in topological order with a 30s
 #      gap so crates.io has time to index between dependent uploads.
 #
@@ -194,7 +193,25 @@ if [ "${PUBLISH_DRY:-false}" = "true" ]; then
     exit 0
 fi
 
-# ── 7. Tag + GitHub release ──────────────────────────────────────────────
+# ── 7. Confirmation ──────────────────────────────────────────────────────
+
+if [ "${PUBLISH_FORCE:-false}" != "true" ]; then
+    echo
+    echo "About to push tag v$VERSION, create a GitHub release, and publish ${#CRATES[@]} crates:"
+    for crate in "${CRATES[@]}"; do echo "  - $crate v$VERSION"; done
+    echo
+    echo "This is IRREVERSIBLE. Crates.io does not allow re-publishing"
+    echo "the same (name, version) pair, and yanking only hides the version"
+    echo "from new resolution — published bytes stay public forever."
+    echo
+    if ! read -rp "Type 'PUBLISH' to confirm. " confirm || [ "$confirm" != "PUBLISH" ]; then
+        fail "Aborted at confirmation."
+    fi
+else
+    warn "PUBLISH_FORCE=true — skipping interactive confirmation"
+fi
+
+# ── 8. Tag + GitHub release ──────────────────────────────────────────────
 
 step "Tagging v$VERSION"
 if git rev-parse "v$VERSION" >/dev/null 2>&1; then
@@ -212,23 +229,6 @@ else
         --title "v$VERSION" \
         --generate-notes \
         --target main
-fi
-
-# ── 8. Confirmation ──────────────────────────────────────────────────────
-
-if [ "${PUBLISH_FORCE:-false}" != "true" ]; then
-    echo
-    echo "About to publish ${#CRATES[@]} crates to crates.io at version $VERSION:"
-    for crate in "${CRATES[@]}"; do echo "  - $crate v$VERSION"; done
-    echo
-    echo "This is IRREVERSIBLE. Crates.io does not allow re-publishing"
-    echo "the same (name, version) pair, and yanking only hides the version"
-    echo "from new resolution — published bytes stay public forever."
-    echo
-    read -rp "Type 'PUBLISH' to confirm: " confirm
-    [ "$confirm" = "PUBLISH" ] || fail "Aborted at confirmation."
-else
-    warn "PUBLISH_FORCE=true — skipping interactive confirmation"
 fi
 
 # ── 9. Publish in topological order ──────────────────────────────────────
