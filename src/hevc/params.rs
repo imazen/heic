@@ -425,6 +425,8 @@ pub struct Pps {
     pub log2_parallel_merge_level_minus2: u8,
     /// Slice segment header extension present flag
     pub slice_segment_header_extension_present_flag: bool,
+    /// Luma and chroma SAO offset shifts from the PPS range extension.
+    pub(crate) sao_offset_scale: [u8; 2],
 }
 
 /// Tile configuration
@@ -1146,6 +1148,7 @@ pub fn parse_pps(data: &[u8]) -> Result<Pps> {
     let lists_modification_present_flag = reader.read_bit()? != 0;
     let log2_parallel_merge_level_minus2 = reader.read_ue()? as u8;
     let slice_segment_header_extension_present_flag = reader.read_bit()? != 0;
+    let sao_offset_scale = parse_pps_sao_scales(&mut reader, transform_skip_enabled_flag)?;
 
     Ok(Pps {
         pps_id,
@@ -1182,7 +1185,54 @@ pub fn parse_pps(data: &[u8]) -> Result<Pps> {
         lists_modification_present_flag,
         log2_parallel_merge_level_minus2,
         slice_segment_header_extension_present_flag,
+        sao_offset_scale,
     })
+}
+
+fn parse_pps_sao_scales(
+    reader: &mut BitstreamReader<'_>,
+    transform_skip_enabled: bool,
+) -> Result<[u8; 2]> {
+    if !reader.more_rbsp_data() || reader.read_bit()? == 0 {
+        return Ok([0; 2]);
+    }
+
+    let range_extension_present = reader.read_bit()? != 0;
+    // Multilayer, 3D, SCC, and extension_4bits.
+    reader.read_bits(7)?;
+    if !range_extension_present {
+        return Ok([0; 2]);
+    }
+
+    if transform_skip_enabled {
+        reader.read_ue()?; // log2_max_transform_skip_block_size_minus2
+    }
+    reader.read_bit()?; // cross_component_prediction_enabled_flag
+    if reader.read_bit()? != 0 {
+        reader.read_ue()?; // diff_cu_chroma_qp_offset_depth
+        let len_minus_one = reader.read_ue()?;
+        if len_minus_one > 5 {
+            return Err(at!(HevcError::InvalidParameterSet {
+                kind: "PPS",
+                msg: "chroma_qp_offset_list_len_minus1 exceeds 5".into(),
+            }));
+        }
+        for _ in 0..=len_minus_one {
+            reader.read_se()?; // cb_qp_offset_list[i]
+            reader.read_se()?; // cr_qp_offset_list[i]
+        }
+    }
+
+    let luma = reader.read_ue()?;
+    let chroma = reader.read_ue()?;
+    // Slice parsing validates the shifts against the active SPS bit depths.
+    if luma > 6 || chroma > 6 {
+        return Err(at!(HevcError::InvalidParameterSet {
+            kind: "PPS",
+            msg: "SAO offset scale exceeds the maximum of 6".into(),
+        }));
+    }
+    Ok([luma as u8, chroma as u8])
 }
 
 fn parse_profile_tier_level(

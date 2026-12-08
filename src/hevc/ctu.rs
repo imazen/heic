@@ -330,6 +330,9 @@ pub struct SliceContext<'a> {
     /// Collocated frame data for temporal MVP (owned copy from DPB)
     pub collocated_data: Option<OwnedCollocatedFrame>,
 
+    /// First luma row of a row-aligned independent slice in an untiled picture.
+    intra_slice_top: u32,
+
     // -- Tile boundary info (for neighbor availability) --
     /// Tile column boundaries: tile_col_bd[i] = first CTB column of tile column i.
     /// Length = num_tile_cols + 1 (sentinel at end = pic_width_in_ctbs).
@@ -680,6 +683,7 @@ impl<'a> SliceContext<'a> {
             ref_pic_lists: RefPicLists::default(),
             ref_frames: Vec::new(),
             collocated_data: None,
+            intra_slice_top: 0,
             tile_col_bd: if pps.tiles_enabled_flag {
                 let pic_w_ctbs = sps.pic_width_in_ctbs();
                 let pic_h_ctbs = sps.pic_height_in_ctbs();
@@ -805,6 +809,11 @@ impl<'a> SliceContext<'a> {
 
         self.ctb_y = start_addr / pic_width_in_ctbs;
         self.ctb_x = start_addr % pic_width_in_ctbs;
+        self.intra_slice_top = if !tiles && self.ctb_x == 0 {
+            self.ctb_y * ctb_size
+        } else {
+            0
+        };
 
         let mut ctu_count = 0u32;
 
@@ -1304,7 +1313,7 @@ impl<'a> SliceContext<'a> {
                         self.sps.bit_depth_c() as u32
                     };
                     let c_max = (1u32 << (bit_depth.min(10) - 5)) - 1;
-                    let offset_scale = 1i32 << (bit_depth.saturating_sub(bit_depth.min(10)));
+                    let offset_scale = 1i32 << self.pps.sao_offset_scale[usize::from(c_idx != 0)];
 
                     let mut offsets_abs = [0u32; 4];
                     for elem in &mut offsets_abs {
@@ -2175,7 +2184,15 @@ impl<'a> SliceContext<'a> {
                         let by = cy + blk * 4;
                         // Predict (intra only — inter MC already wrote prediction)
                         if is_intra_cu {
-                            intra::predict_intra(frame, cx, by, 2, intra_chroma_mode, c_idx, sis)?;
+                            intra::predict_intra(
+                                frame,
+                                (cx, by),
+                                2,
+                                intra_chroma_mode,
+                                c_idx,
+                                sis,
+                                self.intra_slice_top,
+                            )?;
                         }
                         if cbf_bits & (1 << blk) != 0 {
                             self.decode_and_apply_residual(cx, by, 2, c_idx, scan_order, frame)?;
@@ -2293,7 +2310,15 @@ impl<'a> SliceContext<'a> {
         // Predict luma at TU level BEFORE residual application
         // Only for intra CUs — inter CUs already have MC prediction in the frame
         if is_intra_cu {
-            intra::predict_intra(frame, x0, y0, log2_size, actual_luma_mode, 0, sis)?;
+            intra::predict_intra(
+                frame,
+                (x0, y0),
+                log2_size,
+                actual_luma_mode,
+                0,
+                sis,
+                self.intra_slice_top,
+            )?;
         }
 
         let scan_order = if is_intra_cu {
@@ -2368,12 +2393,12 @@ impl<'a> SliceContext<'a> {
                     if is_intra_cu {
                         intra::predict_intra(
                             frame,
-                            cx,
-                            by,
+                            (cx, by),
                             chroma_log2_size,
                             chroma_mode_here,
                             c_idx,
                             sis,
+                            self.intra_slice_top,
                         )?;
                     }
                     if cbf_bits & (1 << blk) != 0 {

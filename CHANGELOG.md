@@ -13,6 +13,14 @@ All notable changes to the `heic` crate are documented in this file. Format foll
   maps with ISO rendering parameters continue to use those parameters.
 - Read VideoToolbox Main10 output at its native depth and range. Unsupported
   depths can fall through to another enabled backend.
+- Assemble software-decoded grids in bounded tile batches. Full-frame decode
+  can release each batch before starting the next.
+- Honor the HEVC PPS range-extension SAO shifts for luma and chroma. The
+  12-bit regression fixtures cover both default and explicitly signaled shifts.
+- Keep intra prediction from reading an earlier slice's top reference
+  samples at independent, row-aligned slice boundaries in untiled pictures.
+- Use the `pastey`-based rav1d-safe revision for the optional AV1 decoder.
+  The optional `image` integration remains a decoding hook adapter.
 
 - Enable `std` by default so standard builds detect SIMD features at runtime.
   Select an HEVC backend explicitly. For `no_std + alloc`, disable default

@@ -271,6 +271,14 @@ impl SliceHeader {
     /// Parse slice segment header from NAL unit
     /// Returns both the header and the byte offset where slice data begins
     pub fn parse(nal: &NalUnit<'_>, sps: &Sps, pps: &Pps) -> Result<SliceParseResult> {
+        if pps.sao_offset_scale[0] > sps.bit_depth_y().saturating_sub(10)
+            || pps.sao_offset_scale[1] > sps.bit_depth_c().saturating_sub(10)
+        {
+            return Err(at!(HevcError::InvalidParameterSet {
+                kind: "PPS",
+                msg: "SAO offset scale exceeds the active SPS bit depth limit".into(),
+            }));
+        }
         let mut reader = BitstreamReader::new(&nal.payload);
 
         let first_slice_segment_in_pic_flag = reader.read_bit()? != 0;

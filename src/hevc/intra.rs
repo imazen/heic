@@ -48,12 +48,12 @@ fn get_inv_angle(mode: u8) -> i32 {
 /// Perform intra prediction for a block
 pub fn predict_intra(
     frame: &mut DecodedFrame,
-    x: u32,
-    y: u32,
+    (x, y): (u32, u32),
     log2_size: u8,
     mode: IntraPredMode,
     c_idx: u8, // 0=Y, 1=Cb, 2=Cr
     strong_intra_smoothing_enabled: bool,
+    slice_top_luma: u32,
 ) -> super::Result<()> {
     if log2_size > 5 {
         return Err(at!(crate::error::HevcError::DecodingError(
@@ -86,7 +86,17 @@ pub fn predict_intra(
     let mut border = [UNAVAILABLE_REFERENCE; 4 * MAX_INTRA_PRED_BLOCK_SIZE + 1];
     let border_center = 2 * MAX_INTRA_PRED_BLOCK_SIZE;
 
-    fill_border_samples(frame, x, y, size, c_idx, &mut border, border_center);
+    // A 4:2:0 chroma row spans two luma rows.
+    let slice_top = slice_top_luma >> u32::from(c_idx != 0 && chroma_format == 1);
+    fill_border_samples(
+        frame,
+        (x, y),
+        size,
+        c_idx,
+        &mut border,
+        border_center,
+        y > slice_top,
+    );
 
     // Reference sample filtering (H.265 8.4.4.2.3)
     // Only applied for luma, or for chroma in 4:4:4 format
@@ -256,12 +266,12 @@ fn read_plane(plane: &[u16], stride: usize, x: u32, y: u32) -> u16 {
 /// Fill border samples from neighboring pixels
 fn fill_border_samples(
     frame: &DecodedFrame,
-    x: u32,
-    y: u32,
+    (x, y): (u32, u32),
     size: u32,
     c_idx: u8,
     border: &mut [i32],
     center: usize,
+    top_available: bool,
 ) {
     // The active border is left samples (bottom to top), corner, then top
     // samples (left to right). Unavailable entries retain the plane sentinel.
@@ -280,10 +290,10 @@ fn fill_border_samples(
     };
 
     let mut corner_sample = UNINIT_SAMPLE;
-    if x > 0 && y > 0 {
+    if x > 0 && top_available {
         corner_sample = read_plane(plane, stride, x - 1, y - 1);
     }
-    if y > 0 && corner_sample == UNINIT_SAMPLE {
+    if top_available && corner_sample == UNINIT_SAMPLE {
         corner_sample = read_plane(plane, stride, x, y - 1);
     }
     if x > 0 && corner_sample == UNINIT_SAMPLE {
@@ -292,7 +302,7 @@ fn fill_border_samples(
     *corner = i32::from(corner_sample);
     let mut missing = corner_sample == UNINIT_SAMPLE;
 
-    if y > 0 {
+    if top_available {
         let start = (y - 1) as usize * stride + x as usize;
         let row = plane.get(start..).unwrap_or_default();
         let count = reach.min(frame_w.saturating_sub(x) as usize).min(row.len());
