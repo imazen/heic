@@ -5,7 +5,6 @@
 
 use core::mem::size_of;
 use core::ops::Range;
-#[cfg(heic_wasi_threads)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 #[cfg(not(heic_wasi_threads))]
@@ -41,7 +40,6 @@ struct BorderState {
     packets: Vec<North>,
     sync: Option<CabacSync>,
     closed: bool,
-    #[cfg(heic_wasi_threads)]
     row: Option<usize>,
 }
 
@@ -61,7 +59,6 @@ impl Border {
                 packets,
                 sync: None,
                 closed: false,
-                #[cfg(heic_wasi_threads)]
                 row: None,
             }),
             ready: Condvar::new(),
@@ -78,7 +75,6 @@ impl Border {
         self.ready.notify_one();
     }
 
-    #[cfg(heic_wasi_threads)]
     fn begin_row(&self, row: usize) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.row = Some(row);
@@ -86,23 +82,14 @@ impl Border {
         state.sync = None;
     }
 
-    fn wait_through(
-        &self,
-        _row: usize,
-        columns: Range<usize>,
-        strip: &mut Strip<'_>,
-    ) -> Result<()> {
+    fn wait_through(&self, row: usize, columns: Range<usize>, strip: &mut Strip<'_>) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = self
             .ready
             .wait_while(state, |state| {
-                let missing = state.packets.len() < columns.end;
-                #[cfg(heic_wasi_threads)]
-                let missing = missing || state.row != Some(_row);
-                missing && !state.closed
+                (state.packets.len() < columns.end || state.row != Some(row)) && !state.closed
             })
             .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(heic_wasi_threads)]
         if state.closed {
             return Err(at!(HevcError::InvalidBitstream(
                 "wavefront reconstruction stopped"
@@ -132,23 +119,69 @@ impl Border {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .closed = true;
-        #[cfg(heic_wasi_threads)]
         self.ready.notify_all();
-        #[cfg(not(heic_wasi_threads))]
-        self.ready.notify_one();
     }
 }
 
-// A failed or unwinding producer must wake the next row. Each border has
-// exactly one producer and one consumer, including at the end of a band.
-#[cfg(not(heic_wasi_threads))]
-struct Publisher<'a>(Option<&'a Border>);
+struct Pipeline {
+    borders: Vec<Border>,
+    stopped: AtomicBool,
+    failure: Mutex<Option<whereat::At<HevcError>>>,
+}
 
-#[cfg(not(heic_wasi_threads))]
-impl Drop for Publisher<'_> {
+impl Pipeline {
+    fn new(rows: usize, columns: usize, workers: usize) -> Result<Self> {
+        let count = (rows - 1).min(workers + 1);
+        let mut borders = Vec::new();
+        borders
+            .try_reserve_exact(count)
+            .map_err(|_| at!(HevcError::AllocationFailed))?;
+        for _ in 0..count {
+            borders.push(Border::new(columns)?);
+        }
+        Ok(Self {
+            borders,
+            stopped: AtomicBool::new(false),
+            failure: Mutex::new(None),
+        })
+    }
+
+    fn finish(self, sao: SaoMap) -> Result<Option<SaoMap>> {
+        let failure = self
+            .failure
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        failure.map_or(Ok(Some(sao)), Err)
+    }
+
+    fn border(&self, row: usize) -> &Border {
+        &self.borders[row % self.borders.len()]
+    }
+
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::Relaxed) {
+            for border in &self.borders {
+                border.close();
+            }
+        }
+    }
+
+    fn record_failure(&self, error: whereat::At<HevcError>) {
+        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        if failure.is_none() || matches!(error.error(), HevcError::Cancelled(_)) {
+            *failure = Some(error);
+        }
+    }
+}
+
+// Any lane that exits before finishing its rows must wake all consumers,
+// including consumers waiting for a future row in a reused border slot.
+struct Lane<'a>(Option<&'a Pipeline>);
+
+impl Drop for Lane<'_> {
     fn drop(&mut self) {
-        if let Some(border) = self.0 {
-            border.close();
+        if let Some(pipeline) = self.0 {
+            pipeline.stop();
         }
     }
 }
@@ -187,10 +220,11 @@ impl Geometry {
         }
     }
 
-    fn worker_limit(&self, sps: &Sps, requested: usize, memory: Option<u64>) -> usize {
-        let workers = requested.min(self.rows).min(MAX_WORKERS);
+    fn worker_limits(&self, sps: &Sps, requested: usize, memory: Option<u64>) -> (usize, usize) {
+        let pool_limit = requested.min(MAX_WORKERS);
+        let workers = pool_limit.min(self.rows);
         let Some(bytes) = memory else {
-            return workers;
+            return (workers, pool_limit);
         };
         let main = crate::DecoderConfig::estimate_memory(
             self.width,
@@ -222,12 +256,17 @@ impl Geometry {
         let row = strip + maps + border + 16 * 1024;
         let stack = WORKER_STACK_BYTES as u64;
         let caller_workers = u64::from(!cfg!(heic_wasi_threads));
-        (1..=workers)
+        let workers = (1..=workers)
             .rev()
             .find(|&count| {
                 base + row * count as u64 + stack * (count as u64 - caller_workers) <= bytes
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        // Only active lanes allocate row scratch, but every retained worker
+        // still owns its stack.
+        let stack_budget = bytes.saturating_sub(base + row * workers as u64);
+        let pool_limit = (stack_budget / stack).min(pool_limit as u64) as usize;
+        (workers, pool_limit)
     }
 }
 
@@ -365,7 +404,7 @@ impl Picture<'_> {
         row: usize,
         north: Option<&Border>,
         outgoing: Option<&Border>,
-        #[cfg(heic_wasi_threads)] stopped: &AtomicBool,
+        stopped: &AtomicBool,
     ) -> Result<Strip<'_>> {
         let geometry = &self.geometry;
         let local_row = usize::from(row != 0);
@@ -394,7 +433,6 @@ impl Picture<'_> {
             self.stop
                 .check()
                 .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
-            #[cfg(heic_wasi_threads)]
             if stopped.load(Ordering::Relaxed) {
                 return Err(at!(HevcError::InvalidBitstream(
                     "wavefront reconstruction stopped"
@@ -440,81 +478,65 @@ impl Picture<'_> {
         Ok(strip)
     }
 
-    #[cfg(not(heic_wasi_threads))]
-    fn band_borders(&self, first: usize, count: usize) -> Result<Vec<Border>> {
-        let outgoing_count = count.min(self.geometry.rows - first - 1);
-        let mut borders = Vec::new();
-        borders
-            .try_reserve_exact(outgoing_count)
-            .map_err(|_| at!(HevcError::AllocationFailed))?;
-        for _ in 0..outgoing_count {
-            borders.push(Border::new(self.geometry.columns)?);
+    fn run_lane(
+        &self,
+        index: usize,
+        workers: usize,
+        pipeline: &Pipeline,
+        output: &Mutex<(&mut DecodedFrame, &mut SaoMap)>,
+    ) {
+        // With workers + 1 slots, the prior consumer of a reused slot
+        // belonged to this same lane and has already finished.
+        let mut lane = Lane(Some(pipeline));
+        for row in (index..self.geometry.rows).step_by(workers) {
+            if pipeline.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let north = row.checked_sub(1).map(|above| pipeline.border(above));
+            let outgoing = (row + 1 < self.geometry.rows).then(|| pipeline.border(row));
+            if let Some(border) = outgoing {
+                border.begin_row(row);
+            }
+            let strip = match self.reconstruct_row(row, north, outgoing, &pipeline.stopped) {
+                Ok(strip) => strip,
+                Err(error) => {
+                    pipeline.record_failure(error);
+                    return;
+                }
+            };
+            let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+            let (frame, sao) = &mut *output;
+            strip.assemble(row, frame, sao);
         }
-        Ok(borders)
+        lane.0 = None;
     }
 
     #[cfg(not(heic_wasi_threads))]
     fn reconstruct(&self, workers: usize, frame: &mut DecodedFrame) -> Result<Option<SaoMap>> {
-        let geometry = &self.geometry;
-        let mut sao = SaoMap::new(geometry.columns as u32, geometry.rows as u32)?;
-        let mut previous = None;
-        for first in (0..geometry.rows).step_by(workers) {
-            let end = (first + workers).min(geometry.rows);
-            let mut borders = self.band_borders(first, end - first)?;
-
-            thread::scope(|scope| {
-                let mut handles = Vec::new();
-                handles
-                    .try_reserve_exact(end - first - 1)
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                let mut failure = None;
-                for row in (first + 1)..end {
-                    let north = &borders[row - first - 1];
-                    let outgoing = Publisher(borders.get(row - first));
-                    match thread::Builder::new()
-                        .stack_size(WORKER_STACK_BYTES)
-                        .spawn_scoped(scope, move || {
-                            let outgoing = outgoing;
-                            self.reconstruct_row(row, Some(north), outgoing.0)
-                        }) {
-                        Ok(handle) => handles.push(handle),
-                        Err(_) => {
-                            for border in &borders {
-                                border.close();
-                            }
-                            failure = Some(at!(HevcError::AllocationFailed));
-                            break;
-                        }
-                    }
+        let rows = self.geometry.rows;
+        let columns = self.geometry.columns;
+        let mut sao = SaoMap::new(columns as u32, rows as u32)?;
+        let pipeline = Pipeline::new(rows, columns, workers)?;
+        let output = Mutex::new((frame, &mut sao));
+        thread::scope(|scope| {
+            for index in 1..workers {
+                let pipeline = &pipeline;
+                let output = &output;
+                if thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        self.run_lane(index, workers, pipeline, output)
+                    })
+                    .is_err()
+                {
+                    pipeline.record_failure(at!(HevcError::AllocationFailed));
+                    pipeline.stop();
+                    return;
                 }
-
-                if failure.is_none() {
-                    let outgoing = Publisher(borders.first());
-                    match self.reconstruct_row(first, previous.as_ref(), outgoing.0) {
-                        Ok(strip) => strip.assemble(first, frame, &mut sao),
-                        Err(error) => failure = Some(error),
-                    }
-                }
-                for (row, handle) in ((first + 1)..end).zip(handles) {
-                    match handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                    {
-                        Ok(strip) => strip.assemble(row, frame, &mut sao),
-                        Err(error) => {
-                            // Disconnection is often downstream of cancellation.
-                            if failure.is_none() || matches!(error.error(), HevcError::Cancelled(_))
-                            {
-                                failure = Some(error);
-                            }
-                        }
-                    }
-                }
-                failure.map_or(Ok(()), Err)
-            })?;
-            previous = borders.pop();
-        }
-        Ok(Some(sao))
+            }
+            self.run_lane(0, workers, &pipeline, &output);
+        });
+        pipeline.finish(sao)
     }
 }
 
@@ -553,12 +575,19 @@ impl<'a> Request<'a> {
         {
             return Ok(None);
         }
-        let workers = geometry.worker_limit(self.sps, workers, memory);
+        let (workers, pool_limit) = geometry.worker_limits(self.sps, workers, memory);
         if workers < 2 {
             return Ok(None);
         }
+        #[cfg(not(heic_wasi_threads))]
+        let _ = pool_limit;
         match self.picture(geometry)? {
-            Some(picture) => picture.reconstruct(workers, frame),
+            Some(picture) => picture.reconstruct(
+                workers,
+                #[cfg(heic_wasi_threads)]
+                pool_limit,
+                frame,
+            ),
             None => Ok(None),
         }
     }
@@ -717,13 +746,13 @@ mod tests {
         });
     }
 
-    #[cfg(heic_wasi_threads)]
     #[test]
     fn malformed_row_wakes_waiters_after_border_reuse() {
         use super::{DecodedFrame, Geometry, HevcError, Request, SliceHeader};
         use crate::hevc::bitstream::{NalType, parse_length_prefixed_ext, parse_single_nal};
         use crate::hevc::{compute_ep_positions_in_slice_data, params};
 
+        #[cfg(heic_wasi_threads)]
         let _exclusive = POOL_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -772,17 +801,50 @@ mod tests {
         let saved = picture.offsets[bad_row + 1];
         let mut partial = frame();
         let mut retry = frame();
-        // Test the worker error path directly with one truncated CABAC row.
+        let mut reference = frame();
+        assert!(
+            picture
+                .reconstruct(
+                    8,
+                    #[cfg(heic_wasi_threads)]
+                    8,
+                    &mut reference
+                )
+                .unwrap()
+                .is_some()
+        );
+        // Row nine fails after four lanes have started reusing slots.
         picture.offsets[bad_row + 1] = picture.offsets[bad_row];
-        let error = picture.reconstruct(4, &mut partial).err().unwrap();
+        let error = picture
+            .reconstruct(
+                4,
+                #[cfg(heic_wasi_threads)]
+                8,
+                &mut partial,
+            )
+            .err()
+            .unwrap();
         assert!(matches!(
             error.error(),
             HevcError::CabacError("data too short")
         ));
 
         picture.offsets[bad_row + 1] = saved;
-        assert!(picture.reconstruct(4, &mut retry).unwrap().is_some());
+        assert!(
+            picture
+                .reconstruct(
+                    4,
+                    #[cfg(heic_wasi_threads)]
+                    8,
+                    &mut retry
+                )
+                .unwrap()
+                .is_some()
+        );
         assert!(!retry.y_plane.contains(&crate::hevc::picture::UNINIT_SAMPLE));
+        assert_eq!(retry.y_plane, reference.y_plane);
+        assert_eq!(retry.cb_plane, reference.cb_plane);
+        assert_eq!(retry.cr_plane, reference.cr_plane);
     }
 
     #[cfg(heic_wasi_threads)]

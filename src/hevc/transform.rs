@@ -11,21 +11,26 @@ use super::transform_simd::{
     dequantize_scalar, idct8_scalar, idct16_scalar, idct32_scalar, idst4_scalar,
 };
 #[cfg(target_arch = "x86_64")]
-use super::transform_simd::{dequantize_v3, idct8_v3, idct16_v3, idct32_v3, idst4_v3};
+use super::transform_simd::{
+    dequantize_scaled_v3, dequantize_v3, idct8_v3, idct16_v3, idct32_v3, idst4_v3,
+};
 #[cfg(target_arch = "wasm32")]
 use super::transform_simd::{
-    dequantize_wasm128, idct8_wasm128, idct16_wasm128, idct32_wasm128, idst4_wasm128,
+    dequantize_scaled_wasm128, dequantize_wasm128, idct8_wasm128, idct16_wasm128, idct32_wasm128,
+    idst4_wasm128,
 };
 #[cfg(target_arch = "aarch64")]
 use super::transform_simd_neon::{
     dequantize_flat_neon, dequantize_scaled_neon, idct4_neon, idct8_neon, idct16_neon, idct32_neon,
     idst4_neon,
 };
-#[cfg(target_arch = "wasm32")]
-use archmage::Wasm128Token;
 use archmage::incant;
 #[cfg(target_arch = "aarch64")]
 use archmage::{NeonToken, SimdToken};
+#[cfg(target_arch = "wasm32")]
+use archmage::{SimdToken, Wasm128Token};
+#[cfg(target_arch = "x86_64")]
+use archmage::{SimdToken, X64V3Token};
 
 #[cfg(any(
     target_arch = "aarch64",
@@ -844,6 +849,34 @@ pub fn dequantize_scaled(coeffs: &mut [i16], params: DequantParams, scaling_matr
         );
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(16)
+        && let Some(token) = X64V3Token::summon()
+    {
+        dequantize_scaled_v3(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as i16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(8)
+        && let Some(token) = Wasm128Token::summon()
+    {
+        dequantize_scaled_wasm128(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as i16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
     let add = if bd_shift > 0 {
         1i64 << (bd_shift - 1)
     } else {
@@ -1262,31 +1295,34 @@ mod tests {
     /// Compare custom scaling against the HEVC equation before clipping.
     #[test]
     fn dequantize_scaled_matches_reference() {
-        let scaling: [u8; 1024] = core::array::from_fn(|i| (i * 97 + 1) as u8);
+        let mut scaling: [u8; 1024] = core::array::from_fn(|i| (i * 97 + 1) as u8);
+        scaling[..4].copy_from_slice(&[255, 255, 0, 0]);
         let level_scale = [40i64, 45, 51, 57, 64, 72];
-        for depth in [8u8, 10, 12, 16] {
+        for depth in 8u8..=16 {
             for log2_size in 2u8..=5 {
                 let n = 1usize << (2 * log2_size);
                 let mut input = pseudo_coeffs(n, 99);
                 input[..4].copy_from_slice(&[i16::MIN, i16::MAX, -1, 1]);
                 let shift = depth + log2_size - 5;
-                for qp in [0, 1, 27, 57, 120, 180] {
-                    let mut coeffs = input.clone();
-                    dequantize_scaled(
-                        &mut coeffs,
-                        DequantParams {
-                            qp,
-                            bit_depth: depth,
-                            log2_tr_size: log2_size,
-                        },
-                        &scaling[..n],
-                    );
-                    for (i, &value) in coeffs.iter().enumerate() {
-                        let product = i64::from(input[i])
-                            * i64::from(scaling[i])
-                            * level_scale[(qp % 6) as usize];
-                        let rounded = ((product << (qp / 6)) + (1i64 << (shift - 1))) >> shift;
-                        assert_eq!(value, rounded.clamp(-32768, 32767) as i16);
+                for count in [n, n - 8] {
+                    for qp in (0..=180).step_by(7).chain([180]) {
+                        let mut coeffs = input[..count].to_vec();
+                        dequantize_scaled(
+                            &mut coeffs,
+                            DequantParams {
+                                qp,
+                                bit_depth: depth,
+                                log2_tr_size: log2_size,
+                            },
+                            &scaling[..count],
+                        );
+                        for (i, &value) in coeffs.iter().enumerate() {
+                            let product = i64::from(input[i])
+                                * i64::from(scaling[i])
+                                * level_scale[(qp % 6) as usize];
+                            let rounded = ((product << (qp / 6)) + (1i64 << (shift - 1))) >> shift;
+                            assert_eq!(value, rounded.clamp(-32768, 32767) as i16);
+                        }
                     }
                 }
             }

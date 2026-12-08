@@ -100,7 +100,13 @@ pub(crate) fn to_pixels_parallel(
     let chroma_samples = frame
         .c_stride()
         .saturating_mul(frame.height.div_ceil(2) as usize);
-    let small_frame = u64::from(width) * u64::from(height) < 1024 * 1024;
+    let area = u64::from(width) * u64::from(height);
+    // Native parallel RGBA conversion pays off before the cutoff for RGB.
+    let small_frame = area < 1024 * 1024
+        && (cfg!(target_arch = "wasm32")
+            || layout != PixelLayout::Rgba8
+            || area < 512 * 1024
+            || tile_worker_limit(max_threads) == 1);
     // The paired SIMD kernel makes even sub-megapixel RGBA conversion cheap
     // on Wasm. Convert the whole frame in one call below the threading cutoff.
     #[cfg(target_arch = "wasm32")]
@@ -111,13 +117,18 @@ pub(crate) fn to_pixels_parallel(
         && wasm::paired_token(frame, frame.crop_top, width as usize).is_some();
     #[cfg(not(target_arch = "wasm32"))]
     let small_simd_rgba = false;
-    if frame.chroma_format != 1
-        || frame.matrix_coeffs == 0
-        || (layout.has_alpha() && frame.alpha_plane.is_some())
-        || frame.cb_plane.len() < chroma_samples
-        || frame.cr_plane.len() < chroma_samples
-        || (small_frame && !small_simd_rgba)
-    {
+    let can_pack = frame.chroma_format == 1
+        && frame.matrix_coeffs != 0
+        && (!layout.has_alpha() || frame.alpha_plane.is_none())
+        && frame.cb_plane.len() >= chroma_samples
+        && frame.cr_plane.len() >= chroma_samples;
+    if !can_pack || (small_frame && !small_simd_rgba) {
+        // An eligible medium frame can use one SIMD band when it falls
+        // below the native threading cutoff.
+        #[cfg(not(target_arch = "wasm32"))]
+        if can_pack && layout == PixelLayout::Rgba8 && area >= 512 * 1024 {
+            return pack_serial_rgba(frame, width as usize, area as usize);
+        }
         return serial();
     }
     let workers = if small_frame {
@@ -202,6 +213,26 @@ pub(crate) fn to_pixels_parallel(
             .enumerate()
             .for_each(convert_band);
     }
+    Ok(pixels)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn pack_serial_rgba(
+    frame: &crate::hevc::DecodedFrame,
+    width: usize,
+    area: usize,
+) -> Result<Vec<u8>> {
+    let mut pixels =
+        bytemuck::allocation::try_zeroed_vec(area * 4).map_err(|()| at!(HeicError::OutOfMemory))?;
+    convert_420_to_rgba(
+        frame,
+        frame.crop_top,
+        width,
+        (frame.full_range, frame.matrix_coeffs),
+        false,
+        &mut pixels,
+    );
     Ok(pixels)
 }
 
@@ -629,6 +660,44 @@ pub(super) fn assemble_rust_grid(
         blit(output, index, &tile);
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn medium_rgba_conversion_matches_serial_with_crop() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    for depth in [8, 10] {
+        let mut frame = crate::hevc::DecodedFrame::with_params(1024, 768, depth, 1).unwrap();
+        let mask = (1 << depth) - 1;
+        for (plane, factor) in [
+            (&mut frame.y_plane, 73),
+            (&mut frame.cb_plane, 19),
+            (&mut frame.cr_plane, 29),
+        ] {
+            for (i, sample) in plane.iter_mut().enumerate() {
+                *sample = (i as u16).wrapping_mul(factor) & mask;
+            }
+        }
+        frame.matrix_coeffs = 1;
+        for (left, top, full_range) in [(0, 0, false), (1, 1, true)] {
+            frame.crop_left = left;
+            frame.crop_top = top;
+            frame.full_range = full_range;
+            let expected = frame.to_rgba().unwrap();
+            for workers in [1, 4] {
+                let actual = pool
+                    .install(|| to_pixels_parallel(&frame, PixelLayout::Rgba8, Some(workers)))
+                    .unwrap();
+                assert!(
+                    actual == expected,
+                    "workers={workers}, depth={depth}, crop=({left}, {top})"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "backend-rust"))]

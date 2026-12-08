@@ -442,80 +442,124 @@ pub fn decode_residual(
             15
         };
 
-        // Decode significant_coeff_flags for positions last_coeff down to 1
-        // (DC at position 0 is handled separately for inference)
+        // Calculate ctx_set per H.265 section 9.3.4.2.6
+        // base = 0 for DC subblock (sb_idx==0) or chroma (c_idx!=0)
+        // base = 2 for luma non-DC subblock
+        // ctx_set = base + (prev_gt1 ? 1 : 0)
+        let coefficient_context_set = || {
+            let base = if sb_idx == 0 || c_idx > 0 { 0 } else { 2 };
+            base + if prev_subblock_had_gt1 { 1 } else { 0 }
+        };
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let batched = if !rc_trace && last_coeff >= 3 {
-            let mut mask =
-                cabac.decode_context_mask(ctx, &sig_contexts[1..=usize::from(last_coeff)])?;
-            while mask != 0 {
-                let position = 16 - mask.leading_zeros();
-                sig_positions[num_coeffs] = position as u8;
-                num_coeffs += 1;
-                mask ^= 1 << (position - 1);
-            }
-            true
+        let ctx_set = coefficient_context_set();
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let grouped = if !rc_trace && last_coeff >= 3 {
+            let greater_one_base = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                + usize::from(c_idx != 0) * 16
+                + usize::from(ctx_set) * 4;
+            let greater_two_index = context::COEFF_ABS_LEVEL_GREATER2_FLAG
+                + usize::from(c_idx != 0) * 4
+                + usize::from(ctx_set);
+            cabac.try_decode_residual_flags(
+                ctx,
+                &sig_contexts[..=usize::from(last_coeff)],
+                sb_idx == last_sb_idx,
+                infer_sb_dc_sig,
+                greater_one_base,
+                greater_two_index,
+                sign_data_hiding_enabled && !cu_transquant_bypass,
+            )
         } else {
-            false
+            None
         };
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        let batched = false;
-        if !batched {
-            for n in (1..=last_coeff).rev() {
-                let ctx_idx = usize::from(sig_contexts[n as usize]);
-                let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
-                if rc_trace {
-                    let (_range, _, _) = cabac.get_state_extended();
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    let (x_in_sb, y_in_sb) = scan_pos[n as usize];
-                    let _xc = sb_x * 4 + x_in_sb;
-                    let _yc = sb_y * 4 + y_in_sb;
-                    rc_eprintln!(
-                        "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
-                        n,
-                        _xc,
-                        _yc,
-                        ctx_idx,
-                        if sig { 1 } else { 0 },
-                        _range,
-                        _byte_pos
-                    );
-                }
-                // A zero flag leaves this slot free for the next position.
-                sig_positions[num_coeffs] = n;
-                num_coeffs += usize::from(sig);
-            }
-        }
+        let grouped: Option<(u16, u16, bool, u32)> = None;
 
-        // Handle DC coefficient (position 0)
-        // Per H.265: if sub-block is coded but no other coefficients found,
-        // DC is inferred to be significant (otherwise the sub-block would be all zeros)
-        if start_pos > 0 {
-            if infer_sb_dc_sig && num_coeffs == 0 {
-                sig_positions[num_coeffs] = 0;
+        if let Some((mut mask, ..)) = grouped {
+            num_coeffs = 0;
+            while mask != 0 {
+                let position = 15 - mask.leading_zeros();
+                sig_positions[num_coeffs] = position as u8;
                 num_coeffs += 1;
-                if rc_trace {
-                    rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
+                mask ^= 1 << position;
+            }
+        } else {
+            // Decode significant_coeff_flags for positions last_coeff down to 1
+            // (DC at position 0 is handled separately for inference)
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            let batched = if !rc_trace && last_coeff >= 3 {
+                let mut mask =
+                    cabac.decode_context_mask(ctx, &sig_contexts[1..=usize::from(last_coeff)])?;
+                while mask != 0 {
+                    let position = 16 - mask.leading_zeros();
+                    sig_positions[num_coeffs] = position as u8;
+                    num_coeffs += 1;
+                    mask ^= 1 << (position - 1);
                 }
+                true
             } else {
-                let ctx_idx = usize::from(sig_contexts[0]);
-                let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
-                if rc_trace {
-                    let (_range, _, _) = cabac.get_state_extended();
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    rc_eprintln!(
-                        "{_rcp}_SIG n=0 pos=({},{}) ctx={} val={} range={} byte={}",
-                        sb_x * 4,
-                        sb_y * 4,
-                        ctx_idx,
-                        if sig { 1 } else { 0 },
-                        _range,
-                        _byte_pos
-                    );
+                false
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+            let batched = false;
+            if !batched {
+                for n in (1..=last_coeff).rev() {
+                    let ctx_idx = usize::from(sig_contexts[n as usize]);
+                    let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
+                    if rc_trace {
+                        let (_range, _, _) = cabac.get_state_extended();
+                        let (_byte_pos, _, _) = cabac.get_position();
+                        let (x_in_sb, y_in_sb) = scan_pos[n as usize];
+                        let _xc = sb_x * 4 + x_in_sb;
+                        let _yc = sb_y * 4 + y_in_sb;
+                        rc_eprintln!(
+                            "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
+                            n,
+                            _xc,
+                            _yc,
+                            ctx_idx,
+                            if sig { 1 } else { 0 },
+                            _range,
+                            _byte_pos
+                        );
+                    }
+                    // A zero flag leaves this slot free for the next position.
+                    sig_positions[num_coeffs] = n;
+                    num_coeffs += usize::from(sig);
                 }
-                if sig {
+            }
+
+            // Handle DC coefficient (position 0)
+            // Per H.265: if sub-block is coded but no other coefficients found,
+            // DC is inferred to be significant (otherwise the sub-block would be all zeros)
+            if start_pos > 0 {
+                if infer_sb_dc_sig && num_coeffs == 0 {
                     sig_positions[num_coeffs] = 0;
                     num_coeffs += 1;
+                    if rc_trace {
+                        rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
+                    }
+                } else {
+                    let ctx_idx = usize::from(sig_contexts[0]);
+                    let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
+                    if rc_trace {
+                        let (_range, _, _) = cabac.get_state_extended();
+                        let (_byte_pos, _, _) = cabac.get_position();
+                        rc_eprintln!(
+                            "{_rcp}_SIG n=0 pos=({},{}) ctx={} val={} range={} byte={}",
+                            sb_x * 4,
+                            sb_y * 4,
+                            ctx_idx,
+                            if sig { 1 } else { 0 },
+                            _range,
+                            _byte_pos
+                        );
+                    }
+                    if sig {
+                        sig_positions[num_coeffs] = 0;
+                        num_coeffs += 1;
+                    }
                 }
             }
         }
@@ -524,12 +568,8 @@ pub fn decode_residual(
             continue;
         }
 
-        // Calculate ctx_set per H.265 section 9.3.4.2.6
-        // base = 0 for DC subblock (sb_idx==0) or chroma (c_idx!=0)
-        // base = 2 for luma non-DC subblock
-        // ctx_set = base + (prev_gt1 ? 1 : 0)
-        let base = if sb_idx == 0 || c_idx > 0 { 0 } else { 2 };
-        let ctx_set = base + if prev_subblock_had_gt1 { 1 } else { 0 };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let ctx_set = coefficient_context_set();
 
         if rc_trace {
             rc_eprintln!(
@@ -550,45 +590,79 @@ pub fn decode_residual(
         // Coefficients beyond the first eight always have a remaining level.
         let mut needs_remaining = u16::MAX << max_g1;
 
-        for (g1_count, level) in coeff_values[..max_g1].iter_mut().enumerate() {
-            // Use ctx_set (captured at subblock start) for ALL greater1_flags
-            let g1 = decode_coeff_greater1_flag(cabac, ctx, c_idx, ctx_set, greater1_ctx)?;
-            if rc_trace {
-                let (_range, _, _) = cabac.get_state_extended();
-                let (_byte_pos, _, _) = cabac.get_position();
-                let _full_ctx = context::COEFF_ABS_LEVEL_GREATER1_FLAG
-                    + if c_idx > 0 { 16 } else { 0 }
-                    + (ctx_set as usize) * 4
-                    + (greater1_ctx as usize).min(3);
-                rc_eprintln!(
-                    "{_rcp}_G1 c={} ctxSet={} g1ctx={} fullCtx={} val={} range={} byte={}",
-                    g1_count,
-                    ctx_set,
-                    greater1_ctx,
-                    _full_ctx,
-                    if g1 { 1 } else { 0 },
-                    _range,
-                    _byte_pos
-                );
-            }
-            if g1 {
-                *level = 2;
-                greater1_ctx = 0;
-                if first_g1_idx.is_none() {
-                    first_g1_idx = Some(g1_count);
-                } else {
-                    // Non-first g1=1: base=2, needs remaining for values > 2
-                    needs_remaining |= 1 << g1_count;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let decoded_greater_one = if let Some(flags) = grouped {
+            Some(flags.1)
+        } else if !rc_trace && max_g1 >= 3 {
+            let offset = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                + usize::from(c_idx != 0) * 16
+                + usize::from(ctx_set) * 4;
+            cabac
+                .try_decode_greater_one_flags(
+                    (&mut ctx[offset..offset + 4]).try_into().unwrap(),
+                    max_g1,
+                )
+                .map(|flags| flags.reverse_bits() >> (16 - max_g1))
+        } else {
+            None
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let decoded_greater_one = grouped.map(|flags| flags.1);
+
+        if let Some(mut positions) = decoded_greater_one {
+            if positions != 0 {
+                first_g1_idx = Some(positions.trailing_zeros() as usize);
+                needs_remaining |= positions & (positions - 1);
+                while positions != 0 {
+                    coeff_values[positions.trailing_zeros() as usize] = 2;
+                    positions &= positions - 1;
                 }
-            } else if greater1_ctx != 0 {
-                greater1_ctx += 1;
+            }
+        } else {
+            for (g1_count, level) in coeff_values[..max_g1].iter_mut().enumerate() {
+                // Use ctx_set (captured at subblock start) for ALL greater1_flags
+                let g1 = decode_coeff_greater1_flag(cabac, ctx, c_idx, ctx_set, greater1_ctx)?;
+                if rc_trace {
+                    let (_range, _, _) = cabac.get_state_extended();
+                    let (_byte_pos, _, _) = cabac.get_position();
+                    let _full_ctx = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                        + if c_idx > 0 { 16 } else { 0 }
+                        + (ctx_set as usize) * 4
+                        + (greater1_ctx as usize).min(3);
+                    rc_eprintln!(
+                        "{_rcp}_G1 c={} ctxSet={} g1ctx={} fullCtx={} val={} range={} byte={}",
+                        g1_count,
+                        ctx_set,
+                        greater1_ctx,
+                        _full_ctx,
+                        if g1 { 1 } else { 0 },
+                        _range,
+                        _byte_pos
+                    );
+                }
+                if g1 {
+                    *level = 2;
+                    greater1_ctx = 0;
+                    if first_g1_idx.is_none() {
+                        first_g1_idx = Some(g1_count);
+                    } else {
+                        // Non-first g1=1: base=2, needs remaining for values > 2
+                        needs_remaining |= 1 << g1_count;
+                    }
+                } else if greater1_ctx != 0 {
+                    greater1_ctx += 1;
+                }
             }
         }
 
         // Decode greater-2 flag (only for first coefficient with greater-1)
         // Uses same ctx_set as greater1_flags (captured at subblock start)
         if let Some(g1_idx) = first_g1_idx {
-            let g2 = decode_coeff_greater2_flag(cabac, ctx, c_idx, ctx_set)?;
+            let g2 = if let Some(flags) = grouped {
+                flags.2
+            } else {
+                decode_coeff_greater2_flag(cabac, ctx, c_idx, ctx_set)?
+            };
             if rc_trace {
                 let (_range, _, _) = cabac.get_state_extended();
                 let (_byte_pos, _, _) = cabac.get_position();
@@ -621,7 +695,11 @@ pub fn decode_residual(
         // Decode high-to-low. The lowest significant position uses parity
         // inference when sign hiding applies.
         let sign_count = num_coeffs - usize::from(sign_hidden);
-        let mut signs = cabac.decode_bypass_bits(sign_count as u8)? << usize::from(sign_hidden);
+        let mut signs = if let Some(flags) = grouped {
+            flags.3
+        } else {
+            cabac.decode_bypass_bits(sign_count as u8)? << usize::from(sign_hidden)
+        };
         if rc_trace {
             let mut coeff_signs = [0u8; 16];
             for (i, sign) in coeff_signs[..num_coeffs].iter_mut().enumerate() {

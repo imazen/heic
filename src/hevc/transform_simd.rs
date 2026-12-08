@@ -20,7 +20,7 @@ use safe_unaligned_simd::x86_64::{
 };
 
 #[cfg(target_arch = "wasm32")]
-use safe_unaligned_simd::wasm32::{v128_load, v128_store};
+use safe_unaligned_simd::wasm32::{v128_load, v128_load64_zero, v128_store};
 
 /// Pack two i16 coefficients into one i32 for `_mm256_set1_epi32` + `_mm256_madd_epi16`.
 /// `a` goes in the low 16 bits (multiplies the first element of each interleaved pair),
@@ -1510,6 +1510,60 @@ pub(crate) fn add_residual_block_scalar(
 // SIMD dequantize: i16 × const → i16 with shift and clamp
 // =============================================================================
 
+/// Dequantize scaling-list coefficients with a signed rounded power-of-two shift.
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+pub(super) fn dequantize_scaled_v3(
+    _token: X64V3Token,
+    coeffs: &mut [i16],
+    factors: &[u8],
+    level_scale: i16,
+    shift: i32,
+) {
+    let scale = _mm256_set1_epi16(level_scale);
+    let left_shift = _mm_cvtsi32_si128(shift.clamp(0, 16));
+    let right_shift = _mm_cvtsi32_si128((-shift).max(0));
+    let rounding = _mm256_set1_epi32(if shift < 0 { 1 << (-shift - 1) } else { 0 });
+    let minimum = _mm256_set1_epi32(i32::from(i16::MIN));
+    let maximum = _mm256_set1_epi32(i32::from(i16::MAX));
+
+    for (coeffs, factors) in coeffs
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(factors.as_chunks::<16>().0)
+    {
+        let raw = _mm256_loadu_si256(coeffs);
+        let factors = _mm256_cvtepu8_epi16(_mm_loadu_si128(factors));
+        // Each positive i16 factor is at most 255 * 72.
+        let scale = _mm256_mullo_epi16(factors, scale);
+        let lower = _mm256_mullo_epi16(raw, scale);
+        let upper = _mm256_mulhi_epi16(raw, scale);
+        let a = _mm256_unpacklo_epi16(lower, upper);
+        let b = _mm256_unpackhi_epi16(lower, upper);
+        let (a, b) = if shift > 0 {
+            // Clamp before shifting to keep the i32 product in range.
+            // Shifts of at least 16 saturate each nonzero sample regardless.
+            (
+                _mm256_sll_epi32(
+                    _mm256_min_epi32(_mm256_max_epi32(a, minimum), maximum),
+                    left_shift,
+                ),
+                _mm256_sll_epi32(
+                    _mm256_min_epi32(_mm256_max_epi32(b, minimum), maximum),
+                    left_shift,
+                ),
+            )
+        } else {
+            (
+                _mm256_sra_epi32(_mm256_add_epi32(a, rounding), right_shift),
+                _mm256_sra_epi32(_mm256_add_epi32(b, rounding), right_shift),
+            )
+        };
+        _mm256_storeu_si256(coeffs, _mm256_packs_epi32(a, b));
+    }
+}
+
 /// Dequantize i16 coefficients: coeff * scale << qp_shift, then >> bd_shift with rounding.
 /// Processes 16 coefficients per AVX2 iteration.
 #[cfg(target_arch = "x86_64")]
@@ -2025,6 +2079,46 @@ pub(crate) fn idct32_wasm128(
 // Uses native v128 intrinsics for 8-wide processing with variable shift.
 // wasm128 has i32x4_shr(v, shift) which takes a runtime shift count, unlike
 // magetypes' const-only shift — so we get proper 8-wide SIMD for the full pipeline.
+
+/// Dequantize scaling-list coefficients with SIMD128 widening multiplies.
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+pub(super) fn dequantize_scaled_wasm128(
+    _token: Wasm128Token,
+    coeffs: &mut [i16],
+    factors: &[u8],
+    level_scale: i16,
+    shift: i32,
+) {
+    let scale = i16x8_splat(level_scale);
+    let left_shift = shift.clamp(0, 16) as u32;
+    let right_shift = (-shift).max(0) as u32;
+    let rounding = i32x4_splat(if shift < 0 { 1 << (-shift - 1) } else { 0 });
+    let minimum = i32x4_splat(i32::from(i16::MIN));
+    let maximum = i32x4_splat(i32::from(i16::MAX));
+    let apply_shift = |value| {
+        if shift > 0 {
+            i32x4_shl(i32x4_min(i32x4_max(value, minimum), maximum), left_shift)
+        } else {
+            i32x4_shr(i32x4_add(value, rounding), right_shift)
+        }
+    };
+
+    for (coeffs, factors) in coeffs
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(factors.as_chunks::<8>().0)
+    {
+        let factors = u16x8_extend_low_u8x16(v128_load64_zero(factors));
+        let products = i16x8_mul(factors, scale);
+        let raw = v128_load(coeffs);
+        let a = i32x4_extmul_low_i16x8(raw, products);
+        let b = i32x4_extmul_high_i16x8(raw, products);
+        let packed = i16x8_narrow_i32x4(apply_shift(a), apply_shift(b));
+        v128_store(coeffs, packed);
+    }
+}
 
 /// Dequantize i16 coefficients using WASM128 SIMD.
 /// Processes 8 coefficients per iteration (two i32x4 halves).

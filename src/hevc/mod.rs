@@ -526,6 +526,7 @@ impl VideoDecoder {
                     lf.cb_qp_offset,
                     lf.cr_qp_offset,
                     inter_ctx.as_ref(),
+                    1,
                 );
             }
             if lf.sao_luma || lf.sao_chroma {
@@ -940,6 +941,7 @@ fn apply_loop_filters(
     pps: &params::Pps,
     sao: &sao::SaoMap,
     frame: &mut DecodedFrame,
+    workers: usize,
 ) {
     if !slice_header.slice_deblocking_filter_disabled_flag {
         let beta_offset = slice_header.slice_beta_offset_div2 as i32 * 2;
@@ -953,6 +955,7 @@ fn apply_loop_filters(
             cb_qp_offset,
             cr_qp_offset,
             None,
+            workers,
         );
     }
     if slice_header.slice_sao_luma_flag || slice_header.slice_sao_chroma_flag {
@@ -1005,7 +1008,7 @@ fn decode_slice(
         };
         match request.try_reconstruct(budget.workers, budget.memory, frame) {
             Ok(Some(sao)) if !frame.y_plane.contains(&picture::UNINIT_SAMPLE) => {
-                apply_loop_filters(&slice_header, sps, pps, &sao, frame);
+                apply_loop_filters(&slice_header, sps, pps, &sao, frame, budget.workers);
                 return Ok(());
             }
             Ok(None) => (),
@@ -1031,7 +1034,7 @@ fn decode_slice(
     ctx.set_ep_byte_positions(ep_positions);
     ctx.decode_slice(frame, stop)?;
 
-    apply_loop_filters(&slice_header, sps, pps, &ctx.sao_map, frame);
+    apply_loop_filters(&slice_header, sps, pps, &ctx.sao_map, frame, 1);
 
     Ok(())
 }

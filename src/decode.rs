@@ -184,6 +184,18 @@ impl DecodedPrimary {
     }
 }
 
+fn supports_serial_rust_rotation(backends: crate::backend::BackendSet<'_>) -> bool {
+    #[cfg(all(feature = "backend-rust", target_arch = "x86_64", target_os = "linux"))]
+    {
+        backends.first() == Some(&crate::Backend::Rust)
+    }
+    #[cfg(not(all(feature = "backend-rust", target_arch = "x86_64", target_os = "linux")))]
+    {
+        let _ = backends;
+        false
+    }
+}
+
 pub(crate) fn decode_primary_pulse(
     data: &[u8],
     limits: Option<&Limits>,
@@ -249,7 +261,9 @@ pub(crate) fn decode_primary_pulse(
         let grid_rotation = if cfg!(all(feature = "parallel", feature = "fast-transpose"))
             && apply_orientation
             && rotate_during_assembly
-            && (cfg!(target_arch = "wasm32") || max_threads != Some(1))
+            && (cfg!(target_arch = "wasm32")
+                || max_threads != Some(1)
+                || supports_serial_rust_rotation(backends))
             && alpha_id.is_none()
             && primary_item.item_type == ItemType::Grid
             && let [Transform::Rotation(rotation)] = primary_item.transforms.as_slice()
@@ -273,6 +287,10 @@ pub(crate) fn decode_primary_pulse(
                             .filter(|&orientation| {
                                 max_threads != Some(1)
                                     || packed_grid::supports_serial_grid(orientation)
+                                    || packed_grid::supports_serial_native_rotation(
+                                        orientation,
+                                        backends.first(),
+                                    )
                             })
                     } else {
                         None

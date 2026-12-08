@@ -74,8 +74,17 @@ impl Grid {
             .saturating_sub(resident);
         let tile_size = (self.tile_width, self.tile_height);
         let workers = grid_tile_workers(tile_size, scratch, max_threads).min(data.len());
-        // Wasm's strided transpose also saves a full-frame copy with one worker.
-        if resident < 3 * 1024 * 1024 || (workers == 1 && !cfg!(target_arch = "wasm32")) {
+        let serial_rust = super::supports_serial_rust_rotation(backends)
+            && max_threads == Some(1)
+            && scratch
+                >= crate::DecoderConfig::estimate_memory(
+                    self.tile_width,
+                    self.tile_height,
+                    crate::PixelLayout::Rgba8,
+                );
+        if resident < 3 * 1024 * 1024
+            || (workers == 1 && !cfg!(target_arch = "wasm32") && !serial_rust)
+        {
             return Ok(None);
         }
 
@@ -307,5 +316,94 @@ fn rotating_grid_tiles_matches_rotating_the_assembled_frame() {
             assert!(actual.cb_plane == expected.cb_plane);
             assert!(actual.cr_plane == expected.cr_plane);
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    target_arch = "x86_64",
+    target_os = "linux"
+))]
+#[test]
+fn serial_rotation_uses_the_rotated_grid_with_room_for_a_tile() {
+    use crate::backend::BackendSet;
+    use crate::heif::{self, FourCC};
+    use crate::hevc::transforms::DecodedFrameTransformExt;
+    use crate::{Backend, DecoderConfig};
+    use enough::Unstoppable;
+
+    let bytes = include_bytes!("../../testdata/apple-hdr/hdr-sample.heic");
+    let container = heif::parse(bytes, &Unstoppable).unwrap();
+    let grid = container.base_rendition_item().unwrap();
+    let ids = container.get_item_references(grid.id, FourCC::DIMG);
+    let first = container.get_item(ids[0]).unwrap();
+    let config = first.hevc_config.as_ref().unwrap();
+    let (tile_width, tile_height) = first.dimensions.unwrap();
+    let inputs = ids
+        .iter()
+        .map(|&id| container.get_item_data(id).unwrap())
+        .collect::<Vec<_>>();
+    let decode = DecoderConfig::new().with_backend(Backend::Rust);
+    let raster = decode
+        .decode_request(bytes)
+        .with_max_threads(1)
+        .with_apply_orientation(false)
+        .decode_yuv()
+        .unwrap();
+    let width = raster.cropped_width();
+    let height = raster.cropped_height();
+    let columns = width.div_ceil(tile_width);
+    let rows = height.div_ceil(tile_height);
+    assert_eq!(inputs.len(), (columns * rows) as usize);
+    let backends = BackendSet::new(&[Backend::Rust]);
+    for clockwise in [true, false] {
+        let rotated = Grid::new(
+            (width, height),
+            (tile_width, tile_height),
+            (columns, rows),
+            clockwise,
+        )
+        .unwrap();
+        let expected = if clockwise {
+            raster.rotate_90_cw(1)
+        } else {
+            raster.rotate_270_cw(1)
+        }
+        .unwrap();
+        let actual = rotated
+            .try_decode(
+                config,
+                &inputs,
+                backends,
+                &Limits::default(),
+                Some(1),
+                &Unstoppable,
+            )
+            .unwrap()
+            .expect("eligible single-worker rotation must assemble the grid");
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        assert!(actual.y_plane == expected.y_plane);
+        assert!(actual.cb_plane == expected.cb_plane);
+        assert!(actual.cr_plane == expected.cr_plane);
+
+        let mut output_only = Limits::default();
+        output_only.max_memory_bytes = Some(u64::from(width) * u64::from(height) * 3);
+        assert!(
+            rotated
+                .try_decode(
+                    config,
+                    &inputs,
+                    backends,
+                    &output_only,
+                    Some(1),
+                    &Unstoppable
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 }

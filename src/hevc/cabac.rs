@@ -277,6 +277,81 @@ pub struct CabacDecoder<'a> {
     overread_bytes: u32,
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+struct WideContextState {
+    value: u32,
+    range: u32,
+    input: usize,
+    bits_until_load: i32,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl WideContextState {
+    #[inline(always)]
+    fn refill(&mut self, data: &[u8]) {
+        if self.bits_until_load >= 0 {
+            let next = if let Some(pair) = data.get(self.input..self.input + 2) {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from(data.get(self.input).copied().unwrap_or(0)) << 8
+            };
+            self.value |= u32::from(next) << (8 + self.bits_until_load);
+            self.input += 2;
+            self.bits_until_load -= 16;
+        }
+    }
+
+    /// A sub-block has at most sixteen sign bins, so one refill suffices.
+    #[inline(always)]
+    fn decode_bypass_bits(&mut self, data: &[u8], count: u8) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let reciprocal = BYPASS_RECIPROCAL[(self.range - 256) as usize];
+        let mut expanded = u64::from(self.value) << count;
+        self.bits_until_load += i32::from(count);
+        if self.bits_until_load >= 0 {
+            let next = if let Some(pair) = data.get(self.input..self.input + 2) {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from(data.get(self.input).copied().unwrap_or(0)) << 8
+            };
+            expanded |= u64::from(next) << (8 + self.bits_until_load);
+            self.input += 2;
+            self.bits_until_load -= 16;
+        }
+        let numerator = (expanded >> 23) as u32;
+        let estimated = ((u64::from(numerator) * u64::from(reciprocal)) >> 32) as u32;
+        // A rounded-up reciprocal can overestimate by one for this wider batch.
+        let bins = estimated - u32::from(estimated * self.range > numerator);
+        self.value = (expanded as u32).wrapping_sub(bins.wrapping_mul(self.range << 23));
+        bins
+    }
+
+    #[inline(always)]
+    fn decode(&mut self, data: &[u8], context: &mut ContextModel) -> u8 {
+        let mut value = self.value;
+        let mut range = self.range;
+        let packed = context.0;
+        let q_range_idx = (range >> 6) & 3;
+        let combined = BIN_TABLE[((usize::from(packed) & 127) << 2) | q_range_idx as usize];
+        let lps = combined & 255;
+        let mps = range - lps;
+        let boundary = mps << 23;
+        let is_lps = value >= boundary;
+        range = select_bin(is_lps, lps, mps);
+        value = select_bin(is_lps, value.wrapping_sub(boundary), value);
+        context.0 = select_bin(is_lps, combined >> 24, combined >> 16) as u8;
+        let shift = select_bin(is_lps, (combined >> 8) & 255, u32::from(mps < 256));
+        range <<= shift;
+        self.value = value << shift;
+        self.range = range;
+        self.bits_until_load += shift as i32;
+        self.refill(data);
+        (packed & 1) ^ u8::from(is_lps)
+    }
+}
+
 #[allow(dead_code)]
 impl<'a> CabacDecoder<'a> {
     /// Get current CABAC state (range, offset) for debugging
@@ -493,7 +568,8 @@ impl<'a> CabacDecoder<'a> {
     ) -> Result<u16> {
         debug_assert!(indices.len() <= 16);
         if !Self::bin_trace_enabled()
-            && let Some(mask) = self.decode_context_mask_wide(contexts, indices)
+            && let Some(mask) =
+                self.decode_context_mask_wide::<false>(contexts, indices, indices.len())
         {
             return Ok(mask);
         }
@@ -505,12 +581,116 @@ impl<'a> CabacDecoder<'a> {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline(never)]
+    pub(super) fn try_decode_greater_one_flags(
+        &mut self,
+        contexts: &mut [ContextModel; 4],
+        count: usize,
+    ) -> Option<u16> {
+        if Self::bin_trace_enabled() {
+            return None;
+        }
+        debug_assert!((1..=8).contains(&count));
+        self.decode_context_mask_wide::<true>(contexts, &[], count)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[inline]
-    fn decode_context_mask_wide(
+    fn decode_context_mask_wide<const GREATER_ONE: bool>(
         &mut self,
         contexts: &mut [ContextModel],
         indices: &[u8],
+        count: usize,
     ) -> Option<u16> {
+        let mut wide = self.begin_wide()?;
+        let mut mask = 0u16;
+        let mut greater_one_context = 1usize;
+        for position in (0..count).rev() {
+            let index = if GREATER_ONE {
+                greater_one_context
+            } else {
+                usize::from(indices[position])
+            };
+            let bit = wide.decode(self.data, &mut contexts[index]);
+            if GREATER_ONE {
+                let advance = [0, 2, 3, 3][greater_one_context];
+                greater_one_context = if bit == 0 { advance } else { 0 };
+            }
+            mask = (mask << 1) | u16::from(bit);
+        }
+        self.finish_wide(wide);
+        Some(mask)
+    }
+
+    /// Decode a sub-block's significance and coefficient-level flags from
+    /// one wide CABAC interval. Bit zero is DC in the significance mask and
+    /// the first flag in the greater-one mask. The sign mask reserves its
+    /// lowest bit for the inferred sign when sign hiding applies.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn try_decode_residual_flags(
+        &mut self,
+        contexts: &mut [ContextModel],
+        significance: &[u8],
+        known_last: bool,
+        infer_dc: bool,
+        greater_one_base: usize,
+        greater_two_index: usize,
+        sign_hiding_allowed: bool,
+    ) -> Option<(u16, u16, bool, u32)> {
+        if Self::bin_trace_enabled() {
+            return None;
+        }
+        let mut wide = self.begin_wide()?;
+        // The known last coefficient sits directly after this sub-block's
+        // coded flags and consumes no bin.
+        let mut significant = u16::from(known_last);
+        let mut count = u8::from(known_last);
+        for &index in significance[1..].iter().rev() {
+            let bit = wide.decode(self.data, &mut contexts[usize::from(index)]);
+            significant = (significant << 1) | u16::from(bit);
+            count += bit;
+        }
+        let dc = if infer_dc && significant == 0 {
+            1
+        } else {
+            wide.decode(self.data, &mut contexts[usize::from(significance[0])])
+        };
+        significant = (significant << 1) | u16::from(dc);
+
+        let significant_count = count + dc;
+        let count = significant_count.min(8);
+        let mut greater_one = 0u16;
+        let mut index = 1usize;
+        for position in 0..count {
+            let bit = wide.decode(self.data, &mut contexts[greater_one_base + index]);
+            if bit != 0 {
+                greater_one |= 1 << position;
+                let mut common = contexts[greater_one_base];
+                for remaining in position + 1..count {
+                    let bit = wide.decode(self.data, &mut common);
+                    greater_one |= u16::from(bit) << remaining;
+                }
+                contexts[greater_one_base] = common;
+                break;
+            }
+            index = (index + 1).min(3);
+        }
+        let greater_two =
+            greater_one != 0 && wide.decode(self.data, &mut contexts[greater_two_index]) != 0;
+        // First-to-last span is 15 minus unused bits at both ends.
+        let hidden =
+            sign_hiding_allowed && significant.leading_zeros() + significant.trailing_zeros() < 12;
+        let signs = wide.decode_bypass_bits(self.data, significant_count - u8::from(hidden))
+            << u32::from(hidden);
+        self.finish_wide(wide);
+        Some((significant, greater_one, greater_two, signs))
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline(always)]
+    fn begin_wide(&self) -> Option<WideContextState> {
         // Shift future bits into otherwise unused low positions. In the
         // regular register these positions are zero until the next byte is
         // logically consumed, and the decision boundary is aligned to 128.
@@ -524,39 +704,27 @@ impl<'a> CabacDecoder<'a> {
         }
         let mut input = self.byte_pos;
         let prefix: [u8; 2] = self.data.get(input..input + 2)?.try_into().ok()?;
-        let mut value = (self.value << 16) | (u32::from(u16::from_be_bytes(prefix)) << (8 + bits));
+        let value = (self.value << 16) | (u32::from(u16::from_be_bytes(prefix)) << (8 + bits));
         input += 2;
-        let mut range = self.range;
-        let mut bits_until_load = bits - 16;
-        let mut mask = 0u16;
-        for &index in indices.iter().rev() {
-            let context = &mut contexts[usize::from(index)];
-            let packed = context.0;
-            let q_range_idx = (range >> 6) & 3;
-            let combined = BIN_TABLE[((usize::from(packed) & 127) << 2) | q_range_idx as usize];
-            let lps = combined & 255;
-            let mps = range - lps;
-            let boundary = mps << 23;
-            let is_lps = value >= boundary;
-            range = select_bin(is_lps, lps, mps);
-            value = select_bin(is_lps, value.wrapping_sub(boundary), value);
-            context.0 = select_bin(is_lps, combined >> 24, combined >> 16) as u8;
-            let shift = select_bin(is_lps, (combined >> 8) & 255, u32::from(mps < 256));
-            range <<= shift;
-            value <<= shift;
-            bits_until_load += shift as i32;
-            if bits_until_load >= 0 {
-                let next = if let Some(pair) = self.data.get(input..input + 2) {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from(self.data.get(input).copied().unwrap_or(0)) << 8
-                };
-                value |= u32::from(next) << (8 + bits_until_load);
-                input += 2;
-                bits_until_load -= 16;
-            }
-            mask = (mask << 1) | u16::from((packed & 1) ^ u8::from(is_lps));
-        }
+        let range = self.range;
+        let bits_until_load = bits - 16;
+        Some(WideContextState {
+            value,
+            range,
+            input,
+            bits_until_load,
+        })
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline(always)]
+    fn finish_wide(&mut self, wide: WideContextState) {
+        let WideContextState {
+            value,
+            range,
+            input,
+            bits_until_load,
+        } = wide;
         // The wide countdown has accounted for each two-byte refill. Add
         // those bytes back to recover the logical count at the group end.
         let logical_bits = bits_until_load + 8 * (input - self.byte_pos) as i32;
@@ -570,7 +738,6 @@ impl<'a> CabacDecoder<'a> {
         self.value = (value >> 16) & (u32::MAX << (8 + bits_needed));
         self.range = range;
         self.bits_needed = bits_needed;
-        Some(mask)
     }
 
     #[inline(never)]
@@ -1260,7 +1427,7 @@ mod context_mask_tests {
                             | u16::from(narrow.decode_bin(&mut b[usize::from(index)]).unwrap());
                     }
                     assert_eq!(
-                        wide.decode_context_mask_wide(&mut a, &indices),
+                        wide.decode_context_mask_wide::<false>(&mut a, &indices, indices.len()),
                         Some(expected)
                     );
                     assert_eq!(wide.get_state_extended(), narrow.get_state_extended());
@@ -1270,6 +1437,157 @@ mod context_mask_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn greater_one_batch_preserves_adaptive_context_and_refills() {
+        for bits in -8..=-1 {
+            for seed in 0..128u32 {
+                let bytes: [u8; 12] = core::array::from_fn(|index| {
+                    (seed.wrapping_mul(0x9e37_79b9).rotate_left(index as u32 * 2) >> 24) as u8
+                });
+                for len in 4..=bytes.len() {
+                    let data = &bytes[..len];
+                    let mut grouped = CabacDecoder::new(data).unwrap();
+                    let mut single = CabacDecoder::new(data).unwrap();
+                    let range = 256 + (seed * 73) % 255;
+                    let value = (seed * 503 % (range << 7)) & (u32::MAX << (8 + bits));
+                    grouped.range = range;
+                    single.range = range;
+                    grouped.value = value;
+                    single.value = value;
+                    grouped.bits_needed = bits;
+                    single.bits_needed = bits;
+                    let mut grouped_contexts: [ContextModel; 4] = core::array::from_fn(|i| {
+                        ContextModel(((i as u32 * 25 + seed) % 128) as u8)
+                    });
+                    let mut single_contexts = grouped_contexts;
+                    let count = 1 + seed as usize % 8;
+                    let mut expected = 0u16;
+                    let mut index = 1usize;
+                    for _ in 0..count {
+                        let bit = single.decode_bin(&mut single_contexts[index]).unwrap();
+                        expected = (expected << 1) | u16::from(bit);
+                        if bit != 0 {
+                            index = 0;
+                        } else if index != 0 {
+                            index = (index + 1).min(3);
+                        }
+                    }
+                    assert_eq!(
+                        grouped.try_decode_greater_one_flags(&mut grouped_contexts, count),
+                        Some(expected)
+                    );
+                    assert_eq!(grouped.get_state_extended(), single.get_state_extended());
+                    assert_eq!(grouped.byte_pos, single.byte_pos);
+                    assert_eq!(grouped.overread_bytes, single.overread_bytes);
+                    assert_eq!(
+                        grouped_contexts.map(|model| model.0),
+                        single_contexts.map(|model| model.0)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_residual_flags_match_narrow_intervals() {
+        let significance = [8, 7, 6, 5, 4, 5, 8, 7, 8, 4, 6, 7, 8, 9, 4, 9];
+        for bits in -8..=-1 {
+            for seed in 0..256u32 {
+                let bytes: [u8; 12] = core::array::from_fn(|i| {
+                    (seed.wrapping_mul(0x9e37_79b9).rotate_left(i as u32 * 2) >> 24) as u8
+                });
+                let len = 4 + seed as usize % 9;
+                let mut grouped = CabacDecoder::new(&bytes[..len]).unwrap();
+                let mut narrow = CabacDecoder::new(&bytes[..len]).unwrap();
+                let range = 256 + (seed * 73) % 255;
+                let raw = if seed & 2 == 0 {
+                    (range << 7) - 1 - seed
+                } else {
+                    seed * 503 % (range << 7)
+                };
+                let value = raw & (u32::MAX << (8 + bits));
+                grouped.range = range;
+                narrow.range = range;
+                grouped.value = value;
+                narrow.value = value;
+                grouped.bits_needed = bits;
+                narrow.bits_needed = bits;
+                let mut a: [ContextModel; 10] = core::array::from_fn(|index| {
+                    ContextModel(((seed + index as u32 * 29) % 128) as u8)
+                });
+                let mut b = a;
+                let known_last = seed & 1 != 0;
+                let infer_dc = !known_last && seed & 4 != 0;
+                let end = 4 + seed as usize % (13 - usize::from(known_last));
+                let indices = &significance[..end];
+                let mut mask = u16::from(known_last);
+                for &index in indices[1..].iter().rev() {
+                    let bit = narrow.decode_bin(&mut b[usize::from(index)]).unwrap();
+                    mask = (mask << 1) | u16::from(bit);
+                }
+                let dc = if infer_dc && mask == 0 {
+                    1
+                } else {
+                    narrow.decode_bin(&mut b[usize::from(indices[0])]).unwrap()
+                };
+                mask = (mask << 1) | u16::from(dc);
+                let mut one = 0u16;
+                let mut context = 1usize;
+                for position in 0..mask.count_ones().min(8) {
+                    let bit = narrow.decode_bin(&mut b[context]).unwrap();
+                    one |= u16::from(bit) << position;
+                    if bit != 0 {
+                        context = 0;
+                    } else if context != 0 {
+                        context = (context + 1).min(3);
+                    }
+                }
+                let two = one != 0 && narrow.decode_bin(&mut b[9]).unwrap() != 0;
+                let allow_hiding = seed & 8 != 0;
+                let hidden = mask != 0
+                    && allow_hiding
+                    && (15 - mask.leading_zeros() - mask.trailing_zeros()) > 3;
+                let mut signs = 0;
+                for _ in 0..mask.count_ones() - u32::from(hidden) {
+                    signs = (signs << 1) | u32::from(narrow.decode_bypass().unwrap());
+                }
+                signs <<= u32::from(hidden);
+                assert_eq!(
+                    grouped.try_decode_residual_flags(
+                        &mut a,
+                        indices,
+                        known_last,
+                        infer_dc,
+                        0,
+                        9,
+                        allow_hiding
+                    ),
+                    Some((mask, one, two, signs))
+                );
+                assert_eq!(grouped.get_state_extended(), narrow.get_state_extended());
+                assert_eq!(grouped.byte_pos, narrow.byte_pos);
+                assert_eq!(grouped.overread_bytes, narrow.overread_bytes);
+                assert_eq!(a.map(|context| context.0), b.map(|context| context.0));
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_bypass_bins_correct_a_rounded_up_quotient() {
+        let range = 257;
+        let next_boundary = 65_525;
+        let numerator = next_boundary * range - 1;
+        let mut wide = WideContextState {
+            value: numerator << 7,
+            range,
+            input: 0,
+            bits_until_load: -17,
+        };
+        assert_eq!(wide.decode_bypass_bits(&[], 16), next_boundary - 1);
+        assert_eq!(wide.value, (range - 1) << 23);
+        assert_eq!(wide.bits_until_load, -1);
     }
 
     #[test]

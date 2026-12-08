@@ -91,6 +91,15 @@ fn supports_native_backend(backend: Option<&Backend>) -> bool {
     }
 }
 
+pub(super) fn supports_serial_native_rotation(
+    orientation: Orientation,
+    backend: Option<&Backend>,
+) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270)
+        && supports_native_backend(backend)
+}
+
 pub(super) fn orientation(transforms: &[Transform], apply: bool) -> Option<Orientation> {
     match transforms {
         [] => Some(Orientation::Identity),
@@ -338,7 +347,13 @@ impl Grid {
         let workers = grid_tile_workers((self.tile_width, self.tile_height), scratch, max_threads)
             .min(tiles.len());
         let use_native = supports_native_backend(backends.first());
-        if workers == 0 || workers == 1 && (use_native || !supports_serial_grid(self.orientation)) {
+        let serial_native =
+            workers == 1 && supports_serial_native_rotation(self.orientation, backends.first());
+        if workers == 0
+            || workers == 1
+                && !serial_native
+                && (use_native || !supports_serial_grid(self.orientation))
+        {
             return Ok(None);
         }
         #[cfg(all(target_arch = "aarch64", target_os = "android"))]
@@ -377,9 +392,10 @@ impl Grid {
                 self.tile_height,
                 PixelLayout::Rgba8,
             );
-            // Account for the tile under conversion, the queued tile, and a
-            // completed tile whose planes are available for readback.
-            let available = scratch.saturating_sub(tile.saturating_mul(3));
+            // Serial conversion holds a single tile. The channel path can
+            // also hold a queued tile and a tile completing readback.
+            let reserved_tiles = if serial_native { 1 } else { 3 };
+            let available = scratch.saturating_sub(tile.saturating_mul(reserved_tiles));
             if available < tile {
                 return Ok(None);
             }
@@ -719,28 +735,110 @@ impl Grid {
                 };
                 Some(([first, second, third], if third.is_empty() { 2 } else { 3 }))
             });
-            #[cfg(not(all(
-                target_os = "android",
-                target_arch = "x86_64",
-                feature = "backend-mediacodec"
+            #[cfg(all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "backend-videotoolbox"
+            ))]
+            // Each partition owns a decoder and places its completed tiles
+            // directly in the shared output. Leave small grids on one session.
+            let partitions = (workers >= 2
+                && tiles.len() >= 8
+                && native_scratch
+                    >= crate::DecoderConfig::estimate_memory(
+                        self.tile_width,
+                        self.tile_height,
+                        PixelLayout::Rgba8,
+                    )
+                    .saturating_mul(2))
+            .then(|| {
+                let split = tiles.len() / 2;
+                let (first, second) = tiles.split_at(split);
+                ([first, second, &[]], 2)
+            });
+            #[cfg(not(any(
+                all(
+                    target_os = "android",
+                    target_arch = "x86_64",
+                    feature = "backend-mediacodec"
+                ),
+                all(
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    feature = "backend-videotoolbox"
+                )
             )))]
             let partitions = None::<()>;
 
             Some(match partitions {
-                #[cfg(all(
-                    target_os = "android",
-                    target_arch = "x86_64",
-                    feature = "backend-mediacodec"
+                #[cfg(any(
+                    all(
+                        target_os = "android",
+                        target_arch = "x86_64",
+                        feature = "backend-mediacodec"
+                    ),
+                    all(
+                        target_os = "macos",
+                        target_arch = "aarch64",
+                        feature = "backend-videotoolbox"
+                    )
                 ))]
-                Some((partitions, count)) => Self::decode_native_partitions(
-                    config,
-                    &partitions[..count],
-                    (self.tile_width, self.tile_height),
-                    backends,
-                    native_scratch,
-                    stop,
-                    place,
-                )?,
+                Some((partitions, count)) => {
+                    let decoded = Self::decode_native_partitions(
+                        config,
+                        &partitions[..count],
+                        (self.tile_width, self.tile_height),
+                        backends,
+                        native_scratch,
+                        stop,
+                        place,
+                    );
+                    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                        && decoded.as_ref().is_err_and(|err| {
+                            matches!(err.error(), HeicError::AllBackendsFailed { .. })
+                        })
+                    {
+                        // Session limits can allow one decoder while rejecting
+                        // concurrent decoders. The joined partitions have
+                        // released their sessions. Retry using one decoder.
+                        crate::error::check_stop(stop)?;
+                        self.decode_native_tiles(
+                            config,
+                            tiles,
+                            backends,
+                            native_scratch,
+                            stop,
+                            place,
+                        )?
+                    } else {
+                        decoded?
+                    }
+                }
+                _ if serial_native => {
+                    let mut decoder = crate::backend::TileDecoder::new(backends, tiles.len() > 1);
+                    let mut tile_scratch = Vec::new();
+                    let mut complete = true;
+                    let decoded = decoder.for_each_tile(
+                        config,
+                        tiles,
+                        (self.tile_width, self.tile_height),
+                        native_scratch,
+                        stop,
+                        |index, tile| {
+                            complete = place(index, &tile, &mut tile_scratch)?;
+                            if !complete {
+                                return Err(at!(HeicError::InvalidData(
+                                    "Packed tile geometry rejected"
+                                )));
+                            }
+                            Ok(())
+                        },
+                    );
+                    if complete {
+                        decoded?;
+                    }
+                    complete
+                }
                 _ => {
                     self.decode_native_tiles(config, tiles, backends, native_scratch, stop, place)?
                 }
@@ -861,10 +959,17 @@ impl Grid {
         })
     }
 
-    #[cfg(all(
-        target_os = "android",
-        target_arch = "x86_64",
-        feature = "backend-mediacodec"
+    #[cfg(any(
+        all(
+            target_os = "android",
+            target_arch = "x86_64",
+            feature = "backend-mediacodec"
+        ),
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "backend-videotoolbox"
+        )
     ))]
     fn decode_native_partitions(
         config: &HevcDecoderConfig,
@@ -898,9 +1003,12 @@ impl Grid {
         };
         let failure = Mutex::new(None);
         let decode_partition = |offset, tiles: &[Cow<'_, [u8]>]| {
+            let decoder = crate::backend::TileDecoder::new(backends, true);
+            #[cfg(target_os = "android")]
             let (recycle, recycled) = std::sync::mpsc::sync_channel(1);
-            let mut decoder =
-                crate::backend::TileDecoder::new(backends, true).with_recycled_frames(recycled);
+            #[cfg(target_os = "android")]
+            let decoder = decoder.with_recycled_frames(recycled);
+            let mut decoder = decoder;
             let mut tile_scratch = Vec::new();
             let mut complete = true;
             let result = decoder.for_each_tile(
@@ -914,6 +1022,7 @@ impl Grid {
                     if !complete {
                         return Err(at!(HeicError::InvalidData("Packed tile geometry rejected")));
                     }
+                    #[cfg(target_os = "android")]
                     let _ = recycle.try_send(tile);
                     Ok(())
                 },
@@ -1493,6 +1602,85 @@ fn wasm_packed_rotation_matches_frame_over_multiple_strips() {
 #[test]
 fn videotoolbox_primary_rgba_request_uses_packed_grid() {
     assert_packed_grid_matches_frame(Backend::VideoToolbox);
+}
+
+#[cfg(all(
+    test,
+    target_os = "macos",
+    target_arch = "aarch64",
+    feature = "backend-videotoolbox"
+))]
+#[test]
+fn videotoolbox_partitions_preserve_tile_indices_and_samples() {
+    use core::sync::atomic::{AtomicU16, Ordering};
+    use enough::Unstoppable;
+
+    let data = include_bytes!("../../testdata/apple-hdr/hdr-sample.heic");
+    let container = crate::heif::parse(data, &Unstoppable).unwrap();
+    let primary = container.primary_item().unwrap();
+    let references = container.get_item_references(primary.id, crate::heif::FourCC::DIMG);
+    let first_tile = container.get_item(references[0]).unwrap();
+    let decoder_config = first_tile.hevc_config.as_ref().unwrap();
+    let (width, height) = first_tile.dimensions.unwrap();
+    let tiles: Vec<_> = references
+        .iter()
+        .cycle()
+        .take(8)
+        .map(|&id| container.get_item_data(id).unwrap())
+        .collect();
+    let order = [Backend::VideoToolbox];
+    let backends = crate::backend::BackendSet::new(&order);
+    let mut decoder = crate::backend::TileDecoder::new(backends, true);
+    let mut expected = Vec::new();
+    decoder
+        .for_each_tile(
+            decoder_config,
+            &tiles,
+            (width, height),
+            u64::MAX,
+            &Unstoppable,
+            |_, tile| {
+                expected.push(tile);
+                Ok(())
+            },
+        )
+        .unwrap();
+    drop(decoder);
+    let (first, second) = tiles.split_at(4);
+    let seen = AtomicU16::new(0);
+    assert!(
+        Grid::decode_native_partitions(
+            decoder_config,
+            &[first, second],
+            (width, height),
+            backends,
+            u64::MAX,
+            &Unstoppable,
+            |index, tile, _| {
+                let bit = 1 << index;
+                assert_eq!(seen.fetch_or(bit, Ordering::Relaxed) & bit, 0);
+                let reference = &expected[index];
+                assert_eq!(tile.y_plane, reference.y_plane);
+                assert_eq!(tile.cb_plane, reference.cb_plane);
+                assert_eq!(tile.cr_plane, reference.cr_plane);
+                Ok(true)
+            },
+        )
+        .unwrap()
+    );
+    assert_eq!(seen.into_inner(), 0xff);
+    assert!(
+        !Grid::decode_native_partitions(
+            decoder_config,
+            &[first, second],
+            (width, height),
+            backends,
+            u64::MAX,
+            &Unstoppable,
+            |index, _, _| Ok(index != 0),
+        )
+        .unwrap()
+    );
 }
 
 #[cfg(all(

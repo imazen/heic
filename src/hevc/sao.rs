@@ -487,7 +487,8 @@ fn apply_sao_edge(
     }
 }
 
-#[magetypes(v3, neon, wasm128, scalar)]
+#[cfg_attr(target_endian = "little", magetypes(v3, wasm128, scalar))]
+#[cfg_attr(target_endian = "big", magetypes(v3, neon, wasm128, scalar))]
 #[allow(clippy::too_many_arguments)]
 fn sao_edge_interior(
     token: Token,
@@ -580,6 +581,96 @@ fn sao_edge_scalar_row(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[attune(wrap)]
+#[allow(clippy::too_many_arguments)]
+fn sao_edge_interior_neon(
+    token: NeonToken,
+    src: &[u16],
+    dst: &mut [u16],
+    stride: usize,
+    rows: core::ops::Range<usize>,
+    x_start: usize,
+    width: usize,
+    neighbors: [isize; 2],
+    offset_table: &[i32; 5],
+    max_sample: u16,
+) {
+    use core::arch::aarch64::*;
+
+    let [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)] = offset_table.map(i16::try_from) else {
+        return sao_edge_interior_scalar(
+            ScalarToken::summon().unwrap(),
+            src,
+            dst,
+            stride,
+            rows,
+            x_start,
+            width,
+            neighbors,
+            offset_table,
+            max_sample,
+        );
+    };
+    let offsets = vreinterpretq_u8_u16(
+        U16x8::from_array_t(
+            token,
+            [a as u16, b as u16, c as u16, d as u16, e as u16, 0, 0, 0],
+        )
+        .raw(),
+    );
+    let bias = vdupq_n_u16(0x8000);
+    let max = vdupq_n_u16(max_sample);
+    let zero = vdupq_n_u16(0);
+    let middle = vdupq_n_u16(2);
+    let byte_pair = vdupq_n_u16(0x0202);
+    let high_byte = vdupq_n_u16(0x0100);
+    let vector_width = width / 8 * 8;
+    for y in rows {
+        let start = y * stride + x_start;
+        let n0 = start.wrapping_add_signed(neighbors[0]);
+        let n1 = start.wrapping_add_signed(neighbors[1]);
+        let samples = &src[start..start + width];
+        let before = &src[n0..n0 + width];
+        let after = &src[n1..n1 + width];
+        let dest = &mut dst[start..start + width];
+        for (((s, l), r), d) in samples
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(before.as_chunks::<8>().0)
+            .zip(after.as_chunks::<8>().0)
+            .zip(dest.as_chunks_mut::<8>().0)
+        {
+            let sample = U16x8::load_t(token, s).raw();
+            let left = U16x8::load_t(token, l).raw();
+            let right = U16x8::load_t(token, r).raw();
+            // A true comparison is all ones, which gives a signed -1.
+            let left_sign = vsubq_u16(vcltq_u16(sample, left), vcgtq_u16(sample, left));
+            let right_sign = vsubq_u16(vcltq_u16(sample, right), vcgtq_u16(sample, right));
+            let edge = vaddq_u16(vaddq_u16(left_sign, right_sign), middle);
+            // Each category selects two adjacent bytes from the offset table.
+            let indices = vaddq_u16(vmulq_u16(edge, byte_pair), high_byte);
+            let adjustment =
+                vreinterpretq_u16_u8(vqtbl1q_u8(offsets, vreinterpretq_u8_u16(indices)));
+            // Bias the unsigned sample for signed saturating addition.
+            let biased = vreinterpretq_s16_u16(veorq_u16(sample, bias));
+            let sum = vreinterpretq_u16_s16(vqaddq_s16(biased, vreinterpretq_s16_u16(adjustment)));
+            let filtered = vminq_u16(veorq_u16(sum, bias), max);
+            let result = vbslq_u16(vceqq_u16(adjustment, zero), sample, filtered);
+            U16x8::from_raw_t(token, result).store(d);
+        }
+        sao_edge_scalar_row(
+            &samples[vector_width..],
+            &before[vector_width..],
+            &after[vector_width..],
+            &mut dest[vector_width..],
+            offset_table,
+            max_sample,
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[arcane(import_intrinsics)]
 #[allow(clippy::too_many_arguments)]
@@ -669,12 +760,22 @@ fn sao_edge_interior_v2(
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     #[test]
-    fn sao_edge_v2_matches_scalar_with_tail_and_extreme_offsets() {
+    fn sao_edge_simd_matches_scalar_with_tail_and_extreme_offsets() {
+        #[cfg(target_arch = "x86_64")]
         let Some(token) = X64V2Token::summon() else {
             return;
         };
+        #[cfg(target_arch = "x86_64")]
+        let vector_filter = sao_edge_interior_v2;
+        #[cfg(target_arch = "aarch64")]
+        let token = NeonToken::summon().expect("aarch64 NEON");
+        #[cfg(target_arch = "aarch64")]
+        let vector_filter = sao_edge_interior_neon;
         let stride = 48;
         for max in [255, 1023, 4095, u16::MAX] {
             let src: Vec<u16> = (0..stride * 6)
@@ -684,11 +785,17 @@ mod tests {
                     4 => 1,
                     5 => max - 1,
                     6 => max / 2,
+                    7 => u16::MAX,
                     _ => (i as u16).wrapping_mul(7927) & max,
                 })
                 .collect();
             for neighbors in [[-1, 1], [-48, 48], [-49, 49], [-47, 47]] {
-                for offsets in [[7, 2, 0, -3, -13], [-32768, 32767, 0, 32768, -32767]] {
+                for offsets in [
+                    [7, 2, 0, -3, -13],
+                    [0, 2, 0, -3, 0],
+                    [-32768, 32767, 0, 0, -32767],
+                    [-32768, 32767, 0, 32768, -32767],
+                ] {
                     let mut expected = src.clone();
                     let mut actual = src.clone();
                     sao_edge_interior_scalar(
@@ -703,7 +810,7 @@ mod tests {
                         &offsets,
                         max,
                     );
-                    sao_edge_interior_v2(
+                    vector_filter(
                         token,
                         &src,
                         &mut actual,

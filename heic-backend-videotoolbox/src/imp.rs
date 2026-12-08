@@ -13,19 +13,12 @@
 //!    with the same format reuse the session on `Inner`. On Apple Silicon
 //!    macOS, a small pool can also reuse drained still-image sessions across
 //!    requests.
-//! 2. `VTDecompressionSessionCreate` with a synchronous output callback
-//!    that captures the produced `CVPixelBuffer` into a thread-local
-//!    slot (we drive decode synchronously per the
-//!    `VTDecompressionSession::create` contract — passing
-//!    `kVTDecodeFrame_EnableAsynchronousDecompression = 0` makes the
-//!    callback fire before `DecodeFrame` returns).
-//! 3. Wrap `image_data` (already hvcC length-prefixed slice NALs) in a
-//!    `CMBlockBuffer` via `CMBlockBufferCreateWithMemoryBlock`, then a
-//!    `CMSampleBuffer` via `CMSampleBufferCreate`.
-//! 4. `VTDecompressionSessionDecodeFrame` → callback fires →
-//!    `VTDecompressionSessionWaitForAsynchronousFrames` as a defensive
-//!    fence per the validation pass (some sessions queue work even in
-//!    sync mode).
+//! 2. Create a VTDecompressionSession with an output callback that
+//!    receives the per-frame capture state through its source refcon.
+//! 3. Wrap the hvcC length-prefixed input in a CMBlockBuffer and
+//!    a CMSampleBuffer.
+//! 4. Submit a synchronous decode. The return orders the callback's
+//!    writes. Drain any work reported as asynchronous before readback.
 //! 5. Lock the captured `CVPixelBuffer`, copy NV12 / P010 planes into
 //!    `Vec<u16>` planes, build the [`DecodedFrame`].
 
@@ -76,28 +69,9 @@ use objc2_video_toolbox::{
 /// thread than the one calling `decode_frame` — the earlier
 /// thread-local approach lost the captured pixel buffer in that case.
 ///
-/// # Memory ordering
-///
-/// The callback may fire on a VT worker thread, so the caller's
-/// read of `frame_output.pixel_buf` after `decode_frame` returns
-/// is — in theory — racing with the callback's write. Apple's VT
-/// documentation establishes the happens-before relationship for
-/// us:
-///
-/// 1. With `VTDecodeFrameFlags::empty()` (no
-///    `kVTDecodeFrame_EnableAsynchronousDecompression`),
-///    `VTDecompressionSessionDecodeFrame` *blocks the caller until
-///    the callback returns* per the docs — the function's return
-///    is the synchronization edge.
-/// 2. `VTDecompressionSessionWaitForAsynchronousFrames` is a hard
-///    fence even for sessions that schedule async work; it doesn't
-///    return until every queued callback has completed.
-///
-/// Together those two guarantees give us a sync edge ordering the
-/// callback's writes vs. the caller's reads — same semantics as
-/// `pthread_barrier_wait` for a 2-thread barrier. We therefore use
-/// plain (non-atomic) loads on the caller side; any acquire fence
-/// the platform requires is already issued by VT's blocking call.
+/// With asynchronous and temporal decode disabled, VideoToolbox
+/// completes the callback before returning from decode_frame. The
+/// caller drains any reported asynchronous work before reading this state.
 struct FrameOutput {
     status: i32,
     pixel_buf: Option<CFRetained<CVPixelBuffer>>,
@@ -243,11 +217,11 @@ impl Inner {
                 <= MAX_IDLE_CODED_PIXELS
             && is_independent_still(image_data, config.length_size);
         let mut reused = false;
-        if self
+        let matching_session = self
             .cached
             .as_ref()
-            .is_none_or(|cached| !cached.matches(config, pixel_format))
-        {
+            .is_some_and(|cached| cached.matches(config, pixel_format));
+        if !matching_session {
             let previous = self.cached.take();
             if poolable {
                 let mut idle = IDLE_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -266,7 +240,10 @@ impl Inner {
         }
         let cached = self.cached.as_mut().expect("cached set above");
         cached.poolable &= poolable;
-        let mut result = decode_one_frame(cached, config, image_data);
+        // A continuing still-image session has already completed its
+        // first submission. Use the synchronous return for later tiles.
+        let continuing_still_session = matching_session && cached.poolable;
+        let mut result = decode_one_frame(cached, config, image_data, continuing_still_session);
         if reused && result.is_err() {
             // Drop the failed session before asking VideoToolbox for a new one.
             self.cached = None;
@@ -275,7 +252,7 @@ impl Inner {
             }
             let mut fresh = build_cached(config, pixel_format)?;
             fresh.poolable = poolable;
-            result = decode_one_frame(&fresh, config, image_data);
+            result = decode_one_frame(&fresh, config, image_data, false);
             self.cached = Some(fresh);
         }
         if result.is_err() {
@@ -562,6 +539,7 @@ fn decode_one_frame(
     cached: &Cached,
     config: &HvccParams<'_>,
     image_data: &[u8],
+    continuing_still_session: bool,
 ) -> Result<DecodedFrame, BackendError> {
     // Build a CMBlockBuffer wrapping the slice NAL bytes. VT will keep
     // a reference to this buffer for the duration of the decode; we keep
@@ -579,11 +557,8 @@ fn decode_one_frame(
         pixel_buf: None,
     };
 
-    // Decode synchronously. Passing 0 for flags (no
-    // EnableAsynchronousDecompression) makes VT call the callback before
-    // returning per the documented contract; the
-    // WaitForAsynchronousFrames below is a defensive fence for the rare
-    // session that queues anyway.
+    // The empty flags request synchronous decode and disable temporal
+    // processing, so VideoToolbox completes the callback before returning.
     let mut info_flags = VTDecodeInfoFlags::empty();
     // SAFETY: session and sample_buffer are valid CFRetained handles;
     // source_frame_refcon points at `frame_output` which lives through
@@ -603,14 +578,21 @@ fn decode_one_frame(
         )));
     }
 
-    // Fence on any queued async work.
-    // SAFETY: standard VT API; session is alive.
-    let wait_status =
-        unsafe { VTDecompressionSession::wait_for_asynchronous_frames(&cached.session) };
-    if wait_status != 0 {
-        return Err(BackendError::Decode(format!(
-            "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {wait_status}"
-        )));
+    // With asynchronous and temporal flags clear, VideoToolbox completes
+    // the callback before decode_frame returns. Honor any asynchronous
+    // work reported by the session before reading the refcon.
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || !continuing_still_session
+        || info_flags.contains(VTDecodeInfoFlags::Asynchronous)
+    {
+        // SAFETY: the session and its per-frame refcon are still live.
+        let status =
+            unsafe { VTDecompressionSession::wait_for_asynchronous_frames(&cached.session) };
+        if status != 0 {
+            return Err(BackendError::Decode(format!(
+                "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {status}"
+            )));
+        }
     }
 
     if frame_output.status != 0 {
