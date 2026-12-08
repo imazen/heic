@@ -1376,9 +1376,7 @@ fn decode_grid(
     )
     .map_err(crate::error::at_core)?;
 
-    // Streaming decode: decode tiles and blit immediately, dropping each tile
-    // (or row of tiles) before decoding the next. This keeps peak memory at
-    // output + 1 tile (sequential) or output + 1 row of tiles (parallel).
+    // Keep the assembled frame and a bounded batch of decoded tiles live.
     check_stop(stop)?;
     let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
         .iter()
@@ -1411,22 +1409,43 @@ fn decode_grid(
     if let Some(tile_config) = first_tile.hevc_config.as_ref() {
         let mut decoder =
             crate::backend::TileDecoder::new(budget.backends, tile_data_list.len() > 1);
-        #[cfg(feature = "parallel")]
-        if decoder.uses_rust() {
-            for (tile_idx, frame) in
-                decode_tiles_parallel(&tile_data_list, tile_config, max_threads, stop)?
-                    .into_iter()
-                    .enumerate()
-            {
-                blit(tile_idx, frame)?;
-            }
-            return Ok(output);
-        }
-
         let scratch_budget = limits
             .max_memory_bytes
             .unwrap_or(u64::MAX)
             .saturating_sub(resident_bytes);
+        #[cfg(feature = "parallel")]
+        if decoder.uses_rust() {
+            let tile_memory =
+                DecoderConfig::estimate_memory(tile_width, tile_height, PixelLayout::Rgba8);
+            let requested_threads = max_threads.filter(|&threads| threads != 0);
+            let mut decode_batches = || -> Result<()> {
+                let workers = requested_threads.unwrap_or_else(rayon::current_num_threads);
+                let batch_size = usize::try_from(scratch_budget / tile_memory.max(1))
+                    .unwrap_or(usize::MAX)
+                    .clamp(1, workers);
+                let serial = (batch_size == 1).then_some(1);
+                for (batch_index, batch) in tile_data_list.chunks(batch_size).enumerate() {
+                    for (offset, frame) in decode_tiles_parallel(batch, tile_config, serial, stop)?
+                        .into_iter()
+                        .enumerate()
+                    {
+                        blit(batch_index * batch_size + offset, frame)?;
+                    }
+                }
+                Ok(())
+            };
+            if let Some(threads) = requested_threads.filter(|&threads| threads > 1) {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|_| at!(HeicError::InvalidData("failed to create thread pool")))?;
+                pool.install(decode_batches)?;
+            } else {
+                decode_batches()?;
+            }
+            return Ok(output);
+        }
+
         decoder.for_each_tile(
             tile_config,
             &tile_data_list,
