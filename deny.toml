@@ -25,15 +25,6 @@ targets = [
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "deny"
-ignore = [
-    # paste 1.0.15 is unmaintained-but-stable; only used as a
-    # proc-macro helper transitively via rav1e + rav1d-safe. No
-    # safe upgrade path until upstream migrates to `pastey`. We
-    # ship a deny-allow because the crate has no known security
-    # vulnerabilities — RUSTSEC-2024-0436 is a maintenance flag,
-    # not a CVE.
-    "RUSTSEC-2024-0436",
-]
 
 [licenses]
 # Allowlist of permissive + business-safe licenses for transitive
@@ -104,4 +95,5 @@ allow-git = [
     "https://github.com/imazen/ultrahdr",
     "https://github.com/imazen/zensimx",
     "https://github.com/imazen/zenanalyze",
+    "https://github.com/imazen/rav1d-safe",
 ]

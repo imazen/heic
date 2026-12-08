@@ -208,7 +208,7 @@ mod codec;
 mod inventory;
 
 #[cfg(feature = "image")]
-mod image;
+mod image_adapter;
 
 #[cfg(feature = "zencodec")]
 pub use codec::{
@@ -217,7 +217,7 @@ pub use codec::{
 };
 
 #[cfg(feature = "image")]
-pub use image::register_decoding_hook;
+pub use image_adapter::register_decoding_hook;
 
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;

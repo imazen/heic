@@ -6,6 +6,14 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Validate HEIF box boundaries, item extents, and property indexes. Preserve
+  color and alpha metadata through identity-derived items and shared decode
+  paths.
+- Reconstruct legacy Apple HDR gain maps with the Apple gain curve. Gain
+  maps with ISO rendering parameters continue to use those parameters.
+- Read VideoToolbox Main10 output at its native depth and range. Unsupported
+  depths can fall through to another enabled backend.
+
 - Enable `std` by default so standard builds detect SIMD features at runtime.
   Select an HEVC backend explicitly. For `no_std + alloc`, disable default
   features and select `backend-rust`.
@@ -119,6 +127,14 @@ All notable changes to the `heic` crate are documented in this file. Format foll
   collected only for inspection, and inventory-only helpers are feature-gated.
 
 ### QUEUED BREAKING CHANGES
+
+- Set the zencodec adapter's orientation with
+  `HeicDecoderConfig::with_orientation(...)`. The `orientation` field is
+  private.
+
+- The `std`-gated diagnostic functions `cabac_bin_trace` and
+  `enable_deblock_trace` remain callable for existing tools. They are
+  hidden from the documented API.
 
 - `HdrGainMap::data` uses `width * height * channels` bytes. Legacy Apple
   maps still have one channel. ISO maps may carry three interleaved

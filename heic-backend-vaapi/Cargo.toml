@@ -9,6 +9,8 @@ description = "Linux VA-API (libva) HEVC decoder backend for the heic crate"
 keywords = ["heic", "heif", "hevc", "vaapi", "linux"]
 categories = ["multimedia::images"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 

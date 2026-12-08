@@ -210,7 +210,7 @@ pub struct HvccParams<'a> {
     ///
     /// Values follow ITU-T H.273 / CICP:
     /// - `full_range`: VUI `video_full_range_flag` (false = limited
-    ///   [16,235], true = full [0,255]).
+    ///   `[16,235]`, true = full `[0,255]`).
     /// - `matrix_coeffs`: 1=BT.709, 5/6=BT.601, 9=BT.2020, 2=unspecified.
     /// - `color_primaries`: 1=BT.709, 9=BT.2020, 12=Display P3, 2=unspecified.
     /// - `transfer_characteristics`: 1=BT.709, 13=sRGB, 16=PQ, 18=HLG.

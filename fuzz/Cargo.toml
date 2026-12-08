@@ -79,6 +79,7 @@ bench = false
 
 # Standalone roots must repeat the parent family pins.
 [patch.crates-io]
+rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
 # zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }

@@ -9,6 +9,8 @@ description = "Shared types and traits for the heic decoder backends (HevcBacken
 keywords = ["heic", "heif", "hevc", "image", "decoder"]
 categories = ["multimedia::images"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 std = ["archmage/std"]

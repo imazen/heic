@@ -135,8 +135,8 @@ with the issue resolved.
 
 ## First-time setup
 
-The crate dispatch infrastructure shipped in 0.2.0; six of the
-seven crates are publishing to crates.io for the first time with
-that release. The remaining crate (`heic`) was previously at 0.1.6
-and bumps to 0.2.0 with this same release to mark the breaking
-backend split.
+The last available `heic` release before the backend split is 0.1.6.
+Version 0.2.0 is yanked. The 0.2.1 workspace release introduces six
+crate names to crates.io. Allow for the new-crate rate limit when
+publishing the backends and verify each version is indexed before
+publishing the dependent crate.

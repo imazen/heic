@@ -11,9 +11,9 @@
   </picture>
 </a>
 
-HEIC/HEIF image decoder for Rust. Ships with a pure-Rust HEVC backend AND optional native backends for Windows (Media Foundation), Apple (VideoToolbox), Android (MediaCodec), and Linux (VA-API). The parent crate is `#![forbid(unsafe_code)]`; FFI lives in isolated subcrates.
+HEIC/HEIF image decoder for Rust with a portable Rust HEVC backend and optional native backends for Windows, Apple platforms, Android, and Linux. Select one or more backends at build time and set their preference order at runtime.
 
-- `#![forbid(unsafe_code)]` — zero unsafe blocks in the entire codebase
+- `#![forbid(unsafe_code)]` in `heic` and `heic-core`
 - `no_std + alloc` compatible (compiles for wasm32-unknown-unknown)
 - Multi-codec: HEVC (built-in), AV1 via [rav1d-safe] (`av1` feature), uncompressed HEIF via [zenflate] (`unci` feature)
 - AVX2/SSE4.1/NEON SIMD acceleration with automatic scalar fallback
@@ -25,7 +25,7 @@ HEIC/HEIF image decoder for Rust. Ships with a pure-Rust HEVC backend AND option
 
 ```toml
 [dependencies]
-heic = { version = "0.2.0", features = ["backend-rust"] }
+heic = { version = "0.2.1", features = ["backend-rust"] }
 ```
 
 ```rust
@@ -84,14 +84,14 @@ Decodes most HEIC files from iPhones and cameras. 118/162 HEIF test files decode
 For `no_std + alloc`, disable the default features and select the Rust backend.
 
 ```toml
-heic = { version = "0.2.0", default-features = false, features = ["backend-rust"] }
+heic = { version = "0.2.1", default-features = false, features = ["backend-rust"] }
 ```
 
 | Backend | Cargo feature | Targets | Status |
 |---|---|---|---|
 | Pure-Rust HEVC | `backend-rust` | all | Production. 118/162 HEIF corpus, 49/49 ITU-T conformance vectors. |
 | Media Foundation | `backend-mediafoundation` | Windows | Production. Runtime-CI verified on `windows-11-arm` with HEVC Video Extensions side-loaded. |
-| VideoToolbox | `backend-videotoolbox` | macOS, iOS, tvOS, visionOS | FFI complete; CI on `macos-latest` + `macos-15-intel`. |
+| VideoToolbox | `backend-videotoolbox` | macOS, iOS, tvOS, visionOS | Runtime tests on Apple Silicon macOS cover the bundled corpus and exact Main10 sample readback. |
 | MediaCodec | `backend-mediacodec` | Android | FFI complete; CI compile-only via Android NDK. |
 | VA-API | `backend-vaapi` | Linux | Runtime FFI implemented (libva HEVC decode). No GPU on hosted CI — compile-only there; validate on a Linux+GPU host via `vaapi-runtime.yml`. |
 | D3D11VA | `backend-d3d11va` | Windows | Runtime FFI implemented (DXVA HEVC decode). No HEVC-capable GPU on hosted Windows CI — compile-only there; validate on a Windows+GPU host. |
@@ -132,6 +132,9 @@ let output = DecoderConfig::new()
 | `parallel` | no | Parallel tile decoding via rayon. Implies `std`. |
 | `av1` | no | AV1 codec support via rav1d-safe. Implies `std`. |
 | `unci` | no | Uncompressed HEIF (ISO 23001-17) with deflate/zlib decompression via zenflate. |
+| `zencodec` | no | Shared decoder traits, streaming, and HDR gain-map rendering. Requires Rust 1.92. |
+| `inventory` | no | Structural image and metadata inventory. Implies `zencodec`. |
+| `image` | no | Adapter for `image::open` and `image::load_from_memory` hooks. |
 
 ## Usage
 
@@ -360,6 +363,18 @@ Designed for untrusted input. All decode paths enforce resource limits before al
 - **Fuzz targets** — 5 libfuzzer targets covering decode, decode-with-limits, probe, AV1 decode, and unci decode
 
 Use `DecoderConfig::estimate_memory(width, height, layout)` to check memory requirements before decoding. Pass `Limits` to reject files that exceed your resource budget. Pass an `enough::Stop` token for cooperative cancellation of long-running decodes.
+
+### Production Supply Chain
+
+The Rust decoder uses `heic-core` for shared frame and backend types,
+`archmage` and `magetypes` for SIMD, and `whereat`, `enough` and `how-far`
+for errors and cancellation. It also uses `bytemuck`, `memchr`, and
+`safe_unaligned_simd`. Default `fast-transpose` uses `zenpixels` and
+`zenpixels-convert`. Optional features add Rayon for parallel decoding,
+the `zencodec` and HDR metadata stack, `rav1d-safe` for AV1, `zenflate`
+for compressed uncompressed-image items. The optional `image` adapter uses
+the same native HEIC decoder to serve the `image` crate's decoding hooks.
+Native backends use platform bindings in separate crates.
 
 ## License & Support
 Dual-licensed: [AGPL-3.0](https://github.com/imazen/heic/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/heic/blob/main/LICENSE-COMMERCIAL).

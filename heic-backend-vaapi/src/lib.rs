@@ -6,7 +6,7 @@
 //! `libva-dev` build cleanly and the backend gracefully reports
 //! [`heic_core::BackendError::Unavailable`].
 //!
-//! # Availability — what [`Self::is_available`] checks
+//! # Availability checks
 //!
 //! 1. `libva.so.2` and `libva-drm.so.2` are present on the dynamic
 //!    linker's path.

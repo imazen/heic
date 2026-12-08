@@ -9,6 +9,8 @@ description = "Windows Direct3D 11 Video Acceleration (D3D11VA) HEVC decoder bac
 keywords = ["heic", "heif", "hevc", "d3d11va", "windows"]
 categories = ["multimedia::images", "os::windows-apis"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 

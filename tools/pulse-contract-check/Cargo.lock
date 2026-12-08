@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "heic"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "heic-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "archmage",
  "bytemuck",

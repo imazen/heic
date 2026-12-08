@@ -6,25 +6,25 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-backend-vaapi.txt 92 lines (supported surface) | heic-backend-vaapi.features.txt 0 added (features: none) | heic-backend-vaapi.internal.txt 3 lines (3 hidden + 0 excluded-feature)
+# files: heic-backend-vaapi.txt 94 lines (supported surface) | heic-backend-vaapi.features.txt 0 added (features: none) | heic-backend-vaapi.internal.txt 3 lines (3 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 4
 #   pub types (struct/enum/trait/alias)         3
-#   pub consts/statics                         36
+#   pub consts/statics                         37
 #   free functions                              1
-#   inherent methods                            1
+#   inherent methods                            2
 #   struct fields                              42
 #   trait roster entries (type × trait)        12
 #   auto-trait-complete types                   2
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            4
+#   (root)                            6
 #   va_hevc                          83
 
-## items (87 lines)
+## items (89 lines)
 
 pub mod heic_backend_vaapi
 pub mod va_hevc
@@ -112,6 +112,8 @@ pub va_hevc::VaPictureParameterBufferHevc::st_rps_bits: u32
 pub va_hevc::VaPictureParameterBufferHevc::va_reserved: [u32; 8]
 pub fn va_hevc::from_sps_pps(&heic_core::sps::ParsedSps, core::option::Option<&heic_core::sps::ParsedPps>) -> va_hevc::VaPictureParameterBufferHevc
 pub struct VaApiBackend
+pub const VaApiBackend::MAX_TILE_BATCH: usize
+pub fn VaApiBackend::decode_tiles(&mut self, &heic_core::HvccParams<'_>, &[&[u8]], &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<heic_core::frame::DecodedFrame>, heic_core::BackendError>
 pub fn VaApiBackend::new() -> Self
 
 ## trait impls (3 types)
