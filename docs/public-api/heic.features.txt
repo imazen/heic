@@ -1,5 +1,5 @@
 # heic public API — additions from non-default features
-# features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec
+# features: av1,backend-d3d11va,backend-external,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,24 +9,29 @@
 
 ## summary
 #
-#   pub types (struct/enum/trait/alias)         5
+#   pub types (struct/enum/trait/alias)         6
 #   free functions                              1
-#   inherent methods                            6
+#   inherent methods                           10
 #   struct fields                               8
-#   enum variants                               4
+#   enum variants                               5
+#   re-exports                                  2
 #   trait roster entries (type × trait)        13
 #   auto-trait-complete types                   2
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                           24
+#   (root)                           32
 
-## items (24 lines)
+## items (32 lines)
 
+pub use BackendError
+pub use HvccParams
+pub Backend::External
 pub Backend::Vaapi
 pub HeicError::Inventory(zencodec::inventory::InventoryError)
 pub HeicError::ResourceLimit(zencodec::limits::LimitExceeded)
 pub HeicError::UnsupportedOperation(zencodec::capabilities::UnsupportedOperation)
+pub fn DecoderConfig::with_external_backend(self, impl ExternalHevcBackend + 'static) -> Self
 pub struct HeicAuxiliaryInfo
 pub HeicAuxiliaryInfo::auxiliary_types: alloc::vec::Vec<AuxiliaryImageType>
 pub HeicAuxiliaryInfo::has_depth: bool
@@ -41,11 +46,15 @@ pub HeicDecoderConfig::orientation: zencodec::orientation::OrientationHint
 pub fn HeicDecoderConfig::inner(&self) -> &DecoderConfig
 pub fn HeicDecoderConfig::new() -> Self
 pub fn HeicDecoderConfig::with_backends(self, &[Backend]) -> Self
+pub fn HeicDecoderConfig::with_external_backend(self, impl ExternalHevcBackend + 'static) -> Self
 pub fn HeicDecoderConfig::with_extract_depth(self, bool) -> Self
 pub fn HeicDecoderConfig::with_extract_gain_map(self, bool) -> Self
 pub fn HeicDecoderConfig::with_orientation(self, zencodec::orientation::OrientationHint) -> Self
 pub struct HeicStreamDecoder
 pub struct HeicZenDecoder<'a>
+pub trait ExternalHevcBackend: core::fmt::Debug + core::panic::unwind_safe::RefUnwindSafe + core::marker::Send + core::marker::Sync
+pub fn ExternalHevcBackend::decode_hevc(&self, &HevcDecoderConfig, &heic_core::HvccParams<'_>, &[u8], &dyn enough::Stop) -> core::result::Result<heic_core::frame::DecodedFrame, heic_core::BackendError>
+pub fn ExternalHevcBackend::supports_config(&self, &HevcDecoderConfig, &heic_core::HvccParams<'_>, &dyn enough::Stop) -> core::result::Result<bool, heic_core::BackendError>
 pub fn register_decoding_hook() -> bool
 
 ## trait impls (9 types)

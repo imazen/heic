@@ -74,6 +74,7 @@ _dev = ["archmage/testable_dispatch"]
 # `BackendError::Decode` falling through to the next.
 #
 backend-rust = []
+backend-external = ["std"]
 backend-mediafoundation = ["std", "dep:heic-backend-mediafoundation"]
 backend-videotoolbox = ["std", "dep:heic-backend-videotoolbox"]
 backend-mediacodec = ["std", "dep:heic-backend-mediacodec"]

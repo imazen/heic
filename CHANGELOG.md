@@ -6,6 +6,10 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Accept application-provided HEVC decoders with the optional `backend-external`
+  feature. Check grid capability before scheduling tiles so unavailable decoders
+  can fall back to the parallel Rust path.
+
 - Decode eligible intra HEVC wavefront rows in parallel on native and threaded WASI targets.
   The row workers respect the decode request's thread and memory limits.
 - Use NEON widening multiplies and rounded shifts for HEVC inverse

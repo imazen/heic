@@ -89,6 +89,7 @@ heic = { version = "0.2.1", default-features = false, features = ["backend-rust"
 
 | Backend | Cargo feature | Targets | Status |
 |---|---|---|---|
+| Application-provided HEVC | `backend-external` | `std` targets | Supply an `ExternalHevcBackend` with `DecoderConfig::with_external_backend`. Enable `backend-rust` for software fallback. |
 | Pure-Rust HEVC | `backend-rust` | all | Production. 118/162 HEIF corpus, 49/49 ITU-T conformance vectors. |
 | Media Foundation | `backend-mediafoundation` | Windows | Production. Runtime-CI verified on `windows-11-arm` with HEVC Video Extensions side-loaded. |
 | VideoToolbox | `backend-videotoolbox` | macOS, iOS, tvOS, visionOS | Runtime tests on Apple Silicon macOS cover the bundled corpus and exact Main10 sample readback. |

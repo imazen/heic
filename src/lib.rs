@@ -113,6 +113,7 @@ extern crate alloc;
 // target_os they support.
 #[cfg(not(any(
     feature = "backend-rust",
+    feature = "backend-external",
     all(feature = "backend-mediafoundation", target_os = "windows"),
     all(
         feature = "backend-videotoolbox",
@@ -132,6 +133,7 @@ compile_error!(
      of: `backend-rust` (any target), `backend-mediafoundation` (windows), \
      `backend-videotoolbox` (apple), `backend-mediacodec` (android), \
      `backend-vaapi` (linux), `backend-d3d11va` (windows). \
+     Use `backend-external` with a host-supplied decoder. \
      Example: `cargo add heic --features backend-rust`."
 );
 
@@ -200,7 +202,11 @@ pub mod hevc;
 mod observation;
 mod progress;
 
+#[cfg(feature = "backend-external")]
+pub use backend::ExternalHevcBackend;
 pub use backend::{Backend, recommended_backends};
+#[cfg(feature = "backend-external")]
+pub use heic_core::{BackendError, HvccParams};
 
 #[cfg(feature = "zencodec")]
 mod codec;
@@ -953,6 +959,8 @@ pub struct DecoderConfig {
     /// Defaults to [`recommended_backends`]. Override with
     /// [`Self::with_backends`] or [`Self::with_backend`].
     backends: Vec<Backend>,
+    #[cfg(feature = "backend-external")]
+    external: Option<alloc::sync::Arc<dyn ExternalHevcBackend>>,
 }
 
 impl Default for DecoderConfig {
@@ -971,15 +979,16 @@ impl DecoderConfig {
     pub fn new() -> Self {
         Self {
             backends: recommended_backends(),
+            #[cfg(feature = "backend-external")]
+            external: None,
         }
     }
 
     /// Set the ordered allowlist of HEVC backends.
     ///
-    /// The first entry whose `is_available()` returns true is tried first;
-    /// recoverable failures (backend unavailable, bitstream rejection)
-    /// fall through to subsequent entries. An empty list causes decode to
-    /// return [`HeicError::NoBackendSelected`].
+    /// The first available backend that decodes the image supplies the output.
+    /// Recoverable failures fall through to subsequent entries. An empty
+    /// list causes decode to return [`HeicError::NoBackendSelected`].
     ///
     /// See [`Backend`] for the available variants and the allowlist
     /// fallthrough semantics.
@@ -1011,6 +1020,31 @@ impl DecoderConfig {
     #[must_use]
     pub fn backends(&self) -> &[Backend] {
         &self.backends
+    }
+
+    /// Prefer an application-provided HEVC decoder. Previously configured
+    /// backends remain available for fallback.
+    ///
+    /// Use [`Self::with_backends`] afterward to set an explicit order. Clones
+    /// share the decoder, which must support concurrent requests.
+    #[cfg(feature = "backend-external")]
+    #[must_use]
+    pub fn with_external_backend(mut self, backend: impl ExternalHevcBackend + 'static) -> Self {
+        self.external = Some(alloc::sync::Arc::new(backend));
+        self.backends
+            .retain(|&selected| selected != Backend::External);
+        self.backends.insert(0, Backend::External);
+        self
+    }
+
+    pub(crate) fn backend_set(&self) -> crate::backend::BackendSet<'_> {
+        let backends = crate::backend::BackendSet::new(&self.backends);
+        #[cfg(feature = "backend-external")]
+        let backends = crate::backend::BackendSet {
+            external: self.external.as_deref(),
+            ..backends
+        };
+        backends
     }
 
     /// One-shot decode: decode HEIC data to pixels in the requested layout.
@@ -1059,7 +1093,7 @@ impl DecoderConfig {
     ///
     /// Returns an error if the data is not valid HEIC/HEIF format.
     pub fn decode_to_frame(&self, data: &[u8]) -> Result<hevc::DecodedFrame> {
-        decode::decode_to_frame(data, None, &Unstoppable, None, self.backends(), true)
+        decode::decode_to_frame(data, None, &Unstoppable, None, self.backend_set(), true)
     }
 
     /// Estimate the peak memory usage for decoding an image of given dimensions.
@@ -1135,7 +1169,7 @@ impl DecoderConfig {
     ///
     /// Returns an error if the file has no gain map or decoding fails.
     pub fn decode_gain_map(&self, data: &[u8]) -> Result<HdrGainMap> {
-        decode::decode_gain_map(data, self.backends())
+        decode::decode_gain_map(data, self.backend_set())
     }
 
     /// Extract raw EXIF (TIFF) data from a HEIC file.
@@ -1204,7 +1238,7 @@ impl DecoderConfig {
         data: &[u8],
         layout: PixelLayout,
     ) -> Result<Option<DecodeOutput>> {
-        decode::decode_thumbnail(data, layout, self.backends())
+        decode::decode_thumbnail(data, layout, self.backend_set())
     }
 
     /// List all auxiliary images linked to the primary image.
@@ -1260,7 +1294,7 @@ impl DecoderConfig {
     /// Returns an error if the file has no depth map, the depth item
     /// cannot be located, or HEVC decoding fails.
     pub fn decode_depth(&self, data: &[u8]) -> Result<DepthMap> {
-        decode::decode_depth(data, self.backends())
+        decode::decode_depth(data, self.backend_set())
     }
 
     /// Decode embedded depth with caller limits and cooperative cancellation.
@@ -1280,7 +1314,7 @@ impl DecoderConfig {
         limits: &Limits,
         stop: &dyn enough::Stop,
     ) -> Result<DepthMap> {
-        decode::decode_depth_with_options(data, self.backends(), limits, stop, true)
+        decode::decode_depth_with_options(data, self.backend_set(), limits, stop, true)
     }
 
     /// Decode a specific auxiliary image by item ID.
@@ -1301,7 +1335,7 @@ impl DecoderConfig {
         item_id: u32,
         layout: PixelLayout,
     ) -> Result<DecodeOutput> {
-        decode::decode_auxiliary_item(data, item_id, layout, self.backends())
+        decode::decode_auxiliary_item(data, item_id, layout, self.backend_set())
     }
 
     /// Decode all available segmentation mattes from a HEIC file.
@@ -1317,7 +1351,7 @@ impl DecoderConfig {
     /// Returns an error if the HEIF container is malformed or matte
     /// decoding fails.
     pub fn decode_mattes(&self, data: &[u8]) -> Result<Vec<SegmentationMatte>> {
-        decode::decode_mattes(data, self.backends())
+        decode::decode_mattes(data, self.backend_set())
     }
 
     /// Decode a specific segmentation matte type from a HEIC file.
@@ -1334,7 +1368,7 @@ impl DecoderConfig {
         data: &[u8],
         matte_type: &AuxiliaryImageType,
     ) -> Result<Option<SegmentationMatte>> {
-        decode::decode_matte(data, matte_type, self.backends())
+        decode::decode_matte(data, matte_type, self.backend_set())
     }
 }
 
@@ -1451,7 +1485,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
             Some(self.layout),
         )?;
@@ -1534,7 +1568,7 @@ impl<'a> DecodeRequest<'a> {
             self.layout,
             output,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
         )? {
             return Ok(result);
         }
@@ -1545,7 +1579,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )?;
 
@@ -1623,7 +1657,7 @@ impl<'a> DecodeRequest<'a> {
             self.layout,
             sink,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
         )? {
             return Ok(result);
         }
@@ -1634,7 +1668,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )?;
 
@@ -1694,7 +1728,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )
     }

@@ -180,6 +180,17 @@ impl HeicDecoderConfig {
         self
     }
 
+    /// Prefer an application-provided HEVC backend for decode and streaming.
+    #[cfg(feature = "backend-external")]
+    #[must_use]
+    pub fn with_external_backend(
+        mut self,
+        backend: impl crate::ExternalHevcBackend + 'static,
+    ) -> Self {
+        self.inner = self.inner.with_external_backend(backend);
+        self
+    }
+
     /// Enable or disable gain map extraction.
     #[must_use]
     pub fn with_extract_gain_map(mut self, extract: bool) -> Self {
@@ -1066,7 +1077,7 @@ impl HeicDecoder<'_> {
             })?;
 
             progress.run(|pulse| {
-                let backends = self.config.inner.backends();
+                let backends = self.config.inner.backend_set();
                 let fallback_info = crate::ImageInfo {
                     width,
                     height,
@@ -1229,7 +1240,7 @@ impl HeicDecoder<'_> {
 struct GridState {
     tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     tile_config: crate::heif::HevcDecoderConfig,
-    backends: alloc::vec::Vec<crate::Backend>,
+    backend_config: crate::DecoderConfig,
     rows: u32,
     cols: u32,
     tile_width: u32,
@@ -1284,7 +1295,7 @@ impl HeicStreamDecoder {
                 &container,
                 &decoder.preferred,
                 decoder.limits.as_ref(),
-                decoder.config.inner.backends(),
+                &decoder.config.inner,
                 stop_ref,
             )? {
                 let info = apply_policy(
@@ -1337,7 +1348,7 @@ impl HeicStreamDecoder {
         container: &crate::heif::HeifContainer<'_>,
         preferred: &[PixelFormat],
         limits: Option<&crate::Limits>,
-        backends: &[crate::Backend],
+        backend_config: &crate::DecoderConfig,
         stop: &dyn enough::Stop,
     ) -> Result<Option<GridState>, At<HeicError>> {
         use crate::heif::{ColorInfo, FourCC, ItemType};
@@ -1449,10 +1460,14 @@ impl HeicStreamDecoder {
         })?;
         let layout = descriptor_to_layout(&negotiated);
 
+        let backends =
+            backend_config
+                .backend_set()
+                .for_grid(&tile_config, (tile_width, tile_height), stop)?;
         Ok(Some(GridState {
             tile_data,
             tile_config,
-            backends: backends.to_vec(),
+            backend_config: backend_config.clone().with_backends(backends.order),
             rows,
             cols,
             tile_width,
@@ -1510,7 +1525,7 @@ impl HeicStreamDecoder {
                 break;
             }
             let mut tile_frame = crate::backend::decode_one_tile(
-                &grid.backends,
+                grid.backend_config.backend_set(),
                 &grid.tile_config,
                 &grid.tile_data[tile_idx],
                 grid.tile_width,

@@ -47,6 +47,10 @@ use crate::heif::HevcDecoderConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
+    /// An application-provided HEVC decoder, configured with
+    /// [`crate::DecoderConfig::with_external_backend`].
+    #[cfg(feature = "backend-external")]
+    External,
     /// The pure-Rust HEVC decoder bundled with this crate.
     #[cfg(feature = "backend-rust")]
     Rust,
@@ -98,6 +102,8 @@ impl Backend {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "backend-external")]
+            Self::External => "external",
             #[cfg(feature = "backend-rust")]
             Self::Rust => "rust",
             #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
@@ -135,42 +141,30 @@ impl Backend {
 /// ```
 #[must_use]
 pub fn recommended_backends() -> Vec<Backend> {
-    let mut out: Vec<Backend> = Vec::new();
-    // Native backends first (when feature + target_os both match), then
-    // backend-rust as a last-resort fallback.
-    #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
-    {
-        out.push(Backend::MediaFoundation);
-    }
-    #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
-    {
-        out.push(Backend::D3d11va);
-    }
-    #[cfg(all(
-        feature = "backend-videotoolbox",
-        any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos",
-            target_os = "visionos"
-        )
-    ))]
-    {
-        out.push(Backend::VideoToolbox);
-    }
-    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
-    {
-        out.push(Backend::MediaCodec);
-    }
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    {
-        out.push(Backend::Vaapi);
-    }
-    #[cfg(feature = "backend-rust")]
-    {
-        out.push(Backend::Rust);
-    }
-    out
+    Vec::from([
+        // Native backends first (when feature + target_os both match), then
+        // backend-rust as a last-resort fallback.
+        #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
+        Backend::MediaFoundation,
+        #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+        Backend::D3d11va,
+        #[cfg(all(
+            feature = "backend-videotoolbox",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        ))]
+        Backend::VideoToolbox,
+        #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+        Backend::MediaCodec,
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        Backend::Vaapi,
+        #[cfg(feature = "backend-rust")]
+        Backend::Rust,
+    ])
 }
 
 impl Backend {
@@ -202,6 +196,8 @@ impl Backend {
         match self {
             #[cfg(feature = "backend-rust")]
             Self::Rust => Box::new(RustBackend),
+            #[cfg(feature = "backend-external")]
+            Self::External => unreachable!("external backends are supplied by DecoderConfig"),
             #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
             Self::MediaFoundation => {
                 Box::new(heic_backend_mediafoundation::MediaFoundationBackend::new())
@@ -290,7 +286,7 @@ impl HevcBackend for RustBackend {
 /// constructing a trait object — avoids the Box allocation on the hot
 /// per-tile path in the common case.
 pub(crate) fn decode_one_tile(
-    backends: &[Backend],
+    backends: BackendSet<'_>,
     config: &HevcDecoderConfig,
     image_data: &[u8],
     width: u32,
@@ -308,9 +304,156 @@ use heic_backend_vaapi::VaApiBackend as NativeTileBatch;
 #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
 use heic_backend_d3d11va::D3d11VaBackend as NativeTileBatch;
 
+/// An application-provided HEVC decoder. The host can use a browser,
+/// operating system, or another implementation for the HEVC access unit.
+/// HEIF parsing, tile placement and color conversion stay in this crate.
+#[cfg(feature = "backend-external")]
+pub trait ExternalHevcBackend: core::fmt::Debug + core::panic::RefUnwindSafe + Send + Sync {
+    /// Check whether this HEVC configuration can be used for a grid. An
+    /// unavailable configuration can select the next backend before tile
+    /// scheduling. Keep the check bounded and observe `stop` while waiting.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and limit errors end the request.
+    /// `BackendError::Unavailable` has the same effect as returning `Ok(false)`.
+    /// A decode error leaves the backend eligible for individual tile attempts.
+    fn supports_config(
+        &self,
+        _config: &HevcDecoderConfig,
+        _params: &HvccParams<'_>,
+        _stop: &dyn Stop,
+    ) -> core::result::Result<bool, BackendError> {
+        Ok(true)
+    }
+
+    /// Decode one length-prefixed HEVC access unit using the supplied hvcC.
+    /// Return the original component samples with their source bit depth,
+    /// chroma sampling and visible geometry. HEIF alpha is decoded separately.
+    ///
+    /// # Errors
+    ///
+    /// Decoding and availability errors let the dispatcher try the next backend.
+    /// Cancellation and resource-limit errors end the request.
+    fn decode_hevc(
+        &self,
+        config: &HevcDecoderConfig,
+        params: &HvccParams<'_>,
+        data: &[u8],
+        stop: &dyn Stop,
+    ) -> core::result::Result<DecodedFrame, BackendError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackendSet<'a> {
+    pub(crate) order: &'a [Backend],
+    #[cfg(feature = "backend-external")]
+    pub(crate) external: Option<&'a dyn ExternalHevcBackend>,
+}
+
+impl core::ops::Deref for BackendSet<'_> {
+    type Target = [Backend];
+
+    fn deref(&self) -> &Self::Target {
+        self.order
+    }
+}
+
+impl<'a> BackendSet<'a> {
+    pub(crate) const fn new(order: &'a [Backend]) -> Self {
+        Self {
+            order,
+            #[cfg(feature = "backend-external")]
+            external: None,
+        }
+    }
+
+    pub(crate) fn for_grid(
+        mut self,
+        config: &HevcDecoderConfig,
+        (width, height): (u32, u32),
+        stop: &dyn Stop,
+    ) -> Result<Self> {
+        #[cfg(feature = "backend-external")]
+        {
+            if self.order.first() == Some(&Backend::External) && self.order.len() > 1 {
+                if let Some(host) = self.external {
+                    crate::error::check_stop(stop)?;
+                    let units: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+                    let metadata = extract_sps_metadata(config);
+                    let params = native_tile_params(config, &units, &metadata, width, height);
+                    let support = host.supports_config(config, &params, stop);
+                    crate::error::check_stop(stop)?;
+                    match support {
+                        Ok(false) | Err(BackendError::Unavailable(_)) => {
+                            self.order = &self.order[1..];
+                        }
+                        Err(BackendError::Cancelled) => {
+                            return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                        }
+                        Err(BackendError::LimitsExceeded(message)) => {
+                            return Err(at!(HeicError::LimitExceeded(message)));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.order = &self.order[1..];
+                }
+            }
+        }
+        #[cfg(not(feature = "backend-external"))]
+        let _ = (&mut self, config, width, height, stop);
+        Ok(self)
+    }
+}
+
+#[cfg(feature = "backend-external")]
+fn validate_external_frame(
+    frame: &DecodedFrame,
+    params: &HvccParams<'_>,
+) -> core::result::Result<(), BackendError> {
+    let visible_width = frame
+        .width
+        .checked_sub(frame.crop_left)
+        .and_then(|width| width.checked_sub(frame.crop_right));
+    let visible_height = frame
+        .height
+        .checked_sub(frame.crop_top)
+        .and_then(|height| height.checked_sub(frame.crop_bottom));
+    let width = u64::from(frame.width);
+    let height = u64::from(frame.height);
+    let chroma = match frame.chroma_format {
+        0 => 0,
+        1 => width.div_ceil(2) * height.div_ceil(2),
+        2 => width.div_ceil(2) * height,
+        3 => width * height,
+        _ => {
+            return Err(BackendError::Decode(
+                "invalid external chroma format".into(),
+            ));
+        }
+    };
+    if !visible_width
+        .is_some_and(|width| width != 0 && (params.width == 0 || width == params.width))
+        || !visible_height
+            .is_some_and(|height| height != 0 && (params.height == 0 || height == params.height))
+        || frame.bit_depth != params.bit_depth_luma
+        || frame.chroma_format != params.chroma_format_idc
+        || frame.y_plane.len() as u64 != width * height
+        || frame.cb_plane.len() as u64 != chroma
+        || frame.cr_plane.len() as u64 != chroma
+        || frame.alpha_plane.is_some()
+    {
+        return Err(BackendError::Decode(
+            "external HEVC frame does not match the configuration".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Retain native decode sessions across the tiles of one grid.
 pub(crate) struct TileDecoder<'a> {
-    backends: &'a [Backend],
+    backends: BackendSet<'a>,
     instances: Vec<Option<Box<dyn HevcBackend>>>,
     multi_tile: bool,
     #[cfg(any(
@@ -330,7 +473,7 @@ pub(crate) struct TileDecoder<'a> {
 }
 
 impl<'a> TileDecoder<'a> {
-    pub(crate) fn new(backends: &'a [Backend], multi_tile: bool) -> Self {
+    pub(crate) fn new(backends: BackendSet<'a>, multi_tile: bool) -> Self {
         Self {
             backends,
             instances: Vec::new(),
@@ -588,26 +731,52 @@ impl<'a> TileDecoder<'a> {
                     .map_err(crate::error::hevc_at)
                     .at();
             }
-            let should_probe = instance.is_none() && b.needs_availability_probe();
-            let inst = instance.get_or_insert_with(|| b.instance(self.multi_tile));
-            if should_probe && !inst.is_available() {
-                *instance = None;
-                last_err = Some(truncate_backend_msg(&format!(
-                    "{}: backend reported unavailable",
-                    b.name()
-                )));
-                continue;
-            }
-            params.pps = if b.needs_parsed_pps() {
-                pps.get_or_init(|| extract_pps(config)).as_ref()
+            #[cfg(feature = "backend-external")]
+            let external_result = if b == Backend::External {
+                let result = if let Some(host) = backends.external {
+                    crate::error::check_stop(stop)?;
+                    let result = host.decode_hevc(config, &params, image_data, stop);
+                    crate::error::check_stop(stop)?;
+                    result.and_then(|frame| {
+                        validate_external_frame(&frame, &params)?;
+                        Ok(frame)
+                    })
+                } else {
+                    Err(BackendError::Unavailable(
+                        "no external HEVC decoder was configured",
+                    ))
+                };
+                Some(result)
             } else {
                 None
             };
-            let result = inst.decode_hevc(&params, image_data, stop);
-            if result.is_err() {
-                // A failed native submission can invalidate its session.
-                *instance = None;
-            }
+            #[cfg(not(feature = "backend-external"))]
+            let external_result = None;
+            let result = if let Some(result) = external_result {
+                result
+            } else {
+                let should_probe = instance.is_none() && b.needs_availability_probe();
+                let inst = instance.get_or_insert_with(|| b.instance(self.multi_tile));
+                if should_probe && !inst.is_available() {
+                    *instance = None;
+                    last_err = Some(truncate_backend_msg(&format!(
+                        "{}: backend reported unavailable",
+                        b.name()
+                    )));
+                    continue;
+                }
+                params.pps = if b.needs_parsed_pps() {
+                    pps.get_or_init(|| extract_pps(config)).as_ref()
+                } else {
+                    None
+                };
+                let result = inst.decode_hevc(&params, image_data, stop);
+                if result.is_err() {
+                    // A failed native submission can invalidate its session.
+                    *instance = None;
+                }
+                result
+            };
             match result {
                 Ok(frame) => return Ok(frame),
                 Err(BackendError::LimitsExceeded(m)) => {
@@ -714,7 +883,7 @@ fn native_tile_params<'a>(
 
 /// Decode an item carrying in-band Annex B parameter sets without an hvcC record.
 pub(crate) fn decode_without_config(
-    backends: &[Backend],
+    backends: BackendSet<'_>,
     image_data: &[u8],
     stop: &dyn Stop,
 ) -> Result<DecodedFrame> {
@@ -1263,10 +1432,11 @@ mod tests {
             heic_core::nal::hvcc_to_annexb(&item_data, config.length_size_minus_one + 1).unwrap(),
         );
 
-        let err = decode_without_config(&[], &annex_b, stop).unwrap_err();
+        let err = decode_without_config(BackendSet::new(&[]), &annex_b, stop).unwrap_err();
         assert!(matches!(err.error(), HeicError::NoBackendSelected));
 
-        let actual = decode_without_config(&[Backend::Rust], &annex_b, stop).unwrap();
+        let actual =
+            decode_without_config(BackendSet::new(&[Backend::Rust]), &annex_b, stop).unwrap();
         let expected = crate::hevc::decode_with_config(config, &item_data).unwrap();
         assert_eq!(
             (actual.width, actual.height),

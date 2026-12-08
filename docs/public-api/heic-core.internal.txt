@@ -12,18 +12,17 @@
 #   pub consts/statics                          5
 #   pub macros                                  1
 #   free functions                              2
-#   inherent methods                            9
+#   inherent methods                            8
 #   struct fields                               8
 #   trait roster entries (type × trait)         1
 #
 # per-module pub lines:
 #   (root)                            6
 #   color_convert                     1
-#   error                             1
 #   frame                            16
 #   sps                               1
 
-## items (25 lines)
+## items (24 lines)
 
 pub const frame::DEBLOCK_FLAG_HORIZ: u8
 pub const frame::DEBLOCK_FLAG_VERT: u8
@@ -32,7 +31,6 @@ pub const frame::DEBLOCK_PB_EDGE_VERT: u8
 pub const frame::UNINIT_SAMPLE: u16
 pub fn alloc_vec_fallible<T: core::clone::Clone>(usize, T) -> core::result::Result<alloc::vec::Vec<T>, error::HevcError>
 pub fn color_convert::get_coefficients(bool, u8) -> (i32, i32, i32, i32, i32, i32, i32, i32)
-pub fn error::HevcError::assert_fields_are_eq(&self)
 pub fn frame::DecodedFrame::chroma_dims(&self) -> (u32, u32)
 pub fn frame::DecodedFrame::mark_pb_boundary(&mut self, u32, u32, u32, u32, bool)
 pub fn frame::DecodedFrame::mark_tu_boundary(&mut self, u32, u32, u32)

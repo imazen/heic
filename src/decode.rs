@@ -9,6 +9,7 @@ use enough::{Stop, Unstoppable};
 
 use whereat::{ResultAtExt, at};
 
+use crate::backend::BackendSet;
 use crate::error::check_stop;
 use crate::heif::{self, CleanAperture, ColorInfo, FourCC, ItemType, Transform};
 use crate::hevc::transforms::DecodedFrameTransformExt;
@@ -65,13 +66,13 @@ struct DecodeBudget<'a> {
     /// top-level entry from `DecoderConfig::backends()`; all recursion
     /// (derived items, grid tiles, alpha, gain map) inherits the same
     /// list so a single allowlist governs the whole decode request.
-    backends: &'a [crate::Backend],
+    backends: BackendSet<'a>,
     /// Let the primary request register alpha before applying item transforms.
     defer_transforms: bool,
 }
 
 impl<'a> DecodeBudget<'a> {
-    fn root(invocations: &'a DerivedCounter, backends: &'a [crate::Backend]) -> Self {
+    fn root(invocations: &'a DerivedCounter, backends: BackendSet<'a>) -> Self {
         Self {
             depth: 0,
             invocations,
@@ -132,7 +133,7 @@ pub(crate) fn decode_to_frame(
     limits: Option<&Limits>,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     apply_orientation: bool,
 ) -> Result<crate::hevc::DecodedFrame> {
     decode_to_frame_pulse(
@@ -152,7 +153,7 @@ pub(crate) fn decode_to_frame_pulse(
     limits: Option<&Limits>,
     pulse: &dyn how_far::Pulse,
     max_threads: Option<usize>,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     apply_orientation: bool,
 ) -> Result<crate::hevc::DecodedFrame> {
     decode_primary_pulse(
@@ -188,7 +189,7 @@ pub(crate) fn decode_primary_pulse(
     limits: Option<&Limits>,
     pulse: &dyn how_far::Pulse,
     max_threads: Option<usize>,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     apply_orientation: bool,
     layout: Option<PixelLayout>,
 ) -> Result<DecodedPrimary> {
@@ -266,9 +267,7 @@ pub(crate) fn decode_primary_pulse(
                 let options = GridDecodeOptions {
                     rotation: grid_rotation,
                     #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
-                    packed_orientation: if layout == Some(PixelLayout::Rgba8)
-                        && alpha_id.is_none()
-                        && packed_grid::supports_backend(backends.first())
+                    packed_orientation: if layout == Some(PixelLayout::Rgba8) && alpha_id.is_none()
                     {
                         packed_grid::orientation(&primary_item.transforms, apply_orientation)
                             .filter(|&orientation| {
@@ -1436,6 +1435,13 @@ fn decode_grid(
     let (tile_width, tile_height) = first_tile
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+    let backends = if let Some(config) = first_tile.hevc_config.as_ref() {
+        budget
+            .backends
+            .for_grid(config, (tile_width, tile_height), stop)?
+    } else {
+        budget.backends
+    };
     // Keep the assembled frame and a bounded number of decoded tiles live.
     check_stop(stop)?;
     let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
@@ -1445,6 +1451,7 @@ fn decode_grid(
 
     #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
     if let Some(orientation) = options.packed_orientation
+        && packed_grid::supports_backend(backends.first())
         && let Some(config) = first_tile.hevc_config.as_ref()
         && chroma_format == 1
         && u64::from(output_width) * u64::from(output_height) >= 1024 * 1024
@@ -1458,7 +1465,7 @@ fn decode_grid(
             config,
             &tile_data_list,
             container.rendition_nclx(grid_item),
-            budget.backends,
+            backends,
             limits,
             max_threads,
             stop,
@@ -1477,14 +1484,8 @@ fn decode_grid(
             (cols, rows),
             angle == 90,
         )
-        && let Some(frame) = grid.try_decode(
-            config,
-            &tile_data_list,
-            budget.backends,
-            limits,
-            max_threads,
-            stop,
-        )?
+        && let Some(frame) =
+            grid.try_decode(config, &tile_data_list, backends, limits, max_threads, stop)?
     {
         return Ok((DecodedPrimary::Frame(frame), true));
     }
@@ -1515,8 +1516,7 @@ fn decode_grid(
     };
 
     if let Some(tile_config) = first_tile.hevc_config.as_ref() {
-        let mut decoder =
-            crate::backend::TileDecoder::new(budget.backends, tile_data_list.len() > 1);
+        let mut decoder = crate::backend::TileDecoder::new(backends, tile_data_list.len() > 1);
         let scratch_budget = limits
             .max_memory_bytes
             .unwrap_or(u64::MAX)
@@ -1649,7 +1649,7 @@ pub(crate) fn try_decode_grid_streaming(
     layout: PixelLayout,
     output: &mut [u8],
     max_threads: Option<usize>,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Option<(u32, u32)>> {
     let stop: &dyn Stop = pulse;
     let limits = limits.unwrap_or(&DEFAULT_LIMITS);
@@ -1750,6 +1750,8 @@ pub(crate) fn try_decode_grid_streaming(
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
 
+    let backends = backends.for_grid(tile_config, (tile_width, tile_height), stop)?;
+
     // Determine color conversion overrides from the grid or its tiles
     let color_override = match container.rendition_nclx(&primary_item) {
         Some(ColorInfo::Nclx {
@@ -1840,7 +1842,7 @@ pub(crate) fn try_decode_grid_to_sink(
     layout: PixelLayout,
     sink: &mut dyn crate::RowSink,
     max_threads: Option<usize>,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Option<(u32, u32)>> {
     let stop: &dyn Stop = pulse;
     let limits = limits.unwrap_or(&DEFAULT_LIMITS);
@@ -1923,6 +1925,8 @@ pub(crate) fn try_decode_grid_to_sink(
     let (tile_width, tile_height) = first_tile
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+
+    let backends = backends.for_grid(tile_config, (tile_width, tile_height), stop)?;
 
     // Determine color conversion overrides from the grid or its tiles
     let color_override = match container.rendition_nclx(&primary_item) {
@@ -2170,7 +2174,7 @@ fn decode_alpha_plane(
     primary_frame: &crate::hevc::DecodedFrame,
     limits: &Limits,
     stop: &dyn Stop,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Option<(Vec<u16>, u8)>> {
     let Some(alpha_item) = container.get_item(alpha_id) else {
         return Ok(None);
@@ -2306,13 +2310,13 @@ fn decode_alpha_plane(
 ///    reference is decoded as a numeric grayscale or RGB gain map.
 ///
 /// The ISO path is preferred when both are present.
-pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Result<HdrGainMap> {
+pub(crate) fn decode_gain_map(data: &[u8], backends: BackendSet<'_>) -> Result<HdrGainMap> {
     decode_gain_map_observed(data, backends, &how_far::NoPulse)
 }
 
 pub(crate) fn decode_gain_map_observed(
     data: &[u8],
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     pulse: &dyn how_far::Pulse,
 ) -> Result<HdrGainMap> {
     let mut progress = crate::progress::Sequence::new(pulse, &["Gain map"]);
@@ -2327,7 +2331,7 @@ pub(crate) fn decode_gain_map_observed(
 
 pub(crate) fn decode_gain_map_with_stop(
     data: &[u8],
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     stop: &dyn Stop,
 ) -> Result<HdrGainMap> {
     let container = heif::parse(data, stop)?;
@@ -2421,7 +2425,7 @@ fn decode_gainmap_image_item(
     xmp: Option<Vec<u8>>,
     iso21496: Option<Vec<u8>>,
     origin: GainMapOrigin,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     stop: &dyn Stop,
 ) -> Result<HdrGainMap> {
     let counter = DerivedCounter::new(0);
@@ -2602,7 +2606,7 @@ pub(crate) fn extract_exif<'a>(data: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> 
 pub(crate) fn decode_thumbnail(
     data: &[u8],
     layout: PixelLayout,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Option<DecodeOutput>> {
     let container = heif::parse(data, &Unstoppable)?;
     let primary_item = container
@@ -2711,13 +2715,13 @@ pub(crate) fn has_depth(data: &[u8]) -> Result<bool> {
 }
 
 /// Decode the depth map auxiliary image.
-pub(crate) fn decode_depth(data: &[u8], backends: &[crate::Backend]) -> Result<crate::DepthMap> {
+pub(crate) fn decode_depth(data: &[u8], backends: BackendSet<'_>) -> Result<crate::DepthMap> {
     decode_depth_with_options(data, backends, &Limits::default(), &Unstoppable, false)
 }
 
 pub(crate) fn decode_depth_with_options(
     data: &[u8],
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
     limits: &Limits,
     stop: &dyn Stop,
     strict: bool,
@@ -2823,7 +2827,7 @@ pub(crate) fn decode_auxiliary_item(
     data: &[u8],
     item_id: u32,
     layout: PixelLayout,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<DecodeOutput> {
     let container = heif::parse(data, &Unstoppable)?;
     let item = container
@@ -2865,7 +2869,7 @@ pub(crate) fn decode_auxiliary_item(
 fn decode_aux_to_grayscale(
     container: &heif::HeifContainer<'_>,
     item_id: u32,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let item = container
         .get_item(item_id)
@@ -2922,7 +2926,7 @@ fn decode_aux_to_grayscale(
 /// glasses) and decodes each to an 8-bit grayscale matte.
 pub(crate) fn decode_mattes(
     data: &[u8],
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Vec<crate::SegmentationMatte>> {
     use crate::auxiliary::AuxiliaryImageType;
 
@@ -2978,7 +2982,7 @@ pub(crate) fn decode_mattes(
 pub(crate) fn decode_matte(
     data: &[u8],
     matte_type: &crate::auxiliary::AuxiliaryImageType,
-    backends: &[crate::Backend],
+    backends: BackendSet<'_>,
 ) -> Result<Option<crate::SegmentationMatte>> {
     let container = heif::parse(data, &Unstoppable)?;
     let primary_item = container
@@ -3010,7 +3014,7 @@ mod tests {
     #[test]
     fn decode_budget_charges_until_exhausted() {
         let counter = DerivedCounter::new(0);
-        let budget = DecodeBudget::root(&counter, &[]);
+        let budget = DecodeBudget::root(&counter, BackendSet::new(&[]));
         // The counter should accept exactly MAX_DERIVED_INVOCATIONS calls.
         for _ in 0..MAX_DERIVED_INVOCATIONS {
             budget.charge().expect("under cap should succeed");
@@ -3024,7 +3028,7 @@ mod tests {
     #[test]
     fn decode_budget_shared_counter_across_depths() {
         let counter = DerivedCounter::new(0);
-        let parent = DecodeBudget::root(&counter, &[]);
+        let parent = DecodeBudget::root(&counter, BackendSet::new(&[]));
         let child = parent.deeper();
         let grandchild = child.deeper();
         for _ in 0..10 {

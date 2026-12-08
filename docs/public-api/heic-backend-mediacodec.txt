@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-backend-mediacodec.txt 8 lines (supported surface) | heic-backend-mediacodec.features.txt 0 added (features: none) | heic-backend-mediacodec.internal.txt 0 lines (0 hidden + 0 excluded-feature)
+# files: heic-backend-mediacodec.txt 8 lines (supported surface) | heic-backend-mediacodec.features.txt 0 added (features: none) | heic-backend-mediacodec.internal.txt 3 lines (3 hidden + 0 excluded-feature)
 
 ## summary
 #

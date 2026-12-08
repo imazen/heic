@@ -7,4 +7,16 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 
-(no hidden or excluded-feature surface)
+## summary
+#
+#   pub consts/statics                          1
+#   inherent methods                            2
+#
+# per-module pub lines:
+#   (root)                            3
+
+## items (3 lines)
+
+pub const MediaCodecBackend::MAX_IN_FLIGHT_TILES: usize
+pub fn MediaCodecBackend::decode_tile_stream<'a>(&mut self, &heic_core::HvccParams<'_>, impl core::iter::traits::iterator::Iterator<Item = &'a [u8]>, usize, &dyn enough::Stop, impl core::ops::function::FnMut(heic_core::frame::DecodedFrame) -> core::result::Result<(), heic_core::BackendError>) -> core::result::Result<(), heic_core::BackendError>
+pub fn MediaCodecBackend::decode_tile_stream_reusing<'a>(&mut self, &heic_core::HvccParams<'_>, impl core::iter::traits::iterator::Iterator<Item = &'a [u8]>, usize, &dyn enough::Stop, impl core::ops::function::FnMut() -> core::option::Option<heic_core::frame::DecodedFrame>, impl core::ops::function::FnMut(heic_core::frame::DecodedFrame) -> core::result::Result<(), heic_core::BackendError>) -> core::result::Result<(), heic_core::BackendError>

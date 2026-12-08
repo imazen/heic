@@ -9,7 +9,7 @@ use whereat::{ResultAtExt, at};
 use crate::backend::TileDecoder;
 use crate::heif::HevcDecoderConfig;
 use crate::hevc::{DecodedFrame, transforms::orient_plane_into};
-use crate::{Backend, HeicError, Limits, Result};
+use crate::{HeicError, Limits, Result};
 
 use super::parallel::{for_each_rust_tile, grid_tile_workers};
 
@@ -62,7 +62,7 @@ impl Grid {
         &self,
         config: &HevcDecoderConfig,
         data: &[Cow<'_, [u8]>],
-        backends: &[Backend],
+        backends: crate::backend::BackendSet<'_>,
         limits: &Limits,
         max_threads: Option<usize>,
         stop: &dyn Stop,

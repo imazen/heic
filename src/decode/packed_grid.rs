@@ -313,7 +313,7 @@ impl Grid {
         config: &HevcDecoderConfig,
         tiles: &[Cow<'_, [u8]>],
         rendition: Option<&ColorInfo>,
-        backends: &[Backend],
+        backends: crate::backend::BackendSet<'_>,
         limits: &Limits,
         max_threads: Option<usize>,
         stop: &dyn Stop,
@@ -814,7 +814,7 @@ impl Grid {
         &self,
         config: &HevcDecoderConfig,
         tiles: &[Cow<'_, [u8]>],
-        backends: &[Backend],
+        backends: crate::backend::BackendSet<'_>,
         scratch: u64,
         stop: &dyn Stop,
         place: impl Fn(usize, &crate::hevc::DecodedFrame, &mut Vec<u8>) -> Result<bool> + Send,
@@ -870,7 +870,7 @@ impl Grid {
         config: &HevcDecoderConfig,
         partitions: &[&[Cow<'_, [u8]>]],
         tile_size: (u32, u32),
-        backends: &[Backend],
+        backends: crate::backend::BackendSet<'_>,
         scratch: u64,
         stop: &dyn Stop,
         place: impl Fn(usize, &crate::hevc::DecodedFrame, &mut Vec<u8>) -> Result<bool> + Sync,
@@ -1173,7 +1173,7 @@ fn parallel_mediacodec_partitions_deliver_exact_tiles() {
         .take(18)
         .map(|&id| container.get_item_data(id).unwrap())
         .collect();
-    let backends = &[Backend::MediaCodec];
+    let backends = crate::backend::BackendSet::new(&[Backend::MediaCodec]);
     let mut expected = Vec::new();
     crate::backend::TileDecoder::new(backends, true)
         .for_each_tile(config, &tiles, size, u64::MAX, &Unstoppable, |_, frame| {
@@ -1364,7 +1364,7 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
                     config,
                     &tiles,
                     rendition,
-                    &[Backend::Rust],
+                    crate::backend::BackendSet::new(&[Backend::Rust]),
                     &super::DEFAULT_LIMITS,
                     Some(workers),
                     &Unstoppable,
@@ -1407,7 +1407,7 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
                     config,
                     &tiles,
                     rendition,
-                    &[Backend::Rust],
+                    crate::backend::BackendSet::new(&[Backend::Rust]),
                     limits,
                     Some(1),
                     &Unstoppable,
@@ -1549,7 +1549,8 @@ fn assert_packed_grid_matches_frame(backend: Backend) {
 
     let data = include_bytes!("../../testdata/apple-hdr/hdr-sample.heic");
     let pulse = how_far::StopOnly::borrowed(&Unstoppable);
-    let backends = &[backend];
+    let order = [backend];
+    let backends = crate::backend::BackendSet::new(&order);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
