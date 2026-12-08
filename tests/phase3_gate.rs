@@ -65,6 +65,31 @@ fn high_bit_rgb_uses_native_chroma_and_coded_crop_phase() {
             base.properties.push(nclx(1, 1, 1, full_range));
             let data = heif(std::slice::from_ref(&base), &[]);
             let frame = DecoderConfig::new().decode_to_frame(&data).unwrap();
+            #[cfg(all(
+                feature = "backend-videotoolbox",
+                any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "visionos"
+                )
+            ))]
+            {
+                let native = DecoderConfig::new()
+                    .with_backend(heic::Backend::VideoToolbox)
+                    .decode_to_frame(&data);
+                if bits == 10 {
+                    let native = native.expect("VideoToolbox must decode the Main10 fixture");
+                    assert_eq!(native.y_plane, frame.y_plane);
+                    assert_eq!(native.cb_plane, frame.cb_plane);
+                    assert_eq!(native.cr_plane, frame.cr_plane);
+                } else {
+                    assert!(
+                        native.is_err(),
+                        "12-bit decode requires a full-depth backend"
+                    );
+                }
+            }
             assert_eq!(
                 (frame.bit_depth, frame.chroma_format, frame.full_range),
                 (bits, 1, full_range)

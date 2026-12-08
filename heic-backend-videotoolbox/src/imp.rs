@@ -48,8 +48,11 @@ use objc2_core_media::{
     CMVideoFormatDescriptionCreateFromHEVCParameterSets,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferLockFlags, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetPixelFormatType, CVPixelBufferLockFlags,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
@@ -101,14 +104,14 @@ struct FrameOutput {
 pub(super) struct Inner {
     /// Cached `VTDecompressionSession` + the format description it was
     /// built from. Rebuilt when the next HvccParams has different
-    /// dimensions / bit depth than the cached one.
+    /// dimensions, pixel format or parameter sets than the cached one.
     cached: Option<Cached>,
 }
 
 struct Cached {
     width: u32,
     height: u32,
-    bit_depth: u8,
+    pixel_format: u32,
     session: CFRetained<VTDecompressionSession>,
     format_desc: CFRetained<CMFormatDescription>,
     length_size: u8,
@@ -131,10 +134,20 @@ impl Inner {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
+        if config.chroma_format_idc != 1
+            || !matches!(config.bit_depth_luma, 8 | 10)
+            || config.bit_depth_chroma != config.bit_depth_luma
+        {
+            return Err(BackendError::Decode(format!(
+                "VideoToolbox requires matching 8- or 10-bit 4:2:0 components, got luma depth {}, chroma depth {} and format {}",
+                config.bit_depth_luma, config.bit_depth_chroma, config.chroma_format_idc
+            )));
+        }
+        let pixel_format = pixel_format(config);
         if self.cached.as_ref().is_none_or(|cached| {
             cached.width != config.width
                 || cached.height != config.height
-                || cached.bit_depth != config.bit_depth_luma
+                || cached.pixel_format != pixel_format
                 || cached.length_size != config.length_size
                 || !cached
                     .parameter_sets
@@ -142,7 +155,7 @@ impl Inner {
                     .map(Vec::as_slice)
                     .eq(config.nal_units.iter().copied())
         }) {
-            self.cached = Some(build_cached(config)?);
+            self.cached = Some(build_cached(config, pixel_format)?);
         }
         let cached = self.cached.as_ref().expect("cached set above");
         let result = decode_one_frame(cached, config, image_data);
@@ -165,13 +178,13 @@ pub(super) fn is_available() -> bool {
     true
 }
 
-fn build_cached(config: &HvccParams<'_>) -> Result<Cached, BackendError> {
+fn build_cached(config: &HvccParams<'_>, pixel_format: u32) -> Result<Cached, BackendError> {
     let format_desc = build_format_description(config)?;
-    let session = build_session(&format_desc, config)?;
+    let session = build_session(&format_desc, pixel_format)?;
     Ok(Cached {
         width: config.width,
         height: config.height,
-        bit_depth: config.bit_depth_luma,
+        pixel_format,
         session,
         format_desc,
         length_size: config.length_size,
@@ -237,20 +250,21 @@ fn build_format_description(
     Ok(unsafe { CFRetained::from_raw(format_desc) })
 }
 
+fn pixel_format(config: &HvccParams<'_>) -> u32 {
+    match (config.bit_depth_luma == 10, config.full_range) {
+        (true, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        (true, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        (false, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        (false, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    }
+}
+
 fn build_session(
     format_desc: &CMFormatDescription,
-    config: &HvccParams<'_>,
+    pixel_format: u32,
 ) -> Result<CFRetained<VTDecompressionSession>, BackendError> {
-    // Destination pixel buffer attributes: ask VT for NV12 (8-bit) or
-    // P010 (10-bit) in video range. Honoring the bitstream's
-    // video_full_range_flag at YCbCr→RGB time means we don't ask VT to
-    // transcode here.
-    let pixel_fmt = if config.bit_depth_luma >= 10 {
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-    } else {
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    };
-    let dest_attrs = build_destination_attrs(pixel_fmt)?;
+    // Ask VT for biplanar output in the bitstream's native depth and range.
+    let dest_attrs = build_destination_attrs(pixel_format)?;
 
     let callback_record = VTDecompressionOutputCallbackRecord {
         decompressionOutputCallback: Some(decode_callback),
@@ -580,17 +594,11 @@ fn read_pixel_buffer(
         CVPixelBufferUnlockBaseAddress,
     };
 
-    // We always request a biplanar 4:2:0 destination (NV12 / P010) from VT in
-    // `build_session`, and the unpack loops below assume 4:2:0 chroma. If the
-    // source bitstream is 4:2:2 or 4:4:4 we'd be tagging a 4:2:0 buffer with
-    // the wrong chroma_format_idc, producing color-shifted / mis-subsampled
-    // pixels. Reject so the parent dispatcher falls through to the pure-Rust
-    // backend, which handles 4:2:2 / 4:4:4 correctly. (Done before locking so
-    // we don't touch buffer memory on the reject path.)
-    if config.chroma_format_idc != 1 {
+    let actual_format = CVPixelBufferGetPixelFormatType(pixel_buf);
+    let expected_format = pixel_format(config);
+    if actual_format != expected_format {
         return Err(BackendError::Decode(format!(
-            "VideoToolbox produces 4:2:0 output; source chroma_format_idc {} unsupported",
-            config.chroma_format_idc
+            "VideoToolbox returned pixel format {actual_format:#010x}, expected {expected_format:#010x}"
         )));
     }
 
@@ -656,9 +664,8 @@ fn read_pixel_buffer(
         ));
     }
 
-    if config.bit_depth_luma >= 10 {
-        // P010: u16 LE with value in the LOW 10 bits (unlike Windows MF's
-        // P010 which is MSB-aligned). Mask to 10 bits.
+    if config.bit_depth_luma == 10 {
+        // Core Video stores each 10-bit code in the high bits of a LE word.
         for row in 0..h {
             // SAFETY: visible row (crop_y + row) is within the pb_h-row Y
             // plane per the bounds check above; y_stride is the per-row byte
@@ -671,7 +678,7 @@ fn read_pixel_buffer(
             for x in 0..w {
                 let off = 2 * (crop_x + x);
                 let v = (u16::from(row_slice[off + 1]) << 8) | u16::from(row_slice[off]);
-                y_plane[row * w + x] = v & 0x3FF;
+                y_plane[row * w + x] = v >> 6;
             }
         }
         for row in 0..half_h {
@@ -686,8 +693,8 @@ fn read_pixel_buffer(
                 let off = 4 * (chroma_cx + x);
                 let cb = (u16::from(row_slice[off + 1]) << 8) | u16::from(row_slice[off]);
                 let cr = (u16::from(row_slice[off + 3]) << 8) | u16::from(row_slice[off + 2]);
-                cb_plane[row * half_w + x] = cb & 0x3FF;
-                cr_plane[row * half_w + x] = cr & 0x3FF;
+                cb_plane[row * half_w + x] = cb >> 6;
+                cr_plane[row * half_w + x] = cr >> 6;
             }
         }
     } else {
