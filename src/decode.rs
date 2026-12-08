@@ -17,11 +17,7 @@ use crate::{
     floor_f64, round_f64,
 };
 
-#[cfg(all(
-    feature = "parallel",
-    feature = "fast-transpose",
-    feature = "backend-rust"
-))]
+#[cfg(all(feature = "parallel", feature = "fast-transpose"))]
 mod packed_grid;
 #[cfg(feature = "parallel")]
 mod parallel;
@@ -173,11 +169,7 @@ pub(crate) fn decode_to_frame_pulse(
 
 pub(crate) enum DecodedPrimary {
     Frame(crate::hevc::DecodedFrame),
-    #[cfg(all(
-        feature = "parallel",
-        feature = "fast-transpose",
-        feature = "backend-rust"
-    ))]
+    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
     Packed(DecodeOutput),
 }
 
@@ -185,11 +177,7 @@ impl DecodedPrimary {
     pub(crate) fn into_frame(self) -> crate::hevc::DecodedFrame {
         match self {
             Self::Frame(frame) => frame,
-            #[cfg(all(
-                feature = "parallel",
-                feature = "fast-transpose",
-                feature = "backend-rust"
-            ))]
+            #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
             Self::Packed(_) => unreachable!("packed output is enabled only for packed requests"),
         }
     }
@@ -204,11 +192,7 @@ pub(crate) fn decode_primary_pulse(
     apply_orientation: bool,
     layout: Option<PixelLayout>,
 ) -> Result<DecodedPrimary> {
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "fast-transpose",
-        feature = "backend-rust"
-    )))]
+    #[cfg(not(all(feature = "parallel", feature = "fast-transpose")))]
     let _ = layout;
     let mut progress =
         crate::progress::Sequence::new(pulse, &["Parse HEIF", "Primary image", "Alpha image"]);
@@ -256,14 +240,11 @@ pub(crate) fn decode_primary_pulse(
                     .first()
                     .copied()
             });
-        let rotate_during_assembly = match backends.first() {
-            // MediaCodec's readback benchmarks favor rotating the assembled
-            // frame in parallel.
-            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
-            Some(crate::Backend::MediaCodec) => false,
-            Some(_) => true,
-            None => false,
-        };
+        let rotate_during_assembly = !backends.is_empty();
+        // For MediaCodec frame output, rotate after the native readback.
+        #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+        let rotate_during_assembly =
+            rotate_during_assembly && backends.first() != Some(&crate::Backend::MediaCodec);
         let grid_rotation = if cfg!(all(feature = "parallel", feature = "fast-transpose"))
             && apply_orientation
             && rotate_during_assembly
@@ -284,15 +265,11 @@ pub(crate) fn decode_primary_pulse(
                 check_stop(pulse)?;
                 let options = GridDecodeOptions {
                     rotation: grid_rotation,
-                    #[cfg(all(
-                        feature = "parallel",
-                        feature = "fast-transpose",
-                        feature = "backend-rust"
-                    ))]
+                    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
                     packed_orientation: if layout == Some(PixelLayout::Rgba8)
                         && alpha_id.is_none()
                         && max_threads != Some(1)
-                        && backends.first() == Some(&crate::Backend::Rust)
+                        && packed_grid::supports_backend(backends.first())
                     {
                         packed_grid::orientation(&primary_item.transforms, apply_orientation)
                     } else {
@@ -312,11 +289,7 @@ pub(crate) fn decode_primary_pulse(
                     DecodedPrimary::Frame(frame) => {
                         apply_rendition_color(&container, &primary_item, frame);
                     }
-                    #[cfg(all(
-                        feature = "parallel",
-                        feature = "fast-transpose",
-                        feature = "backend-rust"
-                    ))]
+                    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
                     DecodedPrimary::Packed(_) => {}
                 }
                 (decoded, rotated)
@@ -338,11 +311,7 @@ pub(crate) fn decode_primary_pulse(
         })?;
 
         check_stop(pulse)?;
-        #[cfg(all(
-            feature = "parallel",
-            feature = "fast-transpose",
-            feature = "backend-rust"
-        ))]
+        #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
         if matches!(decoded, DecodedPrimary::Packed(_)) {
             progress.skip();
             return Ok(decoded);
@@ -1349,11 +1318,7 @@ fn decode_unci_item(
 #[derive(Default)]
 struct GridDecodeOptions {
     rotation: Option<u16>,
-    #[cfg(all(
-        feature = "parallel",
-        feature = "fast-transpose",
-        feature = "backend-rust"
-    ))]
+    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
     packed_orientation: Option<zenpixels::Orientation>,
 }
 
@@ -1443,11 +1408,7 @@ fn decode_grid(
         .map(|&tid| container.get_item_data(tid))
         .collect::<core::result::Result<_, _>>()?;
 
-    #[cfg(all(
-        feature = "parallel",
-        feature = "fast-transpose",
-        feature = "backend-rust"
-    ))]
+    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
     if let Some(orientation) = options.packed_orientation
         && let Some(config) = first_tile.hevc_config.as_ref()
         && chroma_format == 1
@@ -1462,6 +1423,7 @@ fn decode_grid(
             config,
             &tile_data_list,
             container.rendition_nclx(grid_item),
+            budget.backends,
             limits,
             max_threads,
             stop,

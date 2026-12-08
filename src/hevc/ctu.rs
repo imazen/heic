@@ -2555,6 +2555,10 @@ impl<'a> SliceContext<'a> {
             return Ok(());
         }
 
+        #[cfg(target_arch = "wasm32")]
+        let quantized_len = self.coeff_buf.dequantization_len();
+        #[cfg(not(target_arch = "wasm32"))]
+        let quantized_len = num_coeffs;
         let coeffs = &mut self.coeff_buf.coeffs;
         let dequant_params = transform::DequantParams {
             qp,
@@ -2589,12 +2593,12 @@ impl<'a> SliceContext<'a> {
                 *matrix = Some(raster);
             }
             transform::dequantize_scaled(
-                &mut coeffs[..num_coeffs],
+                &mut coeffs[..quantized_len],
                 dequant_params,
-                matrix.as_deref().unwrap(),
+                &matrix.as_deref().unwrap()[..quantized_len],
             );
         } else {
-            transform::dequantize(&mut coeffs[..num_coeffs], dequant_params);
+            transform::dequantize(&mut coeffs[..quantized_len], dequant_params);
         }
 
         // Apply inverse transform (or skip for transform_skip mode)

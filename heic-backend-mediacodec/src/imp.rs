@@ -3,7 +3,7 @@
 //! Compile-gated to `target_os = "android"` by the parent module. Drives
 //! `AMediaCodec` synchronously for independent still pictures:
 //!
-//! 1. `AMediaCodec_createDecoderByType("video/hevc")`.
+//! 1. Create the Android HEVC decoder with `AMediaCodec_createDecoderByType`.
 //! 2. `AMediaFormat` with MIME, coded width/height, and `csd-0` set to
 //!    Annex-B VPS+SPS+PPS.
 //! 3. `AMediaCodec_configure(format, null surface, null crypto, 0)` —
@@ -86,6 +86,10 @@ const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const DEQUEUE_POLL_US: i64 = 20_000;
 
+/// Reuse a single drained software codec across requests on the emulator.
+#[cfg(target_arch = "x86_64")]
+static IDLE_GRID_CODEC: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+
 #[derive(Default)]
 pub(super) struct Inner {
     /// Codec, parameter sets, and last reported output layout for one stream.
@@ -103,7 +107,11 @@ struct Cached {
     stride: i32,
     slice_height: i32,
     requires_eos: bool,
+    resend_parameter_sets: bool,
+    emulator_software: bool,
     timestamp_us: i64,
+    #[cfg(target_arch = "x86_64")]
+    reusable: bool,
 }
 
 impl Cached {
@@ -128,9 +136,8 @@ unsafe impl Send for Cached {}
 
 impl Drop for Cached {
     fn drop(&mut self) {
-        // SAFETY: codec was created by AMediaCodec_createDecoderByType and
-        // never released elsewhere. Stop is documented to succeed even on
-        // already-stopped codecs.
+        // SAFETY: the wrapper owns the codec. Stop also accepts a codec
+        // that has already stopped.
         unsafe {
             ndk::AMediaCodec_stop(self.codec.as_ptr());
             ndk::AMediaCodec_delete(self.codec.as_ptr());
@@ -138,11 +145,30 @@ impl Drop for Cached {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Keep at most one drained software codec, for ordinary grid tile sizes.
+        // Active hardware sessions and large software decoders drop as usual.
+        if self.cached.as_ref().is_some_and(|codec| {
+            codec.emulator_software && codec.reusable && codec.width <= 1024 && codec.height <= 1024
+        }) {
+            let displaced = std::mem::replace(
+                &mut *IDLE_GRID_CODEC
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                self.cached.take(),
+            );
+            drop(displaced);
+        }
+    }
+}
+
 impl Inner {
     pub(super) fn for_grid() -> Self {
         Self {
+            cached: None,
             prefer_undrained: true,
-            ..Self::default()
         }
     }
 
@@ -152,7 +178,7 @@ impl Inner {
         image_data: &[u8],
         stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
-        let needs_reconfig = self.prepare(config, stop)?;
+        let needs_reconfig = self.prepare(config, stop, false)?;
 
         let cached = self.cached.as_mut().expect("cached set above");
         let result = decode_one_frame(cached, config, image_data, !needs_reconfig, stop);
@@ -160,7 +186,7 @@ impl Inner {
             // Some codecs hold the picture until EOS. Recreate the codec
             // to discard the pending input, then retain EOS mode for this grid.
             self.cached = None;
-            let mut cached = build_codec(config, true)?;
+            let mut cached = build_codec(config, true, false)?;
             let result = decode_one_frame(&mut cached, config, image_data, false, stop);
             self.cached = Some(cached);
             result
@@ -180,10 +206,25 @@ impl Inner {
         &mut self,
         config: &HvccParams<'_>,
         stop: &dyn enough::Stop,
+        allow_emulator_software: bool,
     ) -> Result<bool, BackendError> {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
+        #[cfg(target_arch = "x86_64")]
+        let restored = if self.prefer_undrained && allow_emulator_software && self.cached.is_none()
+        {
+            self.cached = IDLE_GRID_CODEC
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            self.cached.is_some()
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let restored = false;
+
         let coded_w = config.coded_width.max(config.width);
         let coded_h = config.coded_height.max(config.height);
         let bit_depth = config.bit_depth_luma;
@@ -192,14 +233,29 @@ impl Inner {
             c.width != coded_w
                 || c.height != coded_h
                 || c.bit_depth != bit_depth
+                || (c.emulator_software && !allow_emulator_software)
                 || !c.has_parameter_sets(config.nal_units)
         });
-        if needs_reconfig {
-            self.cached = None; // drop the previous codec before creating a new one
-            self.cached = Some(build_codec(config, !self.prefer_undrained)?);
+        if !needs_reconfig {
+            if !restored {
+                return Ok(false);
+            }
+            let cached = self.cached.as_mut().expect("matching codec");
+            // Keep the codec allocation across images, but discard the
+            // earlier image's references and resupply the parameter sets.
+            if flush_codec(cached.codec).is_ok() {
+                cached.resend_parameter_sets = true;
+                return Ok(false);
+            }
         }
 
-        Ok(needs_reconfig)
+        self.cached = None; // Release the old codec before creating another.
+        self.cached = Some(build_codec(
+            config,
+            !self.prefer_undrained,
+            allow_emulator_software,
+        )?);
+        Ok(true)
     }
 
     pub(super) fn decode_tiles(
@@ -208,35 +264,83 @@ impl Inner {
         tiles: &[&[u8]],
         stop: &dyn enough::Stop,
     ) -> Result<Vec<DecodedFrame>, BackendError> {
-        self.prepare(config, stop)?;
+        let mut frames = Vec::with_capacity(tiles.len());
+        self.decode_tile_stream(
+            config,
+            tiles.iter().copied(),
+            tiles.len(),
+            stop,
+            false,
+            || None,
+            |frame| {
+                frames.push(frame);
+                Ok(())
+            },
+        )?;
+        Ok(frames)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_tile_stream<'a>(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: impl Iterator<Item = &'a [u8]>,
+        in_flight: usize,
+        stop: &dyn enough::Stop,
+        allow_emulator_software: bool,
+        mut recycle: impl FnMut() -> Option<DecodedFrame>,
+        mut consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.prepare(config, stop, allow_emulator_software)?;
+        // Only return a drained stream to the backend. If the consumer
+        // unwinds while frames are queued, the local codec is dropped.
+        let mut cached = self.cached.take().expect("prepared codec");
         let result = (|| {
-            let cached = self.cached.as_mut().expect("prepared codec");
+            let cached = &mut cached;
             if cached.requires_eos {
                 return Err(BackendError::Decode(
-                    "MediaCodec grid queue requires undrained output".into(),
+                    "MediaCodec stream requires undrained output".into(),
                 ));
             }
-            let mut timestamps = [0; super::MediaCodecBackend::MAX_TILE_BATCH];
-            for (timestamp, tile) in timestamps.iter_mut().zip(tiles) {
-                *timestamp = queue_frame(cached, config, tile, false, stop)?;
+            let mut tiles = tiles.peekable();
+            // Refill after every output instead of draining a whole batch.
+            // If work is already queued, drain output when input is unavailable.
+            let mut queued = std::collections::VecDeque::with_capacity(in_flight);
+            while tiles.peek().is_some() || !queued.is_empty() {
+                while queued.len() < in_flight {
+                    let Some(&tile) = tiles.peek() else { break };
+                    let timestamp =
+                        try_queue_frame(cached, config, tile, false, queued.is_empty(), stop)?;
+                    let Some(timestamp) = timestamp else { break };
+                    queued.push_back(timestamp);
+                    tiles.next();
+                }
+                if let Some(timestamp) = queued.pop_front() {
+                    let frame = read_frame(cached, config, timestamp, stop, &mut recycle)?
+                        .ok_or_else(|| {
+                            BackendError::Decode("MediaCodec tile stream timed out".into())
+                        })?;
+                    consume(frame)?;
+                }
             }
-            let mut frames = Vec::with_capacity(tiles.len());
-            for timestamp in &timestamps[..tiles.len()] {
-                let frame = read_frame(cached, config, *timestamp, stop)?.ok_or_else(|| {
-                    BackendError::Decode("MediaCodec tile batch timed out".into())
-                })?;
-                frames.push(frame);
-            }
-            Ok(frames)
+            Ok(())
         })();
-        if result.is_err() {
-            self.cached = None;
+        if result.is_ok() {
+            #[cfg(target_arch = "x86_64")]
+            {
+                cached.reusable = true;
+            }
+            self.cached = Some(cached);
         }
         result
     }
 }
 
-fn build_codec(config: &HvccParams<'_>, requires_eos: bool) -> Result<Cached, BackendError> {
+fn build_codec(
+    config: &HvccParams<'_>,
+    requires_eos: bool,
+    allow_emulator_software: bool,
+) -> Result<Cached, BackendError> {
     let coded_w = config.coded_width.max(config.width);
     let coded_h = config.coded_height.max(config.height);
     let bit_depth = config.bit_depth_luma;
@@ -252,8 +356,75 @@ fn build_codec(config: &HvccParams<'_>, requires_eos: bool) -> Result<Cached, Ba
             "AMediaCodec_createDecoderByType(\"video/hevc\") returned null",
         ))?;
 
-    // SAFETY: codec + format are both valid handles. configure copies the
-    // format's contents; we delete it after the call.
+    // Goldfish decodes through the emulator host. Android's decoder runs in
+    // the guest and avoids that round trip for grids of independent pictures.
+    #[cfg(target_arch = "x86_64")]
+    let software = if allow_emulator_software && !requires_eos && is_goldfish_decoder(codec) {
+        // SAFETY: the name is a valid NUL-terminated string.
+        NonNull::new(unsafe {
+            ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr())
+        })
+        .filter(|&candidate| configure_and_start(candidate, &format).is_ok())
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let software = {
+        let _ = allow_emulator_software;
+        None
+    };
+    let emulator_software = software.is_some();
+    let codec = if let Some(software) = software {
+        // SAFETY: the original unconfigured handle is owned here.
+        unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
+        software
+    } else {
+        configure_and_start(codec, &format)?;
+        codec
+    };
+
+    Ok(Cached {
+        width: coded_w,
+        height: coded_h,
+        bit_depth,
+        codec,
+        codec_config: csd0,
+        color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
+        stride: coded_w as i32,
+        slice_height: coded_h as i32,
+        requires_eos,
+        resend_parameter_sets: false,
+        emulator_software,
+        timestamp_us: 0,
+        #[cfg(target_arch = "x86_64")]
+        reusable: false,
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_goldfish_decoder(codec: NonNull<ndk::AMediaCodec>) -> bool {
+    let mut name = ptr::null_mut();
+    // SAFETY: codec is live and name is an out-pointer to local storage.
+    let status = unsafe { ndk::AMediaCodec_getName(codec.as_ptr(), &mut name) };
+    if status != ndk::media_status_t::AMEDIA_OK || name.is_null() {
+        return false;
+    }
+    // SAFETY: a successful getName returns a NUL-terminated string owned by
+    // the codec until releaseName. The comparison borrows it only here.
+    unsafe {
+        let is_goldfish = core::ffi::CStr::from_ptr(name) == c"c2.goldfish.hevc.decoder";
+        ndk::AMediaCodec_releaseName(codec.as_ptr(), name);
+        is_goldfish
+    }
+}
+
+/// Delete the codec on failure. The caller owns a successful codec.
+fn configure_and_start(
+    codec: NonNull<ndk::AMediaCodec>,
+    format: &FormatHandle,
+) -> Result<(), BackendError> {
+    // SAFETY: codec and format are live. Configure copies the format
+    // contents before returning.
     let status = unsafe {
         ndk::AMediaCodec_configure(
             codec.as_ptr(),
@@ -263,9 +434,6 @@ fn build_codec(config: &HvccParams<'_>, requires_eos: bool) -> Result<Cached, Ba
             0,               // flags
         )
     };
-    // SAFETY: format was created by AMediaFormat_new; the wrapper drops it
-    // by calling AMediaFormat_delete in the FormatHandle Drop.
-    let _ = format; // explicit ack of RAII drop
     if status != ndk::media_status_t::AMEDIA_OK {
         // SAFETY: codec is alive; delete it before returning the error.
         unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
@@ -284,18 +452,7 @@ fn build_codec(config: &HvccParams<'_>, requires_eos: bool) -> Result<Cached, Ba
         )));
     }
 
-    Ok(Cached {
-        width: coded_w,
-        height: coded_h,
-        bit_depth,
-        codec,
-        codec_config: csd0,
-        color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
-        stride: coded_w as i32,
-        slice_height: coded_h as i32,
-        requires_eos,
-        timestamp_us: 0,
-    })
+    Ok(())
 }
 
 /// RAII wrapper around `AMediaFormat`.
@@ -360,7 +517,7 @@ fn decode_one_frame(
     stop: &dyn enough::Stop,
 ) -> Result<Option<DecodedFrame>, BackendError> {
     let timestamp = queue_frame(cached, config, image_data, reuse, stop)?;
-    read_frame(cached, config, timestamp, stop)
+    read_frame(cached, config, timestamp, stop, || None)
 }
 
 fn queue_frame(
@@ -370,6 +527,30 @@ fn queue_frame(
     reuse: bool,
     stop: &dyn enough::Stop,
 ) -> Result<i64, BackendError> {
+    try_queue_frame(cached, config, image_data, reuse, true, stop)?
+        .ok_or_else(|| BackendError::Decode("MediaCodec input timed out".into()))
+}
+
+fn flush_codec(codec: NonNull<ndk::AMediaCodec>) -> Result<(), BackendError> {
+    // SAFETY: The caller owns a started, synchronous codec.
+    let status = unsafe { ndk::AMediaCodec_flush(codec.as_ptr()) };
+    if status == ndk::media_status_t::AMEDIA_OK {
+        Ok(())
+    } else {
+        Err(BackendError::Decode(format!(
+            "AMediaCodec_flush: {status:?}"
+        )))
+    }
+}
+
+fn try_queue_frame(
+    cached: &mut Cached,
+    config: &HvccParams<'_>,
+    image_data: &[u8],
+    reuse: bool,
+    wait_for_input: bool,
+    stop: &dyn enough::Stop,
+) -> Result<Option<i64>, BackendError> {
     let codec = cached.codec;
 
     // The MediaCodec ByteBuffer output is ALWAYS 4:2:0 (NV12 / I420 / P010)
@@ -398,16 +579,11 @@ fn queue_frame(
         BackendError::Decode("malformed hvcC length-prefixed slice data".into()),
     )?;
 
-    let parameter_sets = if reuse && cached.requires_eos {
-        // SAFETY: this synchronous codec is still started. Flush releases
-        // the previous picture's EOS and retains the configured media type.
-        let status = unsafe { ndk::AMediaCodec_flush(codec.as_ptr()) };
-        if status != ndk::media_status_t::AMEDIA_OK {
-            return Err(BackendError::Decode(format!(
-                "AMediaCodec_flush: {status:?}"
-            )));
-        }
-        // Supply the sets again so the picture is self-contained after flush.
+    if reuse && cached.requires_eos {
+        flush_codec(codec)?;
+        cached.resend_parameter_sets = true;
+    }
+    let parameter_sets = if cached.resend_parameter_sets {
         cached.codec_config.as_slice()
     } else {
         &[]
@@ -419,15 +595,20 @@ fn queue_frame(
 
     // ── Input ──────────────────────────────────────────────────────────
     let mut in_idx = INFO_TRY_AGAIN_LATER;
-    for _ in 0..5 {
+    let attempts = if wait_for_input { 5 } else { 1 };
+    let timeout = if wait_for_input { DEQUEUE_POLL_US } else { 0 };
+    for _ in 0..attempts {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
         // SAFETY: codec is a live AMediaCodec handle.
-        in_idx = unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), DEQUEUE_POLL_US) };
+        in_idx = unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), timeout) };
         if in_idx != INFO_TRY_AGAIN_LATER {
             break;
         }
+    }
+    if !wait_for_input && in_idx == INFO_TRY_AGAIN_LATER {
+        return Ok(None);
     }
     if in_idx < 0 {
         return Err(BackendError::Decode(format!(
@@ -478,7 +659,8 @@ fn queue_frame(
         )));
     }
 
-    Ok(timestamp_us)
+    cached.resend_parameter_sets = false;
+    Ok(Some(timestamp_us))
 }
 
 fn read_frame(
@@ -486,6 +668,7 @@ fn read_frame(
     config: &HvccParams<'_>,
     timestamp_us: i64,
     stop: &dyn enough::Stop,
+    recycle: impl FnOnce() -> Option<DecodedFrame>,
 ) -> Result<Option<DecodedFrame>, BackendError> {
     let codec = cached.codec;
     let bit_depth = cached.bit_depth;
@@ -573,6 +756,7 @@ fn read_frame(
                     config.crop_left,
                     config.crop_top,
                     bit_depth,
+                    recycle(),
                 );
                 // SAFETY: out_idx is the buffer we just read.
                 unsafe { ndk::AMediaCodec_releaseOutputBuffer(codec.as_ptr(), out_idx, false) };
@@ -644,6 +828,7 @@ fn unpack_planes(
     crop_x: u32,
     crop_y: u32,
     bit_depth: u8,
+    recycled: Option<DecodedFrame>,
 ) -> Result<OutputPlanes, BackendError> {
     let s = stride as usize;
     let sh = slice_height as usize;
@@ -720,9 +905,16 @@ fn unpack_planes(
             .checked_add(hi)
     };
 
-    let mut y_plane = vec![0u16; w * h];
-    let mut cb_plane = vec![0u16; half_w * half_h];
-    let mut cr_plane = vec![0u16; half_w * half_h];
+    let chroma_len = half_w * half_h;
+    let (mut y_plane, mut cb_plane, mut cr_plane) = match recycled {
+        Some(mut frame) => {
+            frame.y_plane.resize(w * h, 0);
+            frame.cb_plane.resize(chroma_len, 0);
+            frame.cr_plane.resize(chroma_len, 0);
+            (frame.y_plane, frame.cb_plane, frame.cr_plane)
+        }
+        None => (vec![0; w * h], vec![0; chroma_len], vec![0; chroma_len]),
+    };
 
     // Helper to surface a uniform OOB error.
     let oob = |what: &str| {
@@ -882,16 +1074,23 @@ fn unpack_cropped_planar_and_interleaved_rows() {
         (COLOR_FORMAT_YUV420_SEMI_PLANAR, [42, 44], [43, 45]),
         (COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR, [43, 45], [42, 44]),
     ] {
-        let frame = unpack_planes(&bytes, format, 8, 4, 4, 2, 2, 2, 8).unwrap();
+        let recycled = DecodedFrame::with_params(8, 8, 8, 1).unwrap();
+        let y_storage = recycled.y_plane.as_ptr();
+        let cb_storage = recycled.cb_plane.as_ptr();
+        let cr_storage = recycled.cr_plane.as_ptr();
+        let frame = unpack_planes(&bytes, format, 8, 4, 4, 2, 2, 2, 8, Some(recycled)).unwrap();
         assert_eq!(frame.y, [18, 19, 20, 21, 26, 27, 28, 29]);
         assert_eq!(frame.cb, cb);
         assert_eq!(frame.cr, cr);
+        assert_eq!(frame.y.as_ptr(), y_storage);
+        assert_eq!(frame.cb.as_ptr(), cb_storage);
+        assert_eq!(frame.cr.as_ptr(), cr_storage);
     }
 
     let bytes: Vec<u8> = (300u16..348)
         .flat_map(|value| (value << 6).to_le_bytes())
         .collect();
-    let frame = unpack_planes(&bytes, COLOR_FORMAT_YUV_P010, 16, 4, 4, 2, 2, 2, 10).unwrap();
+    let frame = unpack_planes(&bytes, COLOR_FORMAT_YUV_P010, 16, 4, 4, 2, 2, 2, 10, None).unwrap();
     assert_eq!(frame.y, [318, 319, 320, 321, 326, 327, 328, 329]);
     assert_eq!(frame.cb, [342, 344]);
     assert_eq!(frame.cr, [343, 345]);

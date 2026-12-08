@@ -356,16 +356,47 @@ impl<'a> CabacDecoder<'a> {
         let mps_range = self.range - lps_range;
         let scaled_range = mps_range << 7;
 
+        let use_local_registers = cfg!(any(
+            target_arch = "wasm32",
+            all(target_arch = "aarch64", target_vendor = "apple"),
+            all(target_arch = "x86_64", target_os = "windows"),
+        ));
         let is_lps = self.value >= scaled_range;
-        self.range = if is_lps { lps_range } else { mps_range };
-        if is_lps {
-            self.value -= scaled_range;
-        }
+        let range = if is_lps { lps_range } else { mps_range };
+        let value = if use_local_registers {
+            self.value - if is_lps { scaled_range } else { 0 }
+        } else {
+            self.range = range;
+            if is_lps {
+                self.value -= scaled_range;
+            }
+            self.value
+        };
         let bin_val = (packed & 1) ^ u8::from(is_lps);
         ctx.0 = CONTEXT_TRANSITION[usize::from(packed | (u8::from(is_lps) << 7))];
 
-        // Renormalize
-        self.renormalize()?;
+        if use_local_registers && range != 0 {
+            // Normalize into locals so the common path writes each register once.
+            let shift = range.leading_zeros().saturating_sub(23);
+            let shifted = value << shift;
+            self.range = range << shift;
+            let needed = self.bits_needed + shift as i32;
+            self.value = if needed < 0 {
+                self.bits_needed = needed;
+                shifted
+            } else if shift != 0 {
+                // A substream without any initial bits refills at its first shift.
+                self.refill_value(shifted, needed.min(shift as i32 - 1))
+            } else {
+                shifted
+            };
+        } else if use_local_registers {
+            self.range = range;
+            self.value = value;
+            return Err(CabacError::RenormalizationDiverged);
+        } else {
+            self.renormalize()?;
+        }
 
         #[cfg(feature = "std")]
         if BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed) > 0 {
@@ -388,6 +419,18 @@ impl<'a> CabacDecoder<'a> {
         }
 
         Ok(bin_val)
+    }
+
+    #[inline(never)]
+    fn refill_value(&mut self, mut value: u32, needed: i32) -> u32 {
+        if let Some(&byte) = self.data.get(self.byte_pos) {
+            value |= u32::from(byte) << needed;
+            self.byte_pos += 1;
+        } else {
+            self.overread_bytes = self.overread_bytes.saturating_add(1);
+        }
+        self.bits_needed = needed - 8;
+        value
     }
 
     /// Decode a bypass bin (equal probability).
@@ -856,6 +899,44 @@ mod tests {
                         assert_eq!(actual.decode_bin(&mut context).unwrap(), bin);
                         assert_eq!(context.get_state(), (state, mps));
                         assert_same_decoder(&actual, &expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_bins_match_reference_at_refill_boundaries() {
+        let data = [0xa6, 0x31, 0x75];
+        for bytes in [&data[..], &data[..2]] {
+            for bits_needed in -8..=8 {
+                for state in [0, 17, 63] {
+                    for range in 256..=510u32 {
+                        let lps = u32::from(LPS_TABLE[state][((range >> 6) & 3) as usize]);
+                        let threshold = (range - lps) << 7;
+                        for value in [threshold - 1, threshold + 1] {
+                            let make_decoder = || {
+                                let mut decoder = CabacDecoder::new(bytes).unwrap();
+                                decoder.range = range;
+                                decoder.value = value;
+                                decoder.bits_needed = bits_needed;
+                                decoder
+                            };
+                            let mut actual = make_decoder();
+                            let mut expected = make_decoder();
+                            let mut context = ContextModel((state as u8) << 1);
+                            let bin = if value < threshold {
+                                expected.range = range - lps;
+                                0
+                            } else {
+                                expected.range = lps;
+                                expected.value -= threshold;
+                                1
+                            };
+                            expected.renormalize().unwrap();
+                            assert_eq!(actual.decode_bin(&mut context).unwrap(), bin);
+                            assert_same_decoder(&actual, &expected);
+                        }
                     }
                 }
             }

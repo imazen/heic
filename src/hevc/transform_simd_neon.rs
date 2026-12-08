@@ -3,8 +3,7 @@
 //! Provides NEON paths for:
 //! - IDST 4x4 (native NEON intrinsics)
 //! - IDCT 8x8 (native NEON intrinsics)
-//! - IDCT 16x16 (scalar delegation — 256-bit butterfly too complex for initial port)
-//! - IDCT 32x32 (scalar delegation — same reason)
+//! - IDCT 16x16 and 32x32 (NEON widening butterfly and blocked transpose)
 //! - add_residual_block (native NEON)
 //! - dequantize (native NEON)
 
@@ -445,35 +444,227 @@ pub(crate) fn idct8_neon(
     vst1q_s16((&mut output[56..64]).try_into().unwrap(), f7);
 }
 
-// =============================================================================
-// 16x16 IDCT — delegates to scalar (256-bit butterfly too complex for initial port)
-// =============================================================================
+#[cfg(target_arch = "aarch64")]
+// Each row holds the weights of one odd input across half the butterfly.
+const DCT8_ODD: [[i16; 4]; 4] = [
+    [89, 75, 50, 18],
+    [75, -18, -89, -50],
+    [50, -89, 18, 75],
+    [18, -50, 75, -89],
+];
 
-/// NEON 16x16 IDCT — delegates to scalar implementation.
-///
-/// A native NEON port would process 16-wide rows as 2x int16x8_t with separate
-/// lo/hi butterfly chains. Deferred to a follow-up optimization pass.
+#[cfg(target_arch = "aarch64")]
+const DCT16_ODD: [[i16; 8]; 8] = [
+    [90, 87, 80, 70, 57, 43, 25, 9],
+    [87, 57, 9, -43, -80, -90, -70, -25],
+    [80, 9, -70, -87, -25, 57, 90, 43],
+    [70, -43, -87, 9, 90, 25, -80, -57],
+    [57, -80, -25, 90, -9, -87, 43, 70],
+    [43, -90, 57, 25, -87, 70, 9, -80],
+    [25, -70, 90, -80, 43, 9, -57, 87],
+    [9, -25, 43, -57, 70, -80, 87, -90],
+];
+
+#[cfg(target_arch = "aarch64")]
+const DCT32_ODD: [[i16; 16]; 16] = [
+    [
+        90, 90, 88, 85, 82, 78, 73, 67, 61, 54, 46, 38, 31, 22, 13, 4,
+    ],
+    [
+        90, 82, 67, 46, 22, -4, -31, -54, -73, -85, -90, -88, -78, -61, -38, -13,
+    ],
+    [
+        88, 67, 31, -13, -54, -82, -90, -78, -46, -4, 38, 73, 90, 85, 61, 22,
+    ],
+    [
+        85, 46, -13, -67, -90, -73, -22, 38, 82, 88, 54, -4, -61, -90, -78, -31,
+    ],
+    [
+        82, 22, -54, -90, -61, 13, 78, 85, 31, -46, -90, -67, 4, 73, 88, 38,
+    ],
+    [
+        78, -4, -82, -73, 13, 85, 67, -22, -88, -61, 31, 90, 54, -38, -90, -46,
+    ],
+    [
+        73, -31, -90, -22, 78, 67, -38, -90, -13, 82, 61, -46, -88, -4, 85, 54,
+    ],
+    [
+        67, -54, -78, 38, 85, -22, -90, 4, 90, 13, -88, -31, 82, 46, -73, -61,
+    ],
+    [
+        61, -73, -46, 82, 31, -88, -13, 90, -4, -90, 22, 85, -38, -78, 54, 67,
+    ],
+    [
+        54, -85, -4, 88, -46, -61, 82, 13, -90, 38, 67, -78, -22, 90, -31, -73,
+    ],
+    [
+        46, -90, 38, 54, -90, 31, 61, -88, 22, 67, -85, 13, 73, -82, 4, 78,
+    ],
+    [
+        38, -88, 73, -4, -67, 90, -46, -31, 85, -78, 13, 61, -90, 54, 22, -82,
+    ],
+    [
+        31, -78, 90, -61, 4, 54, -88, 82, -38, -22, 73, -90, 67, -13, -46, 85,
+    ],
+    [
+        22, -61, 85, -90, 73, -38, -4, 46, -78, 90, -82, 54, -13, -31, 67, -88,
+    ],
+    [
+        13, -38, 61, -78, 88, -90, 85, -73, 54, -31, 4, 22, -46, 67, -82, 90,
+    ],
+    [
+        4, -13, 22, -31, 38, -46, 54, -61, 67, -73, 78, -82, 85, -88, 90, -90,
+    ],
+];
+
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn fold_idct_neon<const N: usize, const HALF: usize>(
+    src: &[int16x4_t; N],
+    even: [int32x4_t; HALF],
+    coefficients: &[[i16; HALF]; HALF],
+    terms: usize,
+) -> [int32x4_t; N] {
+    let mut odd = [vdupq_n_s32(0); HALF];
+    for (factor, weights) in src
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .zip(coefficients)
+        .take(terms / 2)
+    {
+        for (accumulator, &weight) in odd.iter_mut().zip(weights) {
+            *accumulator = vmlal_n_s16(*accumulator, *factor, weight);
+        }
+    }
+    let mut output = [vdupq_n_s32(0); N];
+    for (i, (even, odd)) in even.into_iter().zip(odd).enumerate() {
+        output[i] = vaddq_s32(even, odd);
+        output[N - 1 - i] = vsubq_s32(even, odd);
+    }
+    output
+}
+
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn idct4_unscaled_neon(s: [int16x4_t; 4]) -> [int32x4_t; 4] {
+    idct4_columns_neon(vcombine_s16(s[0], s[1]), vcombine_s16(s[2], s[3]))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn idct8_unscaled_neon(src: [int16x4_t; 8], terms: usize) -> [int32x4_t; 8] {
+    let even = idct4_unscaled_neon(core::array::from_fn(|i| src[2 * i]));
+    fold_idct_neon(&src, even, &DCT8_ODD, terms)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn idct16_unscaled_neon(src: [int16x4_t; 16], terms: usize) -> [int32x4_t; 16] {
+    let even = idct8_unscaled_neon(core::array::from_fn(|i| src[2 * i]), terms.div_ceil(2));
+    fold_idct_neon(&src, even, &DCT16_ODD, terms)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn idct32_unscaled_neon(src: [int16x4_t; 32], terms: usize) -> [int32x4_t; 32] {
+    let even = idct16_unscaled_neon(core::array::from_fn(|i| src[2 * i]), terms.div_ceil(2));
+    fold_idct_neon(&src, even, &DCT32_ODD, terms)
+}
+
+#[cfg(target_arch = "aarch64")]
+/// Transform eight columns at a time and transpose each 8×8 output block.
+#[rite]
+fn idct_pass_neon<const N: usize>(
+    token: NeonToken,
+    input: &[i16],
+    output: &mut [i16],
+    shift: i32,
+    butterfly: impl Fn([int16x4_t; N], usize) -> [int32x4_t; N],
+) {
+    let shift = vdupq_n_s32(-shift);
+    for col in (0..N).step_by(8) {
+        let rows: [int16x8_t; N] =
+            core::array::from_fn(|row| vld1q_s16(input[row * N + col..].first_chunk().unwrap()));
+        // Trailing all-zero rows contribute nothing to either half.
+        let terms = rows
+            .iter()
+            .rposition(|&row| vmaxvq_u16(vreinterpretq_u16_s16(row)) != 0)
+            .map_or(0, |row| row + 1);
+        if terms <= 1 {
+            // With only the DC term, every output in a lane has the same value.
+            let round = |dc| vrshlq_s32(vshlq_n_s32::<6>(vmovl_s16(dc)), shift);
+            let values = vqmovn_high_s32(
+                vqmovn_s32(round(vget_low_s16(rows[0]))),
+                round(vget_high_s16(rows[0])),
+            );
+            let mut values_by_lane = [0; 8];
+            vst1q_s16(&mut values_by_lane, values);
+            for (lane, value) in values_by_lane.into_iter().enumerate() {
+                let offset = (col + lane) * N;
+                output[offset..offset + N].fill(value);
+            }
+            continue;
+        }
+        let lo = butterfly(rows.map(|row| vget_low_s16(row)), terms);
+        let hi = butterfly(rows.map(|row| vget_high_s16(row)), terms);
+        for row in (0..N).step_by(8) {
+            let [a, b, c, d, e, f, g, h] = core::array::from_fn(|lane| {
+                let index = row + lane;
+                vqmovn_high_s32(
+                    vqmovn_s32(vrshlq_s32(lo[index], shift)),
+                    vrshlq_s32(hi[index], shift),
+                )
+            });
+            let (a, b, c, d, e, f, g, h) = transpose_8x8_neon(token, a, b, c, d, e, f, g, h);
+            for (lane, pixels) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
+                let offset = (col + lane) * N + row;
+                vst1q_s16(output[offset..].first_chunk_mut().unwrap(), pixels);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
 pub(crate) fn idct16_neon(
-    _token: NeonToken,
+    token: NeonToken,
     coeffs: &[i16; 256],
     output: &mut [i16; 256],
     bit_depth: u8,
 ) {
-    super::transform::idct16_inner(coeffs, output, bit_depth);
+    let mut intermediate = [0; 256];
+    idct_pass_neon::<16>(token, coeffs, &mut intermediate, 7, |src, terms| {
+        idct16_unscaled_neon(src, terms)
+    });
+    idct_pass_neon::<16>(
+        token,
+        &intermediate,
+        output,
+        20 - i32::from(bit_depth),
+        |src, terms| idct16_unscaled_neon(src, terms),
+    );
 }
 
-// =============================================================================
-// 32x32 IDCT — delegates to scalar (same rationale)
-// =============================================================================
-
-/// NEON 32x32 IDCT — delegates to scalar implementation.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
 pub(crate) fn idct32_neon(
-    _token: NeonToken,
+    token: NeonToken,
     coeffs: &[i16; 1024],
     output: &mut [i16; 1024],
     bit_depth: u8,
 ) {
-    super::transform::idct32_inner(coeffs, output, bit_depth);
+    let mut intermediate = [0; 1024];
+    idct_pass_neon::<32>(token, coeffs, &mut intermediate, 7, |src, terms| {
+        idct32_unscaled_neon(src, terms)
+    });
+    idct_pass_neon::<32>(
+        token,
+        &intermediate,
+        output,
+        20 - i32::from(bit_depth),
+        |src, terms| idct32_unscaled_neon(src, terms),
+    );
 }
 
 // =============================================================================
@@ -592,5 +783,50 @@ pub(super) fn dequantize_scaled_neon(
         let hi = vmull_high_s16(values, factors);
         let lo = vqmovn_s32(vqrshlq_s32(lo, shift));
         vst1q_s16(coeffs, vqmovn_high_s32(lo, vqrshlq_s32(hi, shift)));
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod large_idct_tests {
+    use super::*;
+
+    fn compare<const N: usize>(
+        size: usize,
+        neon: impl Fn(NeonToken, &[i16; N], &mut [i16; N], u8),
+        scalar: impl Fn(&[i16; N], &mut [i16; N], u8),
+    ) {
+        let token = NeonToken::summon().expect("AArch64 NEON");
+        let mut state = 1u32;
+        let dense = core::array::from_fn(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i16
+        });
+        for depth in 8..=16 {
+            let mut actual = [0; N];
+            let mut expected = [0; N];
+            neon(token, &dense, &mut actual, depth);
+            scalar(&dense, &mut expected, depth);
+            assert_eq!(actual, expected, "dense {size}-point IDCT at {depth} bits");
+            for row in 0..size {
+                let mut coeffs = [0; N];
+                coeffs[row * size + (row * 11) % size] = if row.is_multiple_of(2) {
+                    i16::MIN
+                } else {
+                    i16::MAX
+                };
+                neon(token, &coeffs, &mut actual, depth);
+                scalar(&coeffs, &mut expected, depth);
+                assert_eq!(
+                    actual, expected,
+                    "sparse {size}-point IDCT at row {row}, {depth} bits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_idcts_match_scalar_for_dense_and_sparse_coefficients() {
+        compare(16, idct16_neon, super::super::transform::idct16_inner);
+        compare(32, idct32_neon, super::super::transform::idct32_inner);
     }
 }

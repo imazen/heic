@@ -78,6 +78,20 @@ impl D3d11VaBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Decode equally configured tiles in their input order with two staging textures.
+    ///
+    /// The consumer receives each frame once its staging copy is complete.
+    #[cfg(target_os = "windows")]
+    pub fn decode_tile_stream<'data>(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: impl IntoIterator<Item = &'data [u8]>,
+        stop: &dyn enough::Stop,
+        consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.inner.decode_tile_stream(config, tiles, stop, consume)
+    }
 }
 
 impl HevcBackend for D3d11VaBackend {

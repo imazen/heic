@@ -1453,11 +1453,7 @@ impl<'a> DecodeRequest<'a> {
             self.apply_orientation,
             Some(self.layout),
         )?;
-        #[cfg(all(
-            feature = "parallel",
-            feature = "fast-transpose",
-            feature = "backend-rust"
-        ))]
+        #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
         if let decode::DecodedPrimary::Packed(output) = decoded {
             return Ok(output);
         }

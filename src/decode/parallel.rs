@@ -10,6 +10,12 @@ use whereat::{ResultAtExt, at};
 use super::grid_chroma_subsampling;
 use crate::{DecoderConfig, HeicError, PixelLayout, Result};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use archmage::{NeonToken, SimdToken};
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod neon;
+
 const WORKER_LIMIT_WITHOUT_CPU_COUNT: usize = 16;
 
 /// Reuse a pool for an explicit thread limit across decode requests.
@@ -186,12 +192,44 @@ pub(super) fn convert_420_to_rgba(
     swap_red_blue: bool,
     output: &mut [u8],
 ) {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if !swap_red_blue
+        && width.is_multiple_of(8)
+        && top.is_multiple_of(2)
+        && frame.crop_left.is_multiple_of(2)
+        && output.len().is_multiple_of(width * 8)
+        && let Some(token) = NeonToken::summon()
+    {
+        let color = (full_range, matrix);
+        if frame.bit_depth == 8 {
+            neon::convert_pairs::<false>(token, frame, top, width, color, output);
+        } else {
+            neon::convert_pairs::<true>(token, frame, top, width, color, output);
+        }
+        return;
+    }
+    convert_420_rgba_rows(
+        frame,
+        top,
+        (full_range, matrix),
+        swap_red_blue,
+        output.chunks_exact_mut(width * 4),
+    );
+}
+
+pub(super) fn convert_420_rgba_rows<'a>(
+    frame: &crate::hevc::DecodedFrame,
+    top: u32,
+    (full_range, matrix): (bool, u8),
+    swap_red_blue: bool,
+    rows: impl IntoIterator<Item = &'a mut [u8]>,
+) {
     const CHUNK_PIXELS: usize = 512;
     let mut scratch = [0; CHUNK_PIXELS * 3];
     let y_stride = frame.y_stride();
     let c_stride = frame.c_stride();
     let shift = u32::from(frame.bit_depth - 8);
-    for (offset, row) in output.chunks_exact_mut(width * 4).enumerate() {
+    for (offset, row) in rows.into_iter().enumerate() {
         let y = top + offset as u32;
         for (chunk, target) in row.chunks_mut(CHUNK_PIXELS * 4).enumerate() {
             let count = target.len() / 4;
@@ -352,11 +390,35 @@ pub(super) fn for_each_rust_tile(
     stop: &dyn Stop,
     consume: impl Fn(usize, &crate::hevc::DecodedFrame) -> Result<bool> + Sync,
 ) -> Result<bool> {
+    for_each_rust_tile_with(
+        data,
+        config,
+        workers,
+        stop,
+        || (),
+        |(), index, tile| consume(index, tile),
+    )
+}
+
+/// Give each tile worker its own scratch state for the lifetime of the job.
+pub(super) fn for_each_rust_tile_with<S>(
+    data: &[Cow<'_, [u8]>],
+    config: &crate::heif::HevcDecoderConfig,
+    workers: usize,
+    stop: &dyn Stop,
+    prepare: impl Fn() -> S + Sync,
+    consume: impl Fn(&mut S, usize, &crate::hevc::DecodedFrame) -> Result<bool> + Sync,
+) -> Result<bool> {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     if workers == 1 {
+        let mut scratch = prepare();
         for (index, tile_data) in data.iter().enumerate() {
-            if !consume(index, &decode_rust_tile(config, tile_data, stop)?)? {
+            if !consume(
+                &mut scratch,
+                index,
+                &decode_rust_tile(config, tile_data, stop)?,
+            )? {
                 return Ok(false);
             }
         }
@@ -368,13 +430,14 @@ pub(super) fn for_each_rust_tile(
     (0..workers)
         .into_par_iter()
         .try_for_each(|_| -> Result<()> {
+            let mut scratch = prepare();
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(tile_data) = data.get(index) else {
                     return Ok(());
                 };
                 let accepted = decode_rust_tile(config, tile_data, stop)
-                    .and_then(|tile| consume(index, &tile))
+                    .and_then(|tile| consume(&mut scratch, index, &tile))
                     .inspect_err(|_| {
                         next.fetch_max(data.len(), Ordering::Relaxed);
                     })?;

@@ -10,6 +10,8 @@ use super::picture::{
     DecodedFrame,
 };
 use super::slice::PredMode;
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+use archmage::SimdToken;
 
 #[cfg(feature = "std")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,7 +393,17 @@ pub fn apply_deblocking_filter(
 
                     let bs = compute_bs(x, y, true, is_tb_edge, &inter_ctx);
                     if bs > 0 {
-                        filter_edge_luma(frame, x, y, true, qp_p, qp_q, beta_offset, tc_offset, bs);
+                        filter_edge_luma::<true>(
+                            frame,
+                            x,
+                            y,
+                            true,
+                            qp_p,
+                            qp_q,
+                            beta_offset,
+                            tc_offset,
+                            bs,
+                        );
                     }
                 }
             }
@@ -423,7 +435,7 @@ pub fn apply_deblocking_filter(
 
                     let bs = compute_bs(x, y, false, is_tb_edge, &inter_ctx);
                     if bs > 0 {
-                        filter_edge_luma(
+                        filter_edge_luma::<true>(
                             frame,
                             x,
                             y,
@@ -455,7 +467,7 @@ pub fn apply_deblocking_filter(
 ///
 /// Uses direct plane access with stride-based indexing to avoid per-sample bounds checks.
 #[allow(clippy::too_many_arguments)]
-fn filter_edge_luma(
+fn filter_edge_luma<const SIMD: bool>(
     frame: &mut DecodedFrame,
     x: u32,
     y: u32,
@@ -505,6 +517,34 @@ fn filter_edge_luma(
     }
     let last_q = base_q + 3 * step_along + 3 * step_across;
     if last_q >= plane.len() {
+        return;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    if SIMD
+        && bit_depth <= 10
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::NeonToken::summon()
+        && super::deblock_neon::filter_luma_neon(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
         return;
     }
 
@@ -874,5 +914,91 @@ fn apply_chroma_deblocking(
             x += x_step_horiz;
         }
         y += y_step_horiz;
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_vendor = "apple"))]
+#[test]
+fn neon_luma_edges_match_scalar() {
+    let token = archmage::NeonToken::summon().expect("AArch64 NEON");
+    const WIDTH: usize = 21;
+    const HEIGHT: usize = 17;
+    const EDGE: usize = 8;
+
+    for bit_depth in 8..=10 {
+        let scale = 1 << (bit_depth - 8);
+        for vertical in [false, true] {
+            let mut changed_edges = [0; 2];
+            let mut reference =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            let mut candidate =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            for smooth in [false, true] {
+                for seed in 0..100usize {
+                    let middle = (seed * 47 + 19) % 240;
+                    for (index, sample) in reference.y_plane.iter_mut().enumerate() {
+                        let (x, y) = (index % WIDTH, index / WIDTH);
+                        let across = if vertical { x } else { y };
+                        let along = if vertical { y } else { x };
+                        let variation = if smooth { 3 } else { 7 + seed % 16 };
+                        let noise = (across * 73 + along * 31 + seed * 43) % variation;
+                        let boundary_step = usize::from(across >= EDGE) * (seed % 33);
+                        *sample = ((middle + noise + boundary_step).min(255) * scale) as u16;
+                    }
+                    candidate.y_plane.copy_from_slice(&reference.y_plane);
+                    let max = (1_i16 << bit_depth) - 1;
+                    let qp: i32 = 37 + (seed % 15) as i32;
+                    let beta = BETA_PRIME[qp as usize] as i16 * scale as i16;
+                    let tc = TC_PRIME[(qp + 2) as usize] as i16 * scale as i16;
+                    let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+                    assert!(super::deblock_neon::filter_luma_neon(
+                        token,
+                        &mut candidate.y_plane,
+                        base,
+                        WIDTH,
+                        vertical,
+                        beta,
+                        tc,
+                        max,
+                    ));
+                    if candidate.y_plane != reference.y_plane {
+                        changed_edges[usize::from(smooth)] += 1;
+                    }
+                    filter_edge_luma::<false>(
+                        &mut reference,
+                        EDGE as u32,
+                        EDGE as u32,
+                        vertical,
+                        qp,
+                        qp,
+                        0,
+                        0,
+                        2,
+                    );
+                    assert_eq!(
+                        candidate.y_plane, reference.y_plane,
+                        "depth {bit_depth}, vertical {vertical}, smooth {smooth}, seed {seed}"
+                    );
+                }
+            }
+            assert!(changed_edges.into_iter().all(|count| count > 0));
+            let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+            candidate.y_plane[base] = u16::MAX;
+            let previous = candidate.y_plane.clone();
+            assert!(!super::deblock_neon::filter_luma_neon(
+                token,
+                &mut candidate.y_plane,
+                base,
+                WIDTH,
+                vertical,
+                64,
+                24,
+                (1_i16 << bit_depth) - 1,
+            ));
+            assert_eq!(
+                candidate.y_plane, previous,
+                "out-of-range sample leaves the fallback intact"
+            );
+        }
     }
 }

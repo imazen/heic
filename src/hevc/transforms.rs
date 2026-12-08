@@ -15,9 +15,6 @@ use super::Result;
 use crate::error::HevcError;
 use whereat::at;
 
-#[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
-use archmage::prelude::*;
-
 /// Spatial-transform methods (`mirror_*`, `rotate_*`) on a [`DecodedFrame`].
 ///
 /// Implemented for `DecodedFrame` directly; consumers reach the methods via
@@ -316,18 +313,6 @@ fn rotate_plane<const CLOCKWISE: bool>(
         return Ok(dst);
     }
 
-    #[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
-    if w >= 8
-        && h >= 8
-        && let Some(src) = src.get(..len)
-        && let Some(token) = Wasm128Token::summon()
-    {
-        rotate_plane_wasm::<CLOCKWISE>(
-            token, src, w as usize, h as usize, w as usize, h as usize, &mut dst,
-        );
-        return Ok(dst);
-    }
-
     #[cfg(not(all(
         feature = "parallel",
         feature = "fast-transpose",
@@ -410,32 +395,6 @@ pub(crate) fn orient_plane_into(
     dst_stride: usize,
     clockwise: bool,
 ) -> Result<()> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let w = width as usize;
-        let h = height as usize;
-        let fits = |width: usize, height: usize, stride: usize, len: usize| {
-            stride >= width
-                && (height - 1)
-                    .checked_mul(stride)
-                    .and_then(|last_row| last_row.checked_add(width))
-                    .is_some_and(|required| required <= len)
-        };
-        if w >= 8
-            && h >= 8
-            && let Some(token) = Wasm128Token::summon()
-            && fits(w, h, src_stride, src.len())
-            && fits(h, w, dst_stride, dst.len())
-        {
-            if clockwise {
-                rotate_plane_wasm::<true>(token, src, w, h, src_stride, dst_stride, dst);
-            } else {
-                rotate_plane_wasm::<false>(token, src, w, h, src_stride, dst_stride, dst);
-            }
-            return Ok(());
-        }
-    }
-
     use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
     use zenpixels_convert::orient::apply_orientation_into;
 
@@ -463,56 +422,6 @@ pub(crate) fn orient_plane_into(
     };
     apply_orientation_into(&src, orientation, &mut dst)
         .map_err(|_| at!(HevcError::DimensionOverflow))
-}
-
-/// Rotate complete 8x8 tiles in registers, then copy the trailing rows and columns.
-#[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
-#[arcane]
-fn rotate_plane_wasm<const CLOCKWISE: bool>(
-    _token: Wasm128Token,
-    src: &[u16],
-    width: usize,
-    height: usize,
-    src_stride: usize,
-    dst_stride: usize,
-    dst: &mut [u16],
-) {
-    use super::transform_simd::transpose_8x8_wasm;
-    use safe_unaligned_simd::wasm32::{v128_load, v128_store};
-
-    let tile_width = width / 8 * 8;
-    let tile_height = height / 8 * 8;
-    for y in (0..tile_height).step_by(8) {
-        for x in (0..tile_width).step_by(8) {
-            let rows = core::array::from_fn(|i| {
-                let row = if CLOCKWISE { y + 7 - i } else { y + i };
-                let start = row * src_stride + x;
-                v128_load::<[u16; 8]>(src[start..start + 8].try_into().unwrap())
-            });
-            let columns = transpose_8x8_wasm(&rows);
-            let (dx, dy) = if CLOCKWISE {
-                (height - y - 8, x)
-            } else {
-                (y, width - x - 8)
-            };
-            for (i, column) in columns.into_iter().enumerate() {
-                let row = if CLOCKWISE { dy + i } else { dy + 7 - i };
-                let start = row * dst_stride + dx;
-                v128_store::<[u16; 8]>((&mut dst[start..start + 8]).try_into().unwrap(), column);
-            }
-        }
-    }
-    for y in 0..height {
-        let start_x = if y < tile_height { tile_width } else { 0 };
-        for x in start_x..width {
-            let (dx, dy) = if CLOCKWISE {
-                (height - 1 - y, x)
-            } else {
-                (y, width - 1 - x)
-            };
-            dst[dy * dst_stride + dx] = src[y * src_stride + x];
-        }
-    }
 }
 
 /// Alpha is registered to the visible rectangle and has no coded padding.

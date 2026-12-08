@@ -675,6 +675,31 @@ pub(crate) fn idct32_inner(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_d
     }
 }
 
+/// The caller has established that columns COLUMNS through 31 are zero.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn idct32_narrow_columns<const COLUMNS: usize>(
+    coeffs: &[i16; 1024],
+    output: &mut [i16; 1024],
+    bit_depth: u8,
+) {
+    let mut intermediate = [[0i32; COLUMNS]; 32];
+    for col in 0..COLUMNS {
+        let src = core::array::from_fn(|row| i32::from(coeffs[row * 32 + col]));
+        for (row, value) in intermediate.iter_mut().zip(idct32_1d(src, 7)) {
+            row[col] = value;
+        }
+    }
+    let shift = 20 - i32::from(bit_depth);
+    for (source, output) in intermediate.into_iter().zip(output.as_chunks_mut::<32>().0) {
+        let mut values = [0; 32];
+        values[..COLUMNS].copy_from_slice(&source);
+        let row = idct32_1d(values, shift);
+        for (sample, value) in output.iter_mut().zip(row) {
+            *sample = value as i16;
+        }
+    }
+}
+
 /// Dequantization parameters
 #[derive(Debug, Clone, Copy)]
 pub struct DequantParams {
@@ -986,6 +1011,29 @@ mod tests {
     }
 
     /// DC-only input through each IDCT produces a uniform block.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn idct32_sparse_columns_match_scalar_at_both_cutoffs() {
+        for bit_depth in [8, 10, 12, 16] {
+            for width in [8, 16] {
+                let mut coefficients = [0; 1024];
+                for (y, row) in coefficients.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                    for (x, sample) in row[..width].iter_mut().enumerate() {
+                        *sample = if (x + y).is_multiple_of(2) {
+                            i16::MAX - (x * y) as i16
+                        } else {
+                            i16::MIN + (x * y) as i16
+                        };
+                    }
+                }
+                let (mut actual, mut expected) = ([0; 1024], [0; 1024]);
+                idct32(&coefficients, &mut actual, bit_depth);
+                idct32_inner(&coefficients, &mut expected, bit_depth);
+                assert_eq!(actual, expected, "{width} columns at {bit_depth} bits");
+            }
+        }
+    }
+
     #[test]
     fn idct_dc_only_is_uniform() {
         let mut c8 = [0i16; 64];

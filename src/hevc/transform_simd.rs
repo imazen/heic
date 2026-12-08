@@ -4,9 +4,9 @@
 //! The key operation is `_mm256_madd_epi16`: multiply 16 pairs of i16, sum adjacent
 //! pairs → 8 i32. This perfectly matches the DCT butterfly's multiply-accumulate pattern.
 //!
-//! wasm32: Uses 128-bit SIMD (`v128`) with i32x4 multiply-accumulate for IDST4 and IDCT8.
-//! Since wasm128 lacks `madd_epi16`, the butterfly uses i32x4 arithmetic (widen, multiply,
-//! add/sub) processing 4 columns in parallel per pass. IDCT16/32 delegate to scalar.
+//! wasm32: IDST4 and IDCT8 use `v128` with four columns of i32 arithmetic per pass.
+//! IDCT16 uses the scalar butterfly. IDCT32 can reduce both passes when the input
+//! has empty columns.
 
 // The `#[arcane]` macro generates multiple function variants for SIMD dispatch;
 // the allow attribute on individual functions does not propagate to generated code.
@@ -1671,8 +1671,7 @@ pub(crate) fn idst4_wasm128(
 
 // --- WASM128 IDCT 8x8 ---
 // Two-pass (vertical + horizontal) with 8x8 transpose.
-// Each 1D pass processes 4 columns at a time using i32x4 arithmetic (two iterations
-// per pass to cover all 8 columns), since wasm128 lacks madd_epi16.
+// Each 1D pass processes four columns at a time using i32x4 arithmetic.
 
 /// IDCT8 1D pass on 4 columns. Takes the 8 input rows as v128 i32x4 values.
 /// Returns 8 output rows as i32x4 values.
@@ -1760,7 +1759,7 @@ fn idct8_1d_4col_wasm(src: [v128; 8], shift: u32, add: v128) -> [v128; 8] {
 /// Uses the same 3-phase interleave approach as the SSE/NEON versions.
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-pub(crate) fn transpose_8x8_wasm(rows: &[v128; 8]) -> [v128; 8] {
+fn transpose_8x8_wasm(rows: &[v128; 8]) -> [v128; 8] {
     // Phase 1: interleave 16-bit pairs
     let t0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rows[0], rows[1]);
     let t1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rows[0], rows[1]);
@@ -1852,9 +1851,8 @@ pub(crate) fn idct8_wasm128(
 }
 
 // --- WASM128 IDCT 16x16 and 32x32 ---
-// Delegate to scalar _inner functions. The 16/32-point butterflies are hundreds of
-// lines of multiply-accumulate that don't benefit much from 4-wide i32 SIMD without
-// madd. LLVM auto-vectorizes the scalar loops when targeting simd128.
+// The compiler vectorizes the scalar butterflies for SIMD128. Detect empty
+// columns with SIMD before choosing a full or narrow 32-point pass.
 
 /// WASM128 16x16 IDCT — delegates to scalar inner implementation.
 #[cfg(target_arch = "wasm32")]
@@ -1867,15 +1865,29 @@ pub(crate) fn idct16_wasm128(
     super::transform::idct16_inner(coeffs, output, bit_depth);
 }
 
-/// WASM128 32x32 IDCT — delegates to scalar inner implementation.
+/// Omit trailing empty columns from both passes of a sparse transform.
 #[cfg(target_arch = "wasm32")]
+#[arcane]
 pub(crate) fn idct32_wasm128(
     _token: Wasm128Token,
     coeffs: &[i16; 1024],
     output: &mut [i16; 1024],
     bit_depth: u8,
 ) {
-    super::transform::idct32_inner(coeffs, output, bit_depth);
+    let mut rows = coeffs.as_chunks::<32>().0.iter();
+    let upper_half_empty = rows.clone().all(|row| {
+        let lo = v128_load::<[i16; 8]>(row[16..24].try_into().unwrap());
+        let hi = v128_load::<[i16; 8]>(row[24..32].try_into().unwrap());
+        !v128_any_true(v128_or(lo, hi))
+    });
+    if !upper_half_empty {
+        super::transform::idct32_inner(coeffs, output, bit_depth);
+    } else if rows.all(|row| !v128_any_true(v128_load::<[i16; 8]>(row[8..16].try_into().unwrap())))
+    {
+        super::transform::idct32_narrow_columns::<8>(coeffs, output, bit_depth);
+    } else {
+        super::transform::idct32_narrow_columns::<16>(coeffs, output, bit_depth);
+    }
 }
 
 // --- WASM128 dequantize ---

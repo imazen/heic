@@ -300,6 +300,18 @@ impl DecoderSession {
         crop_x: u32,
         crop_y: u32,
     ) -> Result<crate::dxva_read::OutputPlanes, BackendError> {
+        readback.queue_copy();
+        self.map_readback(readback, visible_w, visible_h, crop_x, crop_y)
+    }
+
+    pub(crate) fn map_readback(
+        &self,
+        readback: &crate::dxva_read::Readback,
+        visible_w: u32,
+        visible_h: u32,
+        crop_x: u32,
+        crop_y: u32,
+    ) -> Result<crate::dxva_read::OutputPlanes, BackendError> {
         readback.read(
             self.output_format,
             self.width,

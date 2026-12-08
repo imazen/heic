@@ -140,6 +140,8 @@ pub struct CoeffBuffer {
     pub log2_size: u8,
     /// Number of non-zero coefficients
     pub num_nonzero: u16,
+    #[cfg(target_arch = "wasm32")]
+    active_end: usize,
 }
 
 impl Default for CoeffBuffer {
@@ -148,6 +150,8 @@ impl Default for CoeffBuffer {
             coeffs: [0; MAX_COEFF],
             log2_size: 2,
             num_nonzero: 0,
+            #[cfg(target_arch = "wasm32")]
+            active_end: 0,
         }
     }
 }
@@ -158,7 +162,19 @@ impl CoeffBuffer {
     pub fn reset(&mut self, log2_size: u8) {
         self.log2_size = log2_size;
         self.num_nonzero = 0;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.coeffs[..self.active_end].fill(0);
+            self.active_end = 0;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         self.coeffs[..1 << (2 * log2_size)].fill(0);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn dequantization_len(&self) -> usize {
+        // Round up to a SIMD vector. The unused tail remains zero.
+        self.active_end.next_multiple_of(8)
     }
 
     /// Get the transform size
@@ -189,6 +205,20 @@ impl CoeffBuffer {
     pub fn is_zero(&self) -> bool {
         self.num_nonzero == 0
     }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[test]
+fn coefficient_reset_clears_the_previous_transform_prefix() {
+    let mut buffer = CoeffBuffer::default();
+    buffer.reset(5);
+    buffer.coeffs[99] = 7;
+    buffer.active_end = 100;
+    assert_eq!(buffer.dequantization_len(), 104);
+
+    buffer.reset(2);
+    assert_eq!(buffer.dequantization_len(), 0);
+    assert!(buffer.coeffs.iter().all(|&coefficient| coefficient == 0));
 }
 
 /// Decode residual coefficients into a freshly zeroed buffer for this transform unit.
@@ -372,7 +402,6 @@ pub fn decode_residual(
         // position. Keep their positions in that order for the later passes.
         let mut sig_positions = [0u8; 16];
         let mut num_coeffs = 0usize;
-        let mut can_infer_dc = infer_sb_dc_sig;
 
         // Determine the last position to check
         // For last sub-block: start from last_pos_in_sb (the known last significant coeff)
@@ -381,7 +410,6 @@ pub fn decode_residual(
             // Set the known last significant coefficient (no need to decode sig_coeff_flag)
             sig_positions[0] = start_pos;
             num_coeffs = 1;
-            can_infer_dc = false; // Can't infer DC if we have other coeffs
             // Then check positions from start_pos-1 down to 1
             start_pos.saturating_sub(1)
         } else {
@@ -411,18 +439,16 @@ pub fn decode_residual(
                     _byte_pos
                 );
             }
-            if sig {
-                sig_positions[num_coeffs] = n;
-                num_coeffs += 1;
-                can_infer_dc = false; // Found a coefficient, can't infer DC
-            }
+            // A zero flag leaves this slot free for the next position.
+            sig_positions[num_coeffs] = n;
+            num_coeffs += usize::from(sig);
         }
 
         // Handle DC coefficient (position 0)
         // Per H.265: if sub-block is coded but no other coefficients found,
         // DC is inferred to be significant (otherwise the sub-block would be all zeros)
         if start_pos > 0 {
-            if can_infer_dc {
+            if infer_sb_dc_sig && num_coeffs == 0 {
                 sig_positions[num_coeffs] = 0;
                 num_coeffs += 1;
                 if rc_trace {
@@ -575,28 +601,31 @@ pub fn decode_residual(
         let mut rice_param = 0u8;
 
         let coeff_values = &mut coeff_values[..num_coeffs];
-        for (i, level) in coeff_values.iter_mut().enumerate() {
-            if needs_remaining & (1 << i) != 0 {
-                let base = *level;
-                let (remaining, new_rice) =
-                    decode_coeff_abs_level_remaining(cabac, rice_param, base)?;
-                if rc_trace {
-                    let (_range, _, _) = cabac.get_state_extended();
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    rc_eprintln!(
-                        "{_rcp}_REM n={} base={} rice={} rem={} final={} range={} byte={}",
-                        sig_positions[i],
-                        base,
-                        rice_param,
-                        remaining,
-                        base + remaining,
-                        _range,
-                        _byte_pos
-                    );
-                }
-                rice_param = new_rice;
-                *level = base.saturating_add(remaining);
+        // Discard bits beyond the significant coefficients, then visit the
+        // set bits in scan order so the Rice parameter follows the stream.
+        needs_remaining &= u16::MAX >> (u16::BITS as usize - num_coeffs);
+        while needs_remaining != 0 {
+            let i = needs_remaining.trailing_zeros() as usize;
+            needs_remaining &= needs_remaining - 1;
+            let level = &mut coeff_values[i];
+            let base = *level;
+            let (remaining, new_rice) = decode_coeff_abs_level_remaining(cabac, rice_param, base)?;
+            if rc_trace {
+                let (_range, _, _) = cabac.get_state_extended();
+                let (_byte_pos, _, _) = cabac.get_position();
+                rc_eprintln!(
+                    "{_rcp}_REM n={} base={} rice={} rem={} final={} range={} byte={}",
+                    sig_positions[i],
+                    base,
+                    rice_param,
+                    remaining,
+                    base + remaining,
+                    _range,
+                    _byte_pos
+                );
             }
+            rice_param = new_rice;
+            *level = base.saturating_add(remaining);
         }
 
         if sign_hidden {
@@ -618,6 +647,13 @@ pub fn decode_residual(
                 let (_byte_pos, _, _) = cabac.get_position();
                 debug::track_large_coeff(_byte_pos);
             }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The bottom row bounds every write from this sub-block.
+            let block_end = (usize::from(sb_y) * 4 + 3) * size as usize + usize::from(sb_x) * 4 + 4;
+            buffer.active_end = buffer.active_end.max(block_end);
         }
 
         // Update prev_subblock_had_gt1 for the next subblock (lower scan index)

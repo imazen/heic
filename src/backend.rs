@@ -176,13 +176,17 @@ pub fn recommended_backends() -> Vec<Backend> {
 impl Backend {
     fn needs_parsed_pps(self) -> bool {
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-        if self == Self::Vaapi {
-            return true;
+        {
+            self == Self::Vaapi
         }
         #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
-        if self == Self::D3d11va {
-            return true;
+        {
+            self == Self::D3d11va
         }
+        #[cfg(not(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-d3d11va", target_os = "windows")
+        )))]
         false
     }
 
@@ -301,6 +305,9 @@ use heic_backend_mediacodec::MediaCodecBackend as NativeTileBatch;
 #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
 use heic_backend_vaapi::VaApiBackend as NativeTileBatch;
 
+#[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+use heic_backend_d3d11va::D3d11VaBackend as NativeTileBatch;
+
 /// Retain native decode sessions across the tiles of one grid.
 pub(crate) struct TileDecoder<'a> {
     backends: &'a [Backend],
@@ -308,14 +315,18 @@ pub(crate) struct TileDecoder<'a> {
     multi_tile: bool,
     #[cfg(any(
         all(feature = "backend-vaapi", target_os = "linux"),
-        all(feature = "backend-mediacodec", target_os = "android")
+        all(feature = "backend-mediacodec", target_os = "android"),
+        all(feature = "backend-d3d11va", target_os = "windows")
     ))]
     native_batch: Option<NativeTileBatch>,
     #[cfg(any(
         all(feature = "backend-vaapi", target_os = "linux"),
-        all(feature = "backend-mediacodec", target_os = "android")
+        all(feature = "backend-mediacodec", target_os = "android"),
+        all(feature = "backend-d3d11va", target_os = "windows")
     ))]
     native_batch_rejected: bool,
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    recycled_frames: Option<std::sync::mpsc::Receiver<DecodedFrame>>,
 }
 
 impl<'a> TileDecoder<'a> {
@@ -326,15 +337,34 @@ impl<'a> TileDecoder<'a> {
             multi_tile,
             #[cfg(any(
                 all(feature = "backend-vaapi", target_os = "linux"),
-                all(feature = "backend-mediacodec", target_os = "android")
+                all(feature = "backend-mediacodec", target_os = "android"),
+                all(feature = "backend-d3d11va", target_os = "windows")
             ))]
             native_batch: None,
             #[cfg(any(
                 all(feature = "backend-vaapi", target_os = "linux"),
-                all(feature = "backend-mediacodec", target_os = "android")
+                all(feature = "backend-mediacodec", target_os = "android"),
+                all(feature = "backend-d3d11va", target_os = "windows")
             ))]
             native_batch_rejected: false,
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            recycled_frames: None,
         }
+    }
+
+    #[cfg(all(
+        feature = "backend-mediacodec",
+        feature = "fast-transpose",
+        feature = "parallel",
+        target_arch = "x86_64",
+        target_os = "android"
+    ))]
+    pub(crate) fn with_recycled_frames(
+        mut self,
+        frames: std::sync::mpsc::Receiver<DecodedFrame>,
+    ) -> Self {
+        self.recycled_frames = Some(frames);
+        self
     }
 
     #[cfg(feature = "parallel")]
@@ -361,21 +391,26 @@ impl<'a> TileDecoder<'a> {
     ) -> Result<()> {
         #[cfg(any(
             all(feature = "backend-vaapi", target_os = "linux"),
-            all(feature = "backend-mediacodec", target_os = "android")
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
         ))]
         let mut next = 0;
         #[cfg(not(any(
             all(feature = "backend-vaapi", target_os = "linux"),
-            all(feature = "backend-mediacodec", target_os = "android")
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
         )))]
         let next = 0;
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
         let (batch_backend, new_batch) = (Backend::Vaapi, NativeTileBatch::new);
         #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
         let (batch_backend, new_batch) = (Backend::MediaCodec, NativeTileBatch::for_grid);
+        #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+        let (batch_backend, new_batch) = (Backend::D3d11va, NativeTileBatch::new);
         #[cfg(any(
             all(feature = "backend-vaapi", target_os = "linux"),
-            all(feature = "backend-mediacodec", target_os = "android")
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
         ))]
         if self.backends.first() == Some(&batch_backend)
             && !self.native_batch_rejected
@@ -389,44 +424,94 @@ impl<'a> TileDecoder<'a> {
                 .div_ceil(64)
                 .saturating_mul(u64::from(params.coded_height).div_ceil(64))
                 .saturating_mul(64 * 64 * 16);
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            let queue_limit = NativeTileBatch::MAX_IN_FLIGHT_TILES as u64;
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            let queue_limit = NativeTileBatch::MAX_TILE_BATCH as u64;
+            #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+            let queue_limit = 2;
             let batch_size = scratch_budget
                 .checked_div(surface_bytes)
                 .unwrap_or(0)
-                .min(NativeTileBatch::MAX_TILE_BATCH as u64) as usize;
+                .min(queue_limit) as usize;
             if batch_size > 1 {
-                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+                #[cfg(any(
+                    all(feature = "backend-vaapi", target_os = "linux"),
+                    all(feature = "backend-d3d11va", target_os = "windows")
+                ))]
                 let pps = extract_pps(config);
-                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+                #[cfg(any(
+                    all(feature = "backend-vaapi", target_os = "linux"),
+                    all(feature = "backend-d3d11va", target_os = "windows")
+                ))]
                 let params = HvccParams {
                     pps: pps.as_ref(),
                     ..params
                 };
                 let backend = self.native_batch.get_or_insert_with(new_batch);
-                let mut payloads = [&[][..]; NativeTileBatch::MAX_TILE_BATCH];
-                for tiles in tiles.chunks(batch_size) {
-                    for (payload, tile) in payloads.iter_mut().zip(tiles) {
-                        *payload = tile.as_ref();
+                let mut consumer_error = None;
+                let consume_frame = |frame| match consume(next, frame) {
+                    Ok(()) => {
+                        next += 1;
+                        Ok(())
                     }
-                    match backend.decode_tiles(&params, &payloads[..tiles.len()], stop) {
-                        Ok(frames) => {
-                            for frame in frames {
-                                consume(next, frame)?;
-                                next += 1;
-                            }
+                    Err(error) => {
+                        consumer_error = Some(error);
+                        Err(BackendError::Decode("tile consumer stopped".into()))
+                    }
+                };
+                #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+                let result = backend.decode_tile_stream_reusing(
+                    &params,
+                    tiles.iter().map(Cow::as_ref),
+                    batch_size,
+                    stop,
+                    || {
+                        self.recycled_frames
+                            .as_ref()
+                            .and_then(|frames| frames.try_recv().ok())
+                    },
+                    consume_frame,
+                );
+                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+                let result = (|| {
+                    let mut consume_frame = consume_frame;
+                    let mut payloads = [&[][..]; NativeTileBatch::MAX_TILE_BATCH];
+                    for tiles in tiles.chunks(batch_size) {
+                        for (payload, tile) in payloads.iter_mut().zip(tiles) {
+                            *payload = tile.as_ref();
                         }
-                        Err(BackendError::Cancelled) => {
-                            crate::error::check_stop(stop)?;
-                            return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                        for frame in
+                            backend.decode_tiles(&params, &payloads[..tiles.len()], stop)?
+                        {
+                            consume_frame(frame)?;
                         }
-                        Err(BackendError::LimitsExceeded(message)) => {
-                            return Err(at!(HeicError::LimitExceeded(message)));
-                        }
-                        Err(_) => {
-                            // Retry the unconsumed tiles through the usual allowlist.
-                            self.native_batch = None;
-                            self.native_batch_rejected = true;
-                            break;
-                        }
+                    }
+                    Ok(())
+                })();
+                #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+                let result = backend.decode_tile_stream(
+                    &params,
+                    tiles.iter().map(Cow::as_ref),
+                    stop,
+                    consume_frame,
+                );
+                if let Some(error) = consumer_error {
+                    return Err(error);
+                }
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(BackendError::Cancelled) => {
+                        crate::error::check_stop(stop)?;
+                        return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                    }
+                    Err(BackendError::LimitsExceeded(message)) => {
+                        return Err(at!(HeicError::LimitExceeded(message)));
+                    }
+                    Err(_) => {
+                        // Retry the unconsumed tiles through the usual allowlist.
+                        self.native_batch = None;
+                        self.native_batch_rejected = true;
                     }
                 }
             }
@@ -891,6 +976,179 @@ fn populate_parsed_sps(sps: &crate::hevc::params::Sps) -> heic_core::sps::Parsed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+    #[test]
+    fn d3d11va_tile_stream_preserves_order_and_recovers_after_consumer_stops() {
+        if std::env::var_os("HEIC_D3D11VA_HW").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("HEIC_D3D11VA_DEBUG").is_none());
+        let stop = &enough::Unstoppable;
+        let data = include_bytes!("../testdata/apple-hdr/hdr-sample.heic");
+        let container = crate::heif::parse(data, stop).unwrap();
+        let grid = container.primary_item().unwrap();
+        let ids = container.get_item_references(grid.id, crate::heif::FourCC::DIMG);
+        let tile = container.get_item(ids[0]).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        let payloads: Vec<_> = ids
+            .iter()
+            .map(|&id| container.get_item_data(id).unwrap())
+            .collect();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let pps = extract_pps(config);
+        let params = HvccParams {
+            pps: pps.as_ref(),
+            ..native_tile_params(config, &nals, &metadata, width, height)
+        };
+
+        let mut serial = NativeTileBatch::new();
+        let expected: Vec<_> = payloads
+            .iter()
+            .map(|payload| serial.decode_hevc(&params, payload, stop).unwrap())
+            .collect();
+        assert!(
+            expected
+                .iter()
+                .skip(1)
+                .any(|f| f.plane(0) != expected[0].plane(0))
+        );
+
+        let mut stream = NativeTileBatch::new();
+        let mut received = 0;
+        let error = stream
+            .decode_tile_stream(&params, payloads.iter().map(Cow::as_ref), stop, |_| {
+                received += 1;
+                Err(BackendError::Cancelled)
+            })
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Cancelled));
+        assert_eq!(received, 1);
+
+        // Change the first tile after cancelling with a copy still queued.
+        let count = payloads.len() + 3;
+        let mut received = 0;
+        stream
+            .decode_tile_stream(
+                &params,
+                payloads.iter().map(Cow::as_ref).cycle().skip(1).take(count),
+                stop,
+                |frame| {
+                    let expected = &expected[(1 + received) % expected.len()];
+                    assert_eq!((frame.width, frame.height), (width, height));
+                    assert_eq!(frame.bit_depth, expected.bit_depth);
+                    for component in 0..3 {
+                        assert_eq!(frame.plane(component), expected.plane(component));
+                    }
+                    received += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(received, count);
+    }
+
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    #[test]
+    fn mediacodec_tile_stream_recovers_after_consumer_stops() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/apple-hdr/hdr-sample.heic"),
+            stop,
+        )
+        .unwrap();
+        let grid = container.primary_item().unwrap();
+        let ids = container.get_item_references(grid.id, crate::heif::FourCC::DIMG);
+        let tile = container.get_item(ids[0]).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        let payloads: Vec<_> = ids
+            .iter()
+            .map(|&id| container.get_item_data(id).unwrap())
+            .collect();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let frames: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                NativeTileBatch::new()
+                    .decode_hevc(&params, payload, stop)
+                    .expect("fresh MediaCodec session decodes the tile")
+            })
+            .collect();
+        // Submit more tiles than fit in the queue so the codec has to refill.
+        let count = NativeTileBatch::MAX_IN_FLIGHT_TILES + payloads.len();
+        let stream = || payloads.iter().map(Cow::as_ref).cycle().take(count);
+        let mut backend = NativeTileBatch::for_grid();
+        let mut received = 0;
+        let error = backend
+            .decode_tile_stream(
+                &params,
+                stream(),
+                NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                stop,
+                |_| {
+                    received += 1;
+                    Err(BackendError::Cancelled)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Cancelled));
+        assert_eq!(received, 1);
+
+        let check_stream = |backend: &mut NativeTileBatch, first| {
+            let mut received = 0;
+            backend
+                .decode_tile_stream(
+                    &params,
+                    payloads
+                        .iter()
+                        .map(Cow::as_ref)
+                        .cycle()
+                        .skip(first)
+                        .take(count),
+                    NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                    stop,
+                    |frame| {
+                        let expected = &frames[(first + received) % frames.len()];
+                        assert_eq!(
+                            (frame.width, frame.height),
+                            (expected.width, expected.height)
+                        );
+                        for component in 0..3 {
+                            assert_eq!(frame.plane(component), expected.plane(component));
+                        }
+                        received += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(received, count);
+        };
+        check_stream(&mut backend, 0);
+        drop(backend);
+        let mut next_backend = NativeTileBatch::for_grid();
+        check_stream(&mut next_backend, 1);
+
+        #[cfg(panic = "unwind")]
+        {
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = next_backend.decode_tile_stream(
+                    &params,
+                    stream(),
+                    NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                    stop,
+                    |_| panic!("test consumer unwinds before the queue drains"),
+                );
+            }));
+            assert!(stopped.is_err());
+            check_stream(&mut next_backend, 0);
+        }
+    }
 
     #[cfg(feature = "backend-rust")]
     #[test]

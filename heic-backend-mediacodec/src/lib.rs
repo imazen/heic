@@ -2,10 +2,9 @@
 //!
 //! Wraps the NDK `AMediaCodec` C API and exposes it through the
 //! [`heic_core::HevcBackend`] trait, so the parent `heic` crate can route
-//! HEIC tile decoding through Android's built-in HEVC decoder. Every
-//! shipping Android (API 21+) carries `c2.android.hevc.decoder` as a
-//! software fallback at minimum; modern devices surface a hardware
-//! decoder via the same API.
+//! HEIC tile decoding through Android's built-in HEVC decoders. The
+//! platform selects the decoder by MIME type. On x86-64 Android, grid
+//! streams can use Android's software decoder when the default is Goldfish.
 //!
 //! # NAL format
 //!
@@ -64,6 +63,10 @@ impl MediaCodecBackend {
     /// Maximum number of picture buffers queued by `decode_tiles`.
     pub const MAX_TILE_BATCH: usize = 4;
 
+    /// Maximum outstanding pictures in a tile stream.
+    #[doc(hidden)]
+    pub const MAX_IN_FLIGHT_TILES: usize = 8;
+
     /// Queue a bounded batch of independent grid tiles with matching
     /// parameter sets and return the frames in input order.
     /// Use a backend created with [`Self::for_grid`].
@@ -94,6 +97,55 @@ impl MediaCodecBackend {
             let _ = (config, stop);
             Err(BackendError::Unavailable(
                 "heic-backend-mediacodec: not compiled for this target",
+            ))
+        }
+    }
+
+    /// Deliver frames in their input order and keep the codec queue bounded.
+    ///
+    /// The backend must be created with `for_grid`. Cancellation, decode
+    /// errors and consumer errors discard the incomplete codec session.
+    #[doc(hidden)]
+    pub fn decode_tile_stream<'a>(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: impl Iterator<Item = &'a [u8]>,
+        in_flight: usize,
+        stop: &dyn enough::Stop,
+        consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.decode_tile_stream_reusing(config, tiles, in_flight, stop, || None, consume)
+    }
+
+    /// Deliver tiles in input order, optionally reusing planes from a consumed tile.
+    ///
+    /// The recycle callback is called on successful readback, before copying
+    /// the codec's output into the returned plane vectors.
+    #[doc(hidden)]
+    pub fn decode_tile_stream_reusing<'a>(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: impl Iterator<Item = &'a [u8]>,
+        in_flight: usize,
+        stop: &dyn enough::Stop,
+        recycle: impl FnMut() -> Option<DecodedFrame>,
+        consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        if !(1..=Self::MAX_IN_FLIGHT_TILES).contains(&in_flight) {
+            return Err(BackendError::LimitsExceeded(
+                "invalid MediaCodec window size",
+            ));
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.inner
+                .decode_tile_stream(config, tiles, in_flight, stop, true, recycle, consume)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (config, tiles, stop, recycle, consume);
+            Err(BackendError::Unavailable(
+                "MediaCodec is only available on Android",
             ))
         }
     }
