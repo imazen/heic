@@ -135,19 +135,27 @@ fn main() {
         .pixels()
         .as_contiguous_bytes()
         .expect("packed HDR pixels");
+    let raw_v2_bytes = raw_v2
+        .as_view()
+        .to_contiguous_bytes()
+        .expect("raw v2 bytes");
+    let raw_adapter_bytes = raw_adapter_boost
+        .as_view()
+        .to_contiguous_bytes()
+        .expect("raw adapter bytes");
     f32_diff_summary(
         "adapter vs raw(v2 boost)        ",
         adapter_bytes,
-        raw_v2.as_view().as_strided().unwrap().0,
+        &raw_v2_bytes,
     );
     f32_diff_summary(
         "adapter vs raw(adapter boost)   ",
         adapter_bytes,
-        raw_adapter_boost.as_view().as_strided().unwrap().0,
+        &raw_adapter_bytes,
     );
     f32_diff_summary(
         "raw(v2 boost) vs raw(adapter boost)",
-        raw_v2.as_view().as_strided().unwrap().0,
-        raw_adapter_boost.as_view().as_strided().unwrap().0,
+        &raw_v2_bytes,
+        &raw_adapter_bytes,
     );
 }
