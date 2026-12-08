@@ -1,8 +1,7 @@
 //! Android NDK MediaCodec HEVC decode pipeline.
 //!
 //! Compile-gated to `target_os = "android"` by the parent module. Drives
-//! `AMediaCodec` synchronously per the documented stateless contract for
-//! still-image decode:
+//! `AMediaCodec` synchronously for independent still pictures:
 //!
 //! 1. `AMediaCodec_createDecoderByType("video/hevc")`.
 //! 2. `AMediaFormat` with MIME, coded width/height, and `csd-0` set to
@@ -12,7 +11,8 @@
 //! 4. `AMediaCodec_start`.
 //! 5. Input: `dequeueInputBuffer` → `getInputBuffer` → memcpy
 //!    Annex-B slice payload → `queueInputBuffer` with
-//!    `BUFFER_FLAG_END_OF_STREAM`.
+//!    an end-of-stream flag when the codec needs to drain. Independent
+//!    grid tiles can be queued together while the codec is running.
 //! 6. Output: `dequeueOutputBuffer` with timeout; handle
 //!    `INFO_OUTPUT_FORMAT_CHANGED` (re-query format) and
 //!    `INFO_TRY_AGAIN_LATER` (retry); on success, unpack the byte
@@ -84,6 +84,7 @@ const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
 const INFO_TRY_AGAIN_LATER: isize = -1;
 const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+const DEQUEUE_POLL_US: i64 = 20_000;
 
 #[derive(Default)]
 pub(super) struct Inner {
@@ -151,6 +152,35 @@ impl Inner {
         image_data: &[u8],
         stop: &dyn enough::Stop,
     ) -> Result<DecodedFrame, BackendError> {
+        let needs_reconfig = self.prepare(config, stop)?;
+
+        let cached = self.cached.as_mut().expect("cached set above");
+        let result = decode_one_frame(cached, config, image_data, !needs_reconfig, stop);
+        let result = if matches!(result, Ok(None)) {
+            // Some codecs hold the picture until EOS. Recreate the codec
+            // to discard the pending input, then retain EOS mode for this grid.
+            self.cached = None;
+            let mut cached = build_codec(config, true)?;
+            let result = decode_one_frame(&mut cached, config, image_data, false, stop);
+            self.cached = Some(cached);
+            result
+        } else {
+            result
+        };
+        let result = result.and_then(|frame| {
+            frame.ok_or_else(|| BackendError::Decode("MediaCodec output timeout".into()))
+        });
+        if result.is_err() {
+            self.cached = None;
+        }
+        result
+    }
+
+    fn prepare(
+        &mut self,
+        config: &HvccParams<'_>,
+        stop: &dyn enough::Stop,
+    ) -> Result<bool, BackendError> {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
@@ -166,31 +196,39 @@ impl Inner {
         });
         if needs_reconfig {
             self.cached = None; // drop the previous codec before creating a new one
-            self.cached = Some(build_codec(
-                config,
-                coded_w,
-                coded_h,
-                bit_depth,
-                !self.prefer_undrained,
-            )?);
+            self.cached = Some(build_codec(config, !self.prefer_undrained)?);
         }
 
-        let cached = self.cached.as_mut().expect("cached set above");
-        let result = decode_one_frame(cached, config, image_data, !needs_reconfig, stop);
-        let result = if matches!(result, Ok(None)) {
-            // Some codecs hold the picture until EOS. Recreate the codec
-            // to discard the pending input, then retain EOS mode for this grid.
-            self.cached = None;
-            let mut cached = build_codec(config, coded_w, coded_h, bit_depth, true)?;
-            let result = decode_one_frame(&mut cached, config, image_data, false, stop);
-            self.cached = Some(cached);
-            result
-        } else {
-            result
-        };
-        let result = result.and_then(|frame| {
-            frame.ok_or_else(|| BackendError::Decode("MediaCodec output timeout".into()))
-        });
+        Ok(needs_reconfig)
+    }
+
+    pub(super) fn decode_tiles(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: &[&[u8]],
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<DecodedFrame>, BackendError> {
+        self.prepare(config, stop)?;
+        let result = (|| {
+            let cached = self.cached.as_mut().expect("prepared codec");
+            if cached.requires_eos {
+                return Err(BackendError::Decode(
+                    "MediaCodec grid queue requires undrained output".into(),
+                ));
+            }
+            let mut timestamps = [0; super::MediaCodecBackend::MAX_TILE_BATCH];
+            for (timestamp, tile) in timestamps.iter_mut().zip(tiles) {
+                *timestamp = queue_frame(cached, config, tile, false, stop)?;
+            }
+            let mut frames = Vec::with_capacity(tiles.len());
+            for timestamp in &timestamps[..tiles.len()] {
+                let frame = read_frame(cached, config, *timestamp, stop)?.ok_or_else(|| {
+                    BackendError::Decode("MediaCodec tile batch timed out".into())
+                })?;
+                frames.push(frame);
+            }
+            Ok(frames)
+        })();
         if result.is_err() {
             self.cached = None;
         }
@@ -198,13 +236,10 @@ impl Inner {
     }
 }
 
-fn build_codec(
-    config: &HvccParams<'_>,
-    coded_w: u32,
-    coded_h: u32,
-    bit_depth: u8,
-    requires_eos: bool,
-) -> Result<Cached, BackendError> {
+fn build_codec(config: &HvccParams<'_>, requires_eos: bool) -> Result<Cached, BackendError> {
+    let coded_w = config.coded_width.max(config.width);
+    let coded_h = config.coded_height.max(config.height);
+    let bit_depth = config.bit_depth_luma;
     // Build the Annex-B CSD-0 (VPS+SPS+PPS).
     let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
     let format = build_format(coded_w, coded_h, bit_depth, &csd0)?;
@@ -324,8 +359,18 @@ fn decode_one_frame(
     reuse: bool,
     stop: &dyn enough::Stop,
 ) -> Result<Option<DecodedFrame>, BackendError> {
+    let timestamp = queue_frame(cached, config, image_data, reuse, stop)?;
+    read_frame(cached, config, timestamp, stop)
+}
+
+fn queue_frame(
+    cached: &mut Cached,
+    config: &HvccParams<'_>,
+    image_data: &[u8],
+    reuse: bool,
+    stop: &dyn enough::Stop,
+) -> Result<i64, BackendError> {
     let codec = cached.codec;
-    let bit_depth = cached.bit_depth;
 
     // The MediaCodec ByteBuffer output is ALWAYS 4:2:0 (NV12 / I420 / P010)
     // — there is no 4:2:2 / 4:4:4 ByteBuffer layout in this path, and the
@@ -343,9 +388,7 @@ fn decode_one_frame(
         )));
     }
 
-    // Honour cancellation BEFORE any FFI work — the input dequeue
-    // can block for 100ms on a busy decoder, and we don't want
-    // outer timeouts to be eaten by a hung first call.
+    // Honour cancellation before submitting a picture.
     if stop.should_stop() {
         return Err(BackendError::Cancelled);
     }
@@ -375,10 +418,17 @@ fn decode_one_frame(
         .ok_or_else(|| BackendError::Decode("MediaCodec input size overflow".into()))?;
 
     // ── Input ──────────────────────────────────────────────────────────
-    // dequeueInputBuffer with 100ms timeout — image decode is a one-shot
-    // submit, so a single attempt is enough for any real decoder.
-    // SAFETY: codec is a live AMediaCodec handle.
-    let in_idx = unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), 100_000) };
+    let mut in_idx = INFO_TRY_AGAIN_LATER;
+    for _ in 0..5 {
+        if stop.should_stop() {
+            return Err(BackendError::Cancelled);
+        }
+        // SAFETY: codec is a live AMediaCodec handle.
+        in_idx = unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), DEQUEUE_POLL_US) };
+        if in_idx != INFO_TRY_AGAIN_LATER {
+            break;
+        }
+    }
     if in_idx < 0 {
         return Err(BackendError::Decode(format!(
             "AMediaCodec_dequeueInputBuffer failed: idx={in_idx}"
@@ -428,11 +478,22 @@ fn decode_one_frame(
         )));
     }
 
+    Ok(timestamp_us)
+}
+
+fn read_frame(
+    cached: &mut Cached,
+    config: &HvccParams<'_>,
+    timestamp_us: i64,
+    stop: &dyn enough::Stop,
+) -> Result<Option<DecodedFrame>, BackendError> {
+    let codec = cached.codec;
+    let bit_depth = cached.bit_depth;
     // ── Output ─────────────────────────────────────────────────────────
     // Loop on dequeueOutputBuffer handling INFO_OUTPUT_FORMAT_CHANGED and
     // INFO_TRY_AGAIN_LATER. We honor the Stop token between attempts.
     let mut attempts = 0u32;
-    let max_attempts = if cached.requires_eos { 200 } else { 5 };
+    let max_attempts = if cached.requires_eos { 1000 } else { 25 };
     loop {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
@@ -449,8 +510,9 @@ fn decode_one_frame(
             flags: 0,
         };
         // SAFETY: codec is alive; info is a writable local.
-        let idx =
-            unsafe { ndk::AMediaCodec_dequeueOutputBuffer(codec.as_ptr(), &mut info, 100_000) };
+        let idx = unsafe {
+            ndk::AMediaCodec_dequeueOutputBuffer(codec.as_ptr(), &mut info, DEQUEUE_POLL_US)
+        };
         match idx {
             INFO_TRY_AGAIN_LATER => continue,
             INFO_OUTPUT_BUFFERS_CHANGED => continue,
@@ -560,6 +622,15 @@ struct OutputPlanes {
     y: Vec<u16>,
     cb: Vec<u16>,
     cr: Vec<u16>,
+}
+
+fn widen_plane(source: &[u8], start: usize, stride: usize, plane: &mut [u16], width: usize) {
+    for (row, destination) in plane.chunks_exact_mut(width).enumerate() {
+        let offset = start + row * stride;
+        for (sample, &byte) in destination.iter_mut().zip(&source[offset..offset + width]) {
+            *sample = u16::from(byte);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -691,65 +762,48 @@ fn unpack_planes(
             if y_max >= buf_len || v_max >= buf_len {
                 return Err(oob("planar"));
             }
-            for row in 0..h {
-                let src = (cy + row) * s + cx;
-                for col in 0..w {
-                    y_plane[row * w + col] = u16::from(bytes[src + col]);
-                }
-            }
-            for row in 0..half_h {
-                let src_u = u_base + (chroma_cy + row) * chroma_stride + chroma_cx;
-                let src_v = v_base + (chroma_cy + row) * chroma_stride + chroma_cx;
-                for col in 0..half_w {
-                    cb_plane[row * half_w + col] = u16::from(bytes[src_u + col]);
-                    cr_plane[row * half_w + col] = u16::from(bytes[src_v + col]);
-                }
+            widen_plane(bytes, cy * s + cx, s, &mut y_plane, w);
+            if half_w != 0 && half_h != 0 {
+                let start = chroma_cy * chroma_stride + chroma_cx;
+                widen_plane(bytes, u_base + start, chroma_stride, &mut cb_plane, half_w);
+                widen_plane(bytes, v_base + start, chroma_stride, &mut cr_plane, half_w);
             }
         }
-        COLOR_FORMAT_YUV420_SEMI_PLANAR | COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR => {
-            // NV12: Y plane, then interleaved UV at same stride, Cb before Cr.
-            let y_max = y_last(1).ok_or_else(|| oob("NV12 Y"))?;
-            let uv_max = uv_semi_last(2, 1).ok_or_else(|| oob("NV12 UV"))?;
+        COLOR_FORMAT_YUV420_SEMI_PLANAR
+        | COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR
+        | COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR
+        | COLOR_FORMAT_SEC_NV21_LINEAR => {
+            let y_max = y_last(1).ok_or_else(|| oob("8-bit Y"))?;
+            let uv_max = uv_semi_last(2, 1).ok_or_else(|| oob("8-bit interleaved chroma"))?;
             if y_max >= buf_len || uv_max >= buf_len {
-                return Err(oob("NV12"));
+                return Err(oob("8-bit semiplanar"));
             }
-            for row in 0..h {
-                let src = (cy + row) * s + cx;
-                for col in 0..w {
-                    y_plane[row * w + col] = u16::from(bytes[src + col]);
-                }
-            }
-            let uv_base = s * sh;
-            for row in 0..half_h {
-                let src = uv_base + (chroma_cy + row) * s + chroma_cx * 2;
-                for col in 0..half_w {
-                    cb_plane[row * half_w + col] = u16::from(bytes[src + col * 2]);
-                    cr_plane[row * half_w + col] = u16::from(bytes[src + col * 2 + 1]);
-                }
-            }
-        }
-        COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR | COLOR_FORMAT_SEC_NV21_LINEAR => {
-            // NV21: Y plane, then interleaved VU at same stride — Cr BEFORE
-            // Cb. Identical layout to NV12 except the two chroma bytes are
-            // swapped; reading it as NV12 would swap Cb/Cr → red/blue swap.
-            let y_max = y_last(1).ok_or_else(|| oob("NV21 Y"))?;
-            let uv_max = uv_semi_last(2, 1).ok_or_else(|| oob("NV21 UV"))?;
-            if y_max >= buf_len || uv_max >= buf_len {
-                return Err(oob("NV21"));
-            }
-            for row in 0..h {
-                let src = (cy + row) * s + cx;
-                for col in 0..w {
-                    y_plane[row * w + col] = u16::from(bytes[src + col]);
-                }
-            }
-            let uv_base = s * sh;
-            for row in 0..half_h {
-                let src = uv_base + (chroma_cy + row) * s + chroma_cx * 2;
-                for col in 0..half_w {
-                    // NV21: Cr byte first, then Cb.
-                    cr_plane[row * half_w + col] = u16::from(bytes[src + col * 2]);
-                    cb_plane[row * half_w + col] = u16::from(bytes[src + col * 2 + 1]);
+            widen_plane(bytes, cy * s + cx, s, &mut y_plane, w);
+            if half_w != 0 && half_h != 0 {
+                let (first, second) = if matches!(
+                    color_format,
+                    COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR | COLOR_FORMAT_SEC_NV21_LINEAR
+                ) {
+                    (&mut cr_plane, &mut cb_plane)
+                } else {
+                    (&mut cb_plane, &mut cr_plane)
+                };
+                let start = s * sh + chroma_cy * s + chroma_cx * 2;
+                for (row, (first, second)) in first
+                    .chunks_exact_mut(half_w)
+                    .zip(second.chunks_exact_mut(half_w))
+                    .enumerate()
+                {
+                    let offset = start + row * s;
+                    let interleaved = &bytes[offset..offset + half_w * 2];
+                    for ((first, second), [a, b]) in first
+                        .iter_mut()
+                        .zip(second)
+                        .zip(interleaved.as_chunks::<2>().0)
+                    {
+                        *first = u16::from(*a);
+                        *second = u16::from(*b);
+                    }
                 }
             }
         }
@@ -765,24 +819,30 @@ fn unpack_planes(
             if y_max >= buf_len || uv_max >= buf_len {
                 return Err(oob("P010"));
             }
-            for row in 0..h {
-                let src = (cy + row) * s + cx * 2;
-                for col in 0..w {
-                    let off = src + col * 2;
-                    let lo = bytes[off];
-                    let hi = bytes[off + 1];
-                    y_plane[row * w + col] = ((u16::from(hi) << 8) | u16::from(lo)) >> 6;
+            for (row, destination) in y_plane.chunks_exact_mut(w).enumerate() {
+                let start = (cy + row) * s + cx * 2;
+                for (sample, input) in destination
+                    .iter_mut()
+                    .zip(bytes[start..start + w * 2].as_chunks::<2>().0)
+                {
+                    *sample = u16::from_le_bytes(*input) >> 6;
                 }
             }
-            let uv_base = s * sh;
-            for row in 0..half_h {
-                let src = uv_base + (chroma_cy + row) * s + chroma_cx * 4;
-                for col in 0..half_w {
-                    let off = src + col * 4;
-                    let cb = (u16::from(bytes[off + 1]) << 8) | u16::from(bytes[off]);
-                    let cr = (u16::from(bytes[off + 3]) << 8) | u16::from(bytes[off + 2]);
-                    cb_plane[row * half_w + col] = cb >> 6;
-                    cr_plane[row * half_w + col] = cr >> 6;
+            if half_w != 0 && half_h != 0 {
+                let start = s * sh + chroma_cy * s + chroma_cx * 4;
+                for (row, (cb, cr)) in cb_plane
+                    .chunks_exact_mut(half_w)
+                    .zip(cr_plane.chunks_exact_mut(half_w))
+                    .enumerate()
+                {
+                    let offset = start + row * s;
+                    let input = &bytes[offset..offset + half_w * 4];
+                    for ((cb, cr), &[cb_lo, cb_hi, cr_lo, cr_hi]) in
+                        cb.iter_mut().zip(cr).zip(input.as_chunks::<4>().0)
+                    {
+                        *cb = u16::from_le_bytes([cb_lo, cb_hi]) >> 6;
+                        *cr = u16::from_le_bytes([cr_lo, cr_hi]) >> 6;
+                    }
                 }
             }
         }
@@ -811,4 +871,28 @@ fn unpack_planes(
         cb: cb_plane,
         cr: cr_plane,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn unpack_cropped_planar_and_interleaved_rows() {
+    let bytes: Vec<u8> = (0..48).collect();
+    for (format, cb, cr) in [
+        (COLOR_FORMAT_YUV420_PLANAR, [37, 38], [45, 46]),
+        (COLOR_FORMAT_YUV420_SEMI_PLANAR, [42, 44], [43, 45]),
+        (COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR, [43, 45], [42, 44]),
+    ] {
+        let frame = unpack_planes(&bytes, format, 8, 4, 4, 2, 2, 2, 8).unwrap();
+        assert_eq!(frame.y, [18, 19, 20, 21, 26, 27, 28, 29]);
+        assert_eq!(frame.cb, cb);
+        assert_eq!(frame.cr, cr);
+    }
+
+    let bytes: Vec<u8> = (300u16..348)
+        .flat_map(|value| (value << 6).to_le_bytes())
+        .collect();
+    let frame = unpack_planes(&bytes, COLOR_FORMAT_YUV_P010, 16, 4, 4, 2, 2, 2, 10).unwrap();
+    assert_eq!(frame.y, [318, 319, 320, 321, 326, 327, 328, 329]);
+    assert_eq!(frame.cb, [342, 344]);
+    assert_eq!(frame.cr, [343, 345]);
 }

@@ -1353,9 +1353,7 @@ pub struct DecodeRequest<'a> {
     pulse: Option<&'a dyn how_far::Pulse>,
     /// Maximum thread count for parallel tile decoding.
     ///
-    /// `None` means use the default (global rayon pool when `parallel` feature
-    /// is enabled, sequential otherwise). `Some(1)` forces single-threaded
-    /// decode even when the `parallel` feature is on.
+    /// `None` selects the default. `Some(1)` forces single-threaded decode.
     max_threads: Option<usize>,
     /// Whether to bake the image's orientation (`irot`/`imir`) into the
     /// decoded pixels. Default `true`.
@@ -1414,12 +1412,10 @@ impl<'a> DecodeRequest<'a> {
 
     /// Limit the number of threads used for parallel tile decoding.
     ///
-    /// When the `parallel` feature is enabled, tile decoding uses rayon for
-    /// parallelism. This method overrides the default thread count:
-    ///
-    /// - `Some(1)` forces single-threaded decode
-    /// - `Some(n)` uses at most `n` threads
-    /// - `None` (default) uses the global rayon pool
+    /// With the `parallel` feature, tile decoding and RGB conversion use
+    /// up to this many threads. A limit of 1 forces sequential decoding.
+    /// By default, parallel requests use a shared pool. They respect an
+    /// enclosing Rayon pool and the `RAYON_NUM_THREADS` environment setting.
     ///
     /// Without the `parallel` feature, this has no effect.
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
@@ -1436,19 +1432,36 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode(self) -> Result<DecodeOutput> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode pixels"]);
-        let result = progress.run(|pulse| self.decode_observed(pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || self.decode_observed(pulse))
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_observed(pulse)
+        });
         progress.complete(result)
     }
 
     fn decode_observed(&self, pulse: &dyn how_far::Pulse) -> Result<DecodeOutput> {
-        let frame = decode::decode_to_frame_pulse(
+        let decoded = decode::decode_primary_pulse(
             self.data,
             self.limits,
             pulse,
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,
+            Some(self.layout),
         )?;
+        #[cfg(all(
+            feature = "parallel",
+            feature = "fast-transpose",
+            feature = "backend-rust"
+        ))]
+        if let decode::DecodedPrimary::Packed(output) = decoded {
+            return Ok(output);
+        }
+        let frame = decoded.into_frame();
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
@@ -1461,14 +1474,10 @@ impl<'a> DecodeRequest<'a> {
             limits.check_memory(output_bytes)?;
         }
 
+        #[cfg(feature = "parallel")]
+        let data = decode::to_pixels_parallel(&frame, self.layout, self.max_threads)?;
+        #[cfg(not(feature = "parallel"))]
         let data = match self.layout {
-            #[cfg(all(feature = "parallel", feature = "backend-rust"))]
-            PixelLayout::Rgb8
-                if self.max_threads.is_none()
-                    && self._config.backends().first() == Some(&Backend::Rust) =>
-            {
-                decode::to_rgb_parallel(&frame)?
-            }
             PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
             PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
             PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
@@ -1501,7 +1510,16 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode_into(self, output: &mut [u8]) -> Result<(u32, u32)> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode into buffer"]);
-        let result = progress.run(|pulse| self.decode_into_observed(output, pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || {
+                    self.decode_into_observed(output, pulse)
+                })
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_into_observed(output, pulse)
+        });
         progress.complete(result)
     }
 

@@ -61,6 +61,42 @@ impl MediaCodecBackend {
             inner: imp::Inner::for_grid(),
         }
     }
+    /// Maximum number of picture buffers queued by `decode_tiles`.
+    pub const MAX_TILE_BATCH: usize = 4;
+
+    /// Queue a bounded batch of independent grid tiles with matching
+    /// parameter sets and return the frames in input order.
+    /// Use a backend created with [`Self::for_grid`].
+    ///
+    /// # Errors
+    /// Returns an error for an oversized batch, a codec that requires
+    /// draining between pictures, cancellation, or a failed tile decode.
+    pub fn decode_tiles(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: &[&[u8]],
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<DecodedFrame>, BackendError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tiles.len() > Self::MAX_TILE_BATCH {
+            return Err(BackendError::LimitsExceeded(
+                "too many MediaCodec tiles in one batch",
+            ));
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.inner.decode_tiles(config, tiles, stop)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (config, stop);
+            Err(BackendError::Unavailable(
+                "heic-backend-mediacodec: not compiled for this target",
+            ))
+        }
+    }
 }
 
 impl HevcBackend for MediaCodecBackend {

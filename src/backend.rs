@@ -296,15 +296,26 @@ pub(crate) fn decode_one_tile(
     TileDecoder::new(backends, false).decode(config, image_data, width, height, stop)
 }
 
+#[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+use heic_backend_mediacodec::MediaCodecBackend as NativeTileBatch;
+#[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+use heic_backend_vaapi::VaApiBackend as NativeTileBatch;
+
 /// Retain native decode sessions across the tiles of one grid.
 pub(crate) struct TileDecoder<'a> {
     backends: &'a [Backend],
     instances: Vec<Option<Box<dyn HevcBackend>>>,
     multi_tile: bool,
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    vaapi_batches: Option<heic_backend_vaapi::VaApiBackend>,
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    vaapi_batch_rejected: bool,
+    #[cfg(any(
+        all(feature = "backend-vaapi", target_os = "linux"),
+        all(feature = "backend-mediacodec", target_os = "android")
+    ))]
+    native_batch: Option<NativeTileBatch>,
+    #[cfg(any(
+        all(feature = "backend-vaapi", target_os = "linux"),
+        all(feature = "backend-mediacodec", target_os = "android")
+    ))]
+    native_batch_rejected: bool,
 }
 
 impl<'a> TileDecoder<'a> {
@@ -313,10 +324,16 @@ impl<'a> TileDecoder<'a> {
             backends,
             instances: Vec::new(),
             multi_tile,
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            vaapi_batches: None,
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            vaapi_batch_rejected: false,
+            #[cfg(any(
+                all(feature = "backend-vaapi", target_os = "linux"),
+                all(feature = "backend-mediacodec", target_os = "android")
+            ))]
+            native_batch: None,
+            #[cfg(any(
+                all(feature = "backend-vaapi", target_os = "linux"),
+                all(feature = "backend-mediacodec", target_os = "android")
+            ))]
+            native_batch_rejected: false,
         }
     }
 
@@ -342,20 +359,31 @@ impl<'a> TileDecoder<'a> {
         stop: &dyn Stop,
         mut consume: impl FnMut(usize, DecodedFrame) -> Result<()>,
     ) -> Result<()> {
-        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        #[cfg(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android")
+        ))]
         let mut next = 0;
-        #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
+        #[cfg(not(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android")
+        )))]
         let next = 0;
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-        if self.backends.first() == Some(&Backend::Vaapi)
-            && !self.vaapi_batch_rejected
+        let (batch_backend, new_batch) = (Backend::Vaapi, NativeTileBatch::new);
+        #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+        let (batch_backend, new_batch) = (Backend::MediaCodec, NativeTileBatch::for_grid);
+        #[cfg(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android")
+        ))]
+        if self.backends.first() == Some(&batch_backend)
+            && !self.native_batch_rejected
             && tiles.len() > 1
         {
-            use heic_backend_vaapi::VaApiBackend;
-
             let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
             let metadata = extract_sps_metadata(config);
-            let mut params = native_tile_params(config, &nal_refs, &metadata, width, height);
+            let params = native_tile_params(config, &nal_refs, &metadata, width, height);
             // Reserve headroom for both mapped surfaces and host planes.
             let surface_bytes = u64::from(params.coded_width)
                 .div_ceil(64)
@@ -364,12 +392,17 @@ impl<'a> TileDecoder<'a> {
             let batch_size = scratch_budget
                 .checked_div(surface_bytes)
                 .unwrap_or(0)
-                .min(VaApiBackend::MAX_TILE_BATCH as u64) as usize;
+                .min(NativeTileBatch::MAX_TILE_BATCH as u64) as usize;
             if batch_size > 1 {
+                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
                 let pps = extract_pps(config);
-                params.pps = pps.as_ref();
-                let backend = self.vaapi_batches.get_or_insert_with(VaApiBackend::new);
-                let mut payloads = [&[][..]; VaApiBackend::MAX_TILE_BATCH];
+                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+                let params = HvccParams {
+                    pps: pps.as_ref(),
+                    ..params
+                };
+                let backend = self.native_batch.get_or_insert_with(new_batch);
+                let mut payloads = [&[][..]; NativeTileBatch::MAX_TILE_BATCH];
                 for tiles in tiles.chunks(batch_size) {
                     for (payload, tile) in payloads.iter_mut().zip(tiles) {
                         *payload = tile.as_ref();
@@ -390,8 +423,8 @@ impl<'a> TileDecoder<'a> {
                         }
                         Err(_) => {
                             // Retry the unconsumed tiles through the usual allowlist.
-                            self.vaapi_batches = None;
-                            self.vaapi_batch_rejected = true;
+                            self.native_batch = None;
+                            self.native_batch_rejected = true;
                             break;
                         }
                     }

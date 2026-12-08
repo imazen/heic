@@ -2,7 +2,7 @@
 //!
 //! Implemented as an extension trait on [`DecodedFrame`] because the type now
 //! lives in the `heic-core` crate and Rust's coherence rules forbid inherent
-//! impls on foreign types. Callers that previously wrote `frame.rotate_90_cw()`
+//! impls on foreign types. Callers that previously wrote `frame.rotate_90_cw(1)`
 //! continue to work — `DecodedFrameTransformExt` is imported alongside
 //! `DecodedFrame` in `crate::hevc::mod` so method-syntax resolution picks it
 //! up automatically.
@@ -24,11 +24,11 @@ use archmage::prelude::*;
 /// the usual `frame.rotate_180()?` syntax once the trait is in scope.
 pub trait DecodedFrameTransformExt: Sized {
     /// Rotate the frame 90° clockwise, returning a new frame.
-    fn rotate_90_cw(&self) -> Result<Self>;
+    fn rotate_90_cw(&self, workers: usize) -> Result<Self>;
     /// Rotate the frame 180°.
     fn rotate_180(&self) -> Result<Self>;
     /// Rotate the frame 270° clockwise (= 90° counter-clockwise).
-    fn rotate_270_cw(&self) -> Result<Self>;
+    fn rotate_270_cw(&self, workers: usize) -> Result<Self>;
     /// Mirror the frame horizontally (left ↔ right).
     fn mirror_horizontal(&self) -> Result<Self>;
     /// Mirror the frame vertically (top ↔ bottom).
@@ -40,8 +40,8 @@ impl DecodedFrameTransformExt for DecodedFrame {
     ///
     /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
     /// Crop offsets are transformed accordingly.
-    fn rotate_90_cw(&self) -> Result<Self> {
-        rotate_quarter::<true>(self)
+    fn rotate_90_cw(&self, workers: usize) -> Result<Self> {
+        rotate_quarter::<true>(self, workers)
     }
 
     /// Rotate the frame 180°, returning a new frame.
@@ -113,8 +113,8 @@ impl DecodedFrameTransformExt for DecodedFrame {
     ///
     /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
     /// Crop offsets are transformed accordingly.
-    fn rotate_270_cw(&self) -> Result<Self> {
-        rotate_quarter::<false>(self)
+    fn rotate_270_cw(&self, workers: usize) -> Result<Self> {
+        rotate_quarter::<false>(self, workers)
     }
 
     /// Mirror the frame about the vertical axis (left-right flip), returning a new frame.
@@ -240,7 +240,10 @@ impl DecodedFrameTransformExt for DecodedFrame {
     }
 }
 
-fn rotate_quarter<const CLOCKWISE: bool>(frame: &DecodedFrame) -> Result<DecodedFrame> {
+fn rotate_quarter<const CLOCKWISE: bool>(
+    frame: &DecodedFrame,
+    workers: usize,
+) -> Result<DecodedFrame> {
     let (w, h) = (frame.width, frame.height);
     let (cw, ch) = frame.chroma_dims();
     let (crop_left, crop_right, crop_top, crop_bottom) = if CLOCKWISE {
@@ -259,14 +262,19 @@ fn rotate_quarter<const CLOCKWISE: bool>(frame: &DecodedFrame) -> Result<Decoded
         )
     };
 
-    let y_plane = rotate_plane::<CLOCKWISE>(&frame.y_plane, w, h)?;
-    let cb_plane = rotate_plane::<CLOCKWISE>(&frame.cb_plane, cw, ch)?;
-    let cr_plane = rotate_plane::<CLOCKWISE>(&frame.cr_plane, cw, ch)?;
+    let y_plane = rotate_plane::<CLOCKWISE>(&frame.y_plane, w, h, workers)?;
+    let cb_plane = rotate_plane::<CLOCKWISE>(&frame.cb_plane, cw, ch, workers)?;
+    let cr_plane = rotate_plane::<CLOCKWISE>(&frame.cr_plane, cw, ch, workers)?;
     let alpha_plane = frame
         .alpha_plane
         .as_ref()
         .map(|alpha| {
-            rotate_plane::<CLOCKWISE>(alpha, frame.cropped_width(), frame.cropped_height())
+            rotate_plane::<CLOCKWISE>(
+                alpha,
+                frame.cropped_width(),
+                frame.cropped_height(),
+                workers,
+            )
         })
         .transpose()?;
 
@@ -294,7 +302,12 @@ fn rotate_quarter<const CLOCKWISE: bool>(frame: &DecodedFrame) -> Result<Decoded
     })
 }
 
-fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Vec<u16>> {
+fn rotate_plane<const CLOCKWISE: bool>(
+    src: &[u16],
+    w: u32,
+    h: u32,
+    workers: usize,
+) -> Result<Vec<u16>> {
     let len = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| at!(HevcError::DimensionOverflow))?;
@@ -309,33 +322,46 @@ fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Ve
         && let Some(src) = src.get(..len)
         && let Some(token) = Wasm128Token::summon()
     {
-        rotate_plane_wasm::<CLOCKWISE>(token, src, w as usize, h as usize, &mut dst);
+        rotate_plane_wasm::<CLOCKWISE>(
+            token, src, w as usize, h as usize, w as usize, h as usize, &mut dst,
+        );
         return Ok(dst);
     }
 
+    #[cfg(not(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        not(target_arch = "wasm32")
+    )))]
+    let _ = workers;
+
     #[cfg(feature = "fast-transpose")]
     if let Some(src) = src.get(..len) {
-        use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
-        use zenpixels_convert::orient::apply_orientation_into;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if workers > 1 && len >= 1024 * 1024 {
+            use rayon::prelude::*;
 
-        let format = &PixelFormat::GRAY16_SRGB;
-        let view = PixelView::from_samples(src, w, h, format)
-            .map_err(|_| at!(HevcError::DimensionOverflow))?;
-        let mut out = PixelViewMut::new(
-            bytemuck::cast_slice_mut(&mut dst),
-            h,
-            w,
-            h as usize * size_of::<u16>(),
-            format,
-        )
-        .map_err(|_| at!(HevcError::DimensionOverflow))?;
-        let orientation = if CLOCKWISE {
-            Orientation::Rotate90
-        } else {
-            Orientation::Rotate270
-        };
-        apply_orientation_into(&view, orientation, &mut out)
-            .map_err(|_| at!(HevcError::DimensionOverflow))?;
+            let band_width = (w as usize)
+                .div_ceil(workers)
+                .next_multiple_of(16)
+                .min(w as usize);
+            // Each band of output rows comes from a vertical strip of the
+            // source. A counterclockwise turn visits those strips in reverse.
+            dst.par_chunks_mut(band_width * h as usize)
+                .enumerate()
+                .try_for_each(|(band, dst)| {
+                    let width = dst.len() / h as usize;
+                    let left = if CLOCKWISE {
+                        band * band_width
+                    } else {
+                        w as usize - band * band_width - width
+                    };
+                    orient_plane::<CLOCKWISE>(&src[left..], dst, width as u32, h, w as usize)
+                })?;
+            return Ok(dst);
+        }
+
+        orient_plane::<CLOCKWISE>(src, &mut dst, w, h, w as usize)?;
         return Ok(dst);
     }
 
@@ -355,6 +381,90 @@ fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Ve
     Ok(dst)
 }
 
+#[cfg(feature = "fast-transpose")]
+fn orient_plane<const CLOCKWISE: bool>(
+    src: &[u16],
+    dst: &mut [u16],
+    width: u32,
+    height: u32,
+    src_stride: usize,
+) -> Result<()> {
+    orient_plane_into(
+        src,
+        dst,
+        width,
+        height,
+        src_stride,
+        height as usize,
+        CLOCKWISE,
+    )
+}
+
+#[cfg(feature = "fast-transpose")]
+pub(crate) fn orient_plane_into(
+    src: &[u16],
+    dst: &mut [u16],
+    width: u32,
+    height: u32,
+    src_stride: usize,
+    dst_stride: usize,
+    clockwise: bool,
+) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let w = width as usize;
+        let h = height as usize;
+        let fits = |width: usize, height: usize, stride: usize, len: usize| {
+            stride >= width
+                && (height - 1)
+                    .checked_mul(stride)
+                    .and_then(|last_row| last_row.checked_add(width))
+                    .is_some_and(|required| required <= len)
+        };
+        if w >= 8
+            && h >= 8
+            && let Some(token) = Wasm128Token::summon()
+            && fits(w, h, src_stride, src.len())
+            && fits(h, w, dst_stride, dst.len())
+        {
+            if clockwise {
+                rotate_plane_wasm::<true>(token, src, w, h, src_stride, dst_stride, dst);
+            } else {
+                rotate_plane_wasm::<false>(token, src, w, h, src_stride, dst_stride, dst);
+            }
+            return Ok(());
+        }
+    }
+
+    use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
+    use zenpixels_convert::orient::apply_orientation_into;
+
+    let format = &PixelFormat::GRAY16_SRGB;
+    let src = PixelView::new(
+        bytemuck::cast_slice(src),
+        width,
+        height,
+        src_stride * size_of::<u16>(),
+        format,
+    )
+    .map_err(|_| at!(HevcError::DimensionOverflow))?;
+    let mut dst = PixelViewMut::new(
+        bytemuck::cast_slice_mut(dst),
+        height,
+        width,
+        dst_stride * size_of::<u16>(),
+        format,
+    )
+    .map_err(|_| at!(HevcError::DimensionOverflow))?;
+    let orientation = if clockwise {
+        Orientation::Rotate90
+    } else {
+        Orientation::Rotate270
+    };
+    apply_orientation_into(&src, orientation, &mut dst)
+        .map_err(|_| at!(HevcError::DimensionOverflow))
+}
+
 /// Rotate complete 8x8 tiles in registers, then copy the trailing rows and columns.
 #[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
 #[arcane]
@@ -363,6 +473,8 @@ fn rotate_plane_wasm<const CLOCKWISE: bool>(
     src: &[u16],
     width: usize,
     height: usize,
+    src_stride: usize,
+    dst_stride: usize,
     dst: &mut [u16],
 ) {
     use super::transform_simd::transpose_8x8_wasm;
@@ -374,7 +486,7 @@ fn rotate_plane_wasm<const CLOCKWISE: bool>(
         for x in (0..tile_width).step_by(8) {
             let rows = core::array::from_fn(|i| {
                 let row = if CLOCKWISE { y + 7 - i } else { y + i };
-                let start = row * width + x;
+                let start = row * src_stride + x;
                 v128_load::<[u16; 8]>(src[start..start + 8].try_into().unwrap())
             });
             let columns = transpose_8x8_wasm(&rows);
@@ -385,7 +497,7 @@ fn rotate_plane_wasm<const CLOCKWISE: bool>(
             };
             for (i, column) in columns.into_iter().enumerate() {
                 let row = if CLOCKWISE { dy + i } else { dy + 7 - i };
-                let start = row * height + dx;
+                let start = row * dst_stride + dx;
                 v128_store::<[u16; 8]>((&mut dst[start..start + 8]).try_into().unwrap(), column);
             }
         }
@@ -398,7 +510,7 @@ fn rotate_plane_wasm<const CLOCKWISE: bool>(
             } else {
                 (y, width - 1 - x)
             };
-            dst[dy * height + dx] = src[y * width + x];
+            dst[dy * dst_stride + dx] = src[y * src_stride + x];
         }
     }
 }
@@ -428,6 +540,29 @@ fn transform_alpha(
 mod tests {
     use super::*;
     use crate::hevc::DecodedFrame;
+
+    #[cfg(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn rotated_bands_match_serial_on_odd_dimensions() {
+        let (width, height) = (1047, 1013);
+        let source: Vec<u16> = (0..width * height)
+            .map(|i| (i * 37 + i / width) as u16)
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let clockwise = rotate_plane::<true>(&source, width, height, 1).unwrap();
+        let counterclockwise = rotate_plane::<false>(&source, width, height, 1).unwrap();
+        pool.install(|| {
+            assert!(rotate_plane::<true>(&source, width, height, 4).unwrap() == clockwise);
+            assert!(rotate_plane::<false>(&source, width, height, 4).unwrap() == counterclockwise);
+        });
+    }
 
     /// Build a small frame with distinct, deterministic per-plane pixel values.
     fn frame(w: u32, h: u32, chroma: u8) -> DecodedFrame {
@@ -461,7 +596,7 @@ mod tests {
         f.alpha_plane = Some((0..(aw * ah)).map(|i| (i * 107) as u16).collect());
         let (cw, ch) = f.chroma_dims();
 
-        for (clockwise, rotated) in [(true, f.rotate_90_cw()), (false, f.rotate_270_cw())] {
+        for (clockwise, rotated) in [(true, f.rotate_90_cw(1)), (false, f.rotate_270_cw(1))] {
             let rotated = rotated.unwrap();
             assert_eq!((rotated.width, rotated.height), (23, 39));
             assert_eq!(rotated.alpha_bit_depth, Some(16));
@@ -508,16 +643,16 @@ mod tests {
     #[test]
     fn rotate_90_swaps_dims_and_roundtrips() {
         let f = frame(4, 6, 1); // 4:2:0, even dims
-        let r1 = f.rotate_90_cw().unwrap();
+        let r1 = f.rotate_90_cw(1).unwrap();
         assert_eq!((r1.width, r1.height), (6, 4), "90° swaps w/h");
         let back = f
-            .rotate_90_cw()
+            .rotate_90_cw(1)
             .unwrap()
-            .rotate_90_cw()
+            .rotate_90_cw(1)
             .unwrap()
-            .rotate_90_cw()
+            .rotate_90_cw(1)
             .unwrap()
-            .rotate_90_cw()
+            .rotate_90_cw(1)
             .unwrap();
         assert!(planes_eq(&f, &back), "rotate_90 ×4 must be identity");
     }
@@ -527,7 +662,7 @@ mod tests {
         let f = frame(4, 6, 1);
         let r180 = f.rotate_180().unwrap();
         assert_eq!((r180.width, r180.height), (4, 6));
-        let via_90 = f.rotate_90_cw().unwrap().rotate_90_cw().unwrap();
+        let via_90 = f.rotate_90_cw(1).unwrap().rotate_90_cw(1).unwrap();
         assert!(planes_eq(&r180, &via_90), "rotate_180 == two rotate_90");
         assert!(
             planes_eq(&f, &r180.rotate_180().unwrap()),
@@ -538,9 +673,9 @@ mod tests {
     #[test]
     fn rotate_270_inverts_90() {
         let f = frame(4, 6, 1);
-        let r270 = f.rotate_270_cw().unwrap();
+        let r270 = f.rotate_270_cw(1).unwrap();
         assert_eq!((r270.width, r270.height), (6, 4));
-        let back = f.rotate_90_cw().unwrap().rotate_270_cw().unwrap();
+        let back = f.rotate_90_cw(1).unwrap().rotate_270_cw(1).unwrap();
         assert!(planes_eq(&f, &back), "rotate_270 inverts rotate_90");
     }
 

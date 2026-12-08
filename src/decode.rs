@@ -17,89 +17,20 @@ use crate::{
     floor_f64, round_f64,
 };
 
-/// Write a large 4:2:0 frame's RGB8 rows in disjoint bands on the decode pool.
-#[cfg(all(feature = "parallel", feature = "backend-rust"))]
-pub(crate) fn to_rgb_parallel(frame: &crate::hevc::DecodedFrame) -> Result<Vec<u8>> {
-    use rayon::prelude::*;
-
-    let width = frame.cropped_width();
-    let height = frame.cropped_height();
-    if frame.chroma_format != 1
-        || frame.matrix_coeffs == 0
-        || u64::from(width) * u64::from(height) < 1024 * 1024
-    {
-        return frame.to_rgb().map_err(crate::error::at_core);
-    }
-    let workers = rayon::current_num_threads();
-    if workers == 1 {
-        return frame.to_rgb().map_err(crate::error::at_core);
-    }
-
-    let len = usize::try_from(u64::from(width) * u64::from(height))
-        .ok()
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| at!(HeicError::LimitExceeded("RGB8 output size overflows usize")))?;
-    let mut rgb =
-        bytemuck::allocation::try_zeroed_vec(len).map_err(|()| at!(HeicError::OutOfMemory))?;
-    let band_rows = (height as usize)
-        .div_ceil(workers)
-        .next_multiple_of(2)
-        .max(64)
-        .min(height as usize);
-    let band_bytes = band_rows * width as usize * 3;
-    let bottom = frame.crop_top + height;
-    rgb.par_chunks_mut(band_bytes)
-        .enumerate()
-        .for_each(|(index, rgb)| {
-            let top = frame.crop_top + (index * band_rows) as u32;
-            crate::hevc::color_convert::convert_420_to_rgb(
-                &frame.y_plane,
-                &frame.cb_plane,
-                &frame.cr_plane,
-                frame.y_stride(),
-                frame.c_stride(),
-                top,
-                bottom.min(top.saturating_add(band_rows as u32)),
-                frame.crop_left,
-                frame.crop_left + width,
-                u32::from(frame.bit_depth - 8),
-                frame.full_range,
-                frame.matrix_coeffs,
-                rgb,
-            );
-        });
-    Ok(rgb)
-}
-
-#[cfg(all(test, feature = "parallel", feature = "backend-rust"))]
-#[test]
-fn rgb_bands_match_single_pass_with_odd_crop() {
-    let mut frame = crate::hevc::DecodedFrame::with_params(1041, 1031, 10, 1).unwrap();
-    frame.crop_left = 1;
-    frame.crop_top = 1;
-    frame.crop_right = 5;
-    frame.crop_bottom = 4;
-    frame.matrix_coeffs = 1;
-    for (i, sample) in frame.y_plane.iter_mut().enumerate() {
-        *sample = 64 + ((i * 13) % 876) as u16;
-    }
-    for (i, (cb, cr)) in frame
-        .cb_plane
-        .iter_mut()
-        .zip(&mut frame.cr_plane)
-        .enumerate()
-    {
-        *cb = 64 + ((i * 7) % 896) as u16;
-        *cr = 64 + ((i * 11) % 896) as u16;
-    }
-    let expected = frame.to_rgb().unwrap();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    let actual = pool.install(|| to_rgb_parallel(&frame)).unwrap();
-    assert!(actual == expected, "parallel bands changed RGB8 samples");
-}
+#[cfg(all(
+    feature = "parallel",
+    feature = "fast-transpose",
+    feature = "backend-rust"
+))]
+mod packed_grid;
+#[cfg(feature = "parallel")]
+mod parallel;
+#[cfg(all(feature = "parallel", feature = "fast-transpose"))]
+mod rotated_grid;
+#[cfg(feature = "parallel")]
+use parallel::{assemble_rust_grid, for_each_rust_tile_in_order, grid_tile_workers};
+#[cfg(feature = "parallel")]
+pub(crate) use parallel::{in_decode_pool, to_pixels_parallel};
 
 /// Maximum derived-image (iden/grid/iovl) recursion depth.
 ///
@@ -176,67 +107,6 @@ impl<'a> DecodeBudget<'a> {
     }
 }
 
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
-
-/// Decode a collection of tile data in parallel or sequentially depending on
-/// `max_threads` and the `parallel` feature.
-///
-/// When `parallel` is enabled and `max_threads != Some(1)`, uses rayon
-/// parallelism scoped to the requested thread count. Otherwise falls back
-/// to sequential iteration.
-///
-/// `stop` is forwarded into each tile's HEVC decode, so cancellation is
-/// observed at tile entry *and* inside the per-CTU loop
-/// ([`crate::hevc::decode_with_config_stop`]) exactly as it is on the
-/// non-`parallel` tile loops, which check between tiles and hand `stop` to
-/// `backend::decode_one_tile`. `enough::Stop` is `Send + Sync`, so the shared
-/// `&dyn Stop` crosses into the rayon closures unchanged. Rayon's
-/// `collect::<Result<_>>()` stops feeding new tiles once one returns `Err`, so
-/// a cancellation aborts the remaining tiles rather than only the current one.
-#[cfg(feature = "parallel")]
-fn decode_tiles_parallel(
-    tile_data_list: &[Cow<'_, [u8]>],
-    tile_config: &crate::heif::HevcDecoderConfig,
-    max_threads: Option<usize>,
-    stop: &dyn Stop,
-) -> Result<Vec<crate::hevc::DecodedFrame>> {
-    let decode_tile = |tile_data: &Cow<'_, [u8]>| {
-        crate::hevc::decode_with_config_stop(tile_config, tile_data, stop)
-            .map_err(crate::error::hevc_at)
-            .at()
-    };
-    match max_threads {
-        Some(1) => {
-            // Forced single-threaded
-            tile_data_list
-                .iter()
-                .map(decode_tile)
-                .collect::<Result<_>>()
-        }
-        Some(n) if n > 1 => {
-            // Limited thread pool
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build()
-                .map_err(|_| at!(HeicError::InvalidData("failed to create thread pool")))?;
-            pool.install(|| {
-                tile_data_list
-                    .par_iter()
-                    .map(decode_tile)
-                    .collect::<Result<_>>()
-            })
-        }
-        _ => {
-            // Unlimited: use global rayon pool
-            tile_data_list
-                .par_iter()
-                .map(decode_tile)
-                .collect::<Result<_>>()
-        }
-    }
-}
-
 /// Default safety caps applied when a caller does not supply explicit
 /// `Limits`. These numbers are intentionally generous — well above any
 /// real-world HEIC image — but they put a hard ceiling on the
@@ -289,6 +159,57 @@ pub(crate) fn decode_to_frame_pulse(
     backends: &[crate::Backend],
     apply_orientation: bool,
 ) -> Result<crate::hevc::DecodedFrame> {
+    decode_primary_pulse(
+        data,
+        limits,
+        pulse,
+        max_threads,
+        backends,
+        apply_orientation,
+        None,
+    )
+    .map(DecodedPrimary::into_frame)
+}
+
+pub(crate) enum DecodedPrimary {
+    Frame(crate::hevc::DecodedFrame),
+    #[cfg(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        feature = "backend-rust"
+    ))]
+    Packed(DecodeOutput),
+}
+
+impl DecodedPrimary {
+    pub(crate) fn into_frame(self) -> crate::hevc::DecodedFrame {
+        match self {
+            Self::Frame(frame) => frame,
+            #[cfg(all(
+                feature = "parallel",
+                feature = "fast-transpose",
+                feature = "backend-rust"
+            ))]
+            Self::Packed(_) => unreachable!("packed output is enabled only for packed requests"),
+        }
+    }
+}
+
+pub(crate) fn decode_primary_pulse(
+    data: &[u8],
+    limits: Option<&Limits>,
+    pulse: &dyn how_far::Pulse,
+    max_threads: Option<usize>,
+    backends: &[crate::Backend],
+    apply_orientation: bool,
+    layout: Option<PixelLayout>,
+) -> Result<DecodedPrimary> {
+    #[cfg(not(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        feature = "backend-rust"
+    )))]
+    let _ = layout;
     let mut progress =
         crate::progress::Sequence::new(pulse, &["Parse HEIF", "Primary image", "Alpha image"]);
     let result = (|| {
@@ -321,22 +242,6 @@ pub(crate) fn decode_to_frame_pulse(
             defer_transforms: true,
             ..DecodeBudget::root(&counter, backends)
         };
-        let mut frame = progress.run(|pulse| {
-            crate::progress::total(pulse, 1);
-            let frame = decode_item(
-                &container,
-                &primary_item,
-                budget,
-                limits,
-                pulse,
-                max_threads,
-            )?;
-            pulse.advance(1);
-            Ok(frame)
-        })?;
-
-        check_stop(pulse)?;
-
         // Try to decode alpha plane from auxiliary image.
         let alpha_id = container
             .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
@@ -351,6 +256,98 @@ pub(crate) fn decode_to_frame_pulse(
                     .first()
                     .copied()
             });
+        let rotate_during_assembly = match backends.first() {
+            // MediaCodec's readback benchmarks favor rotating the assembled
+            // frame in parallel.
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            Some(crate::Backend::MediaCodec) => false,
+            Some(_) => true,
+            None => false,
+        };
+        let grid_rotation = if cfg!(all(feature = "parallel", feature = "fast-transpose"))
+            && apply_orientation
+            && rotate_during_assembly
+            && (cfg!(target_arch = "wasm32") || max_threads != Some(1))
+            && alpha_id.is_none()
+            && primary_item.item_type == ItemType::Grid
+            && let [Transform::Rotation(rotation)] = primary_item.transforms.as_slice()
+            && matches!(rotation.angle, 90 | 270)
+        {
+            Some(rotation.angle)
+        } else {
+            None
+        };
+        let (decoded, rotated) = progress.run(|pulse| {
+            crate::progress::total(pulse, 1);
+            let decoded = if primary_item.item_type == ItemType::Grid {
+                budget.charge()?;
+                check_stop(pulse)?;
+                let options = GridDecodeOptions {
+                    rotation: grid_rotation,
+                    #[cfg(all(
+                        feature = "parallel",
+                        feature = "fast-transpose",
+                        feature = "backend-rust"
+                    ))]
+                    packed_orientation: if layout == Some(PixelLayout::Rgba8)
+                        && alpha_id.is_none()
+                        && max_threads != Some(1)
+                        && backends.first() == Some(&crate::Backend::Rust)
+                    {
+                        packed_grid::orientation(&primary_item.transforms, apply_orientation)
+                    } else {
+                        None
+                    },
+                };
+                let (mut decoded, rotated) = decode_grid(
+                    &container,
+                    &primary_item,
+                    budget,
+                    limits,
+                    pulse,
+                    max_threads,
+                    options,
+                )?;
+                match &mut decoded {
+                    DecodedPrimary::Frame(frame) => {
+                        apply_rendition_color(&container, &primary_item, frame);
+                    }
+                    #[cfg(all(
+                        feature = "parallel",
+                        feature = "fast-transpose",
+                        feature = "backend-rust"
+                    ))]
+                    DecodedPrimary::Packed(_) => {}
+                }
+                (decoded, rotated)
+            } else {
+                (
+                    DecodedPrimary::Frame(decode_item(
+                        &container,
+                        &primary_item,
+                        budget,
+                        limits,
+                        pulse,
+                        max_threads,
+                    )?),
+                    false,
+                )
+            };
+            pulse.advance(1);
+            Ok(decoded)
+        })?;
+
+        check_stop(pulse)?;
+        #[cfg(all(
+            feature = "parallel",
+            feature = "fast-transpose",
+            feature = "backend-rust"
+        ))]
+        if matches!(decoded, DecodedPrimary::Packed(_)) {
+            progress.skip();
+            return Ok(decoded);
+        }
+        let mut frame = decoded.into_frame();
         if let Some(alpha_id) = alpha_id {
             progress.run(|pulse| {
                 crate::progress::total(pulse, 1);
@@ -368,7 +365,17 @@ pub(crate) fn decode_to_frame_pulse(
             progress.skip();
         }
 
-        apply_item_transforms(frame, &primary_item.transforms, apply_orientation)
+        if rotated {
+            return Ok(DecodedPrimary::Frame(frame));
+        }
+
+        apply_item_transforms(
+            frame,
+            &primary_item.transforms,
+            apply_orientation,
+            max_threads,
+        )
+        .map(DecodedPrimary::Frame)
     })();
     progress.complete(result)
 }
@@ -393,7 +400,17 @@ fn decode_item(
     check_stop(stop)?;
 
     let mut frame = match item.item_type {
-        ItemType::Grid => decode_grid(container, item, budget, limits, stop, max_threads)?,
+        ItemType::Grid => decode_grid(
+            container,
+            item,
+            budget,
+            limits,
+            stop,
+            max_threads,
+            GridDecodeOptions::default(),
+        )?
+        .0
+        .into_frame(),
         ItemType::Iden => decode_iden(container, item, budget, limits, stop, max_threads)?,
         ItemType::Iovl => decode_iovl(container, item, budget, limits, stop, max_threads)?,
         ItemType::Tmap => decode_tmap(container, item, budget, limits, stop, max_threads)?,
@@ -466,6 +483,20 @@ fn decode_item(
         }
     };
 
+    apply_rendition_color(container, item, &mut frame);
+
+    if budget.defer_transforms {
+        Ok(frame)
+    } else {
+        apply_item_transforms(frame, &item.transforms, true, max_threads)
+    }
+}
+
+fn apply_rendition_color(
+    container: &heif::HeifContainer<'_>,
+    item: &heif::Item,
+    frame: &mut crate::hevc::DecodedFrame,
+) {
     // Set color conversion parameters from colr nclx box if present.
     if item.item_type != ItemType::Tmap
         && let Some(ColorInfo::Nclx {
@@ -480,12 +511,6 @@ fn decode_item(
         frame.color_primaries = *color_primaries as u8;
         frame.transfer_characteristics = *transfer_characteristics as u8;
     }
-
-    if budget.defer_transforms {
-        Ok(frame)
-    } else {
-        apply_item_transforms(frame, &item.transforms, true)
-    }
 }
 
 /// Apply transformative properties in ipma order to the registered image.
@@ -493,6 +518,7 @@ fn apply_item_transforms(
     mut frame: crate::hevc::DecodedFrame,
     transforms: &[Transform],
     apply_orientation: bool,
+    max_threads: Option<usize>,
 ) -> Result<crate::hevc::DecodedFrame> {
     for transform in transforms {
         match transform {
@@ -513,10 +539,37 @@ fn apply_item_transforms(
                 };
             }
             Transform::Rotation(rotation) if apply_orientation => {
+                #[cfg(all(
+                    feature = "parallel",
+                    feature = "fast-transpose",
+                    not(target_arch = "wasm32")
+                ))]
+                let workers = if matches!(rotation.angle, 90 | 270)
+                    && u64::from(frame.width) * u64::from(frame.height) >= 1024 * 1024
+                {
+                    parallel::tile_worker_limit(max_threads)
+                } else {
+                    1
+                };
+                #[cfg(not(all(
+                    feature = "parallel",
+                    feature = "fast-transpose",
+                    not(target_arch = "wasm32")
+                )))]
+                let workers = {
+                    let _ = max_threads;
+                    1
+                };
                 frame = match rotation.angle {
-                    90 => frame.rotate_90_cw().map_err(crate::error::hevc_at).at()?,
+                    90 => frame
+                        .rotate_90_cw(workers)
+                        .map_err(crate::error::hevc_at)
+                        .at()?,
                     180 => frame.rotate_180().map_err(crate::error::hevc_at).at()?,
-                    270 => frame.rotate_270_cw().map_err(crate::error::hevc_at).at()?,
+                    270 => frame
+                        .rotate_270_cw(workers)
+                        .map_err(crate::error::hevc_at)
+                        .at()?,
                     _ => frame,
                 };
             }
@@ -1293,7 +1346,18 @@ fn decode_unci_item(
     Ok(output)
 }
 
-/// Decode a grid-based HEIC image
+#[derive(Default)]
+struct GridDecodeOptions {
+    rotation: Option<u16>,
+    #[cfg(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        feature = "backend-rust"
+    ))]
+    packed_orientation: Option<zenpixels::Orientation>,
+}
+
+/// Decode a grid-based HEIC image.
 fn decode_grid(
     container: &heif::HeifContainer<'_>,
     grid_item: &heif::Item,
@@ -1301,7 +1365,8 @@ fn decode_grid(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
+    options: GridDecodeOptions,
+) -> Result<(DecodedPrimary, bool)> {
     // Parse grid descriptor
     let grid_data = container.get_item_data(grid_item.id)?;
 
@@ -1331,6 +1396,9 @@ fn decode_grid(
 
     // Check grid output dimensions against limits
     limits.check_dimensions(output_width, output_height)?;
+    output_width
+        .checked_mul(output_height)
+        .ok_or_else(|| crate::error::at_core(heic_core::error::HevcError::DimensionOverflow))?;
 
     // Get tile item IDs from iref
     let tile_ids = container.get_item_references(grid_item.id, FourCC::DIMG);
@@ -1368,6 +1436,64 @@ fn decode_grid(
     let (tile_width, tile_height) = first_tile
         .dimensions
         .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+    // Keep the assembled frame and a bounded number of decoded tiles live.
+    check_stop(stop)?;
+    let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
+        .iter()
+        .map(|&tid| container.get_item_data(tid))
+        .collect::<core::result::Result<_, _>>()?;
+
+    #[cfg(all(
+        feature = "parallel",
+        feature = "fast-transpose",
+        feature = "backend-rust"
+    ))]
+    if let Some(orientation) = options.packed_orientation
+        && let Some(config) = first_tile.hevc_config.as_ref()
+        && chroma_format == 1
+        && u64::from(output_width) * u64::from(output_height) >= 1024 * 1024
+        && let Some(grid) = packed_grid::Grid::new(
+            (output_width, output_height),
+            (tile_width, tile_height),
+            (cols, rows),
+            orientation,
+        )
+        && let Some(packed) = grid.try_decode(
+            config,
+            &tile_data_list,
+            container.rendition_nclx(grid_item),
+            limits,
+            max_threads,
+            stop,
+        )?
+    {
+        return Ok((DecodedPrimary::Packed(packed), true));
+    }
+
+    #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
+    if let Some(angle) = options.rotation
+        && let Some(config) = first_tile.hevc_config.as_ref()
+        && chroma_format == 1
+        && let Some(grid) = rotated_grid::Grid::new(
+            (output_width, output_height),
+            (tile_width, tile_height),
+            (cols, rows),
+            angle == 90,
+        )
+        && let Some(frame) = grid.try_decode(
+            config,
+            &tile_data_list,
+            budget.backends,
+            limits,
+            max_threads,
+            stop,
+        )?
+    {
+        return Ok((DecodedPrimary::Frame(frame), true));
+    }
+    #[cfg(not(all(feature = "parallel", feature = "fast-transpose")))]
+    let _ = options.rotation;
+
     let mut output = crate::hevc::DecodedFrame::with_params(
         output_width,
         output_height,
@@ -1376,34 +1502,19 @@ fn decode_grid(
     )
     .map_err(crate::error::at_core)?;
 
-    // Keep the assembled frame and a bounded batch of decoded tiles live.
-    check_stop(stop)?;
-    let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
-        .iter()
-        .map(|&tid| container.get_item_data(tid))
-        .collect::<core::result::Result<_, _>>()?;
-
     let resident_bytes = (output.y_plane.len() as u64)
         .saturating_add(output.cb_plane.len() as u64)
         .saturating_add(output.cr_plane.len() as u64)
         .saturating_mul(2);
-    let mut blit = |tile_idx, tile_frame: crate::hevc::DecodedFrame| {
+    let blit = |output: &mut crate::hevc::DecodedFrame,
+                tile_idx,
+                tile_frame: &crate::hevc::DecodedFrame| {
         if tile_idx == 0 {
             output.full_range = tile_frame.full_range;
             output.matrix_coeffs = tile_frame.matrix_coeffs;
         }
-        blit_tile_to_grid(
-            &mut output,
-            &tile_frame,
-            tile_idx,
-            cols,
-            tile_width,
-            tile_height,
-            output_width,
-            output_height,
-            chroma_format,
-        );
-        Ok(())
+        let (row, col) = (tile_idx as u32 / cols, tile_idx as u32 % cols);
+        blit_tile_to_grid(output, tile_frame, (col * tile_width, row * tile_height));
     };
 
     if let Some(tile_config) = first_tile.hevc_config.as_ref() {
@@ -1415,35 +1526,18 @@ fn decode_grid(
             .saturating_sub(resident_bytes);
         #[cfg(feature = "parallel")]
         if decoder.uses_rust() {
-            let tile_memory =
-                DecoderConfig::estimate_memory(tile_width, tile_height, PixelLayout::Rgba8);
-            let requested_threads = max_threads.filter(|&threads| threads != 0);
-            let mut decode_batches = || -> Result<()> {
-                let workers = requested_threads.unwrap_or_else(rayon::current_num_threads);
-                let batch_size = usize::try_from(scratch_budget / tile_memory.max(1))
-                    .unwrap_or(usize::MAX)
-                    .clamp(1, workers);
-                let serial = (batch_size == 1).then_some(1);
-                for (batch_index, batch) in tile_data_list.chunks(batch_size).enumerate() {
-                    for (offset, frame) in decode_tiles_parallel(batch, tile_config, serial, stop)?
-                        .into_iter()
-                        .enumerate()
-                    {
-                        blit(batch_index * batch_size + offset, frame)?;
-                    }
-                }
-                Ok(())
-            };
-            if let Some(threads) = requested_threads.filter(|&threads| threads > 1) {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .map_err(|_| at!(HeicError::InvalidData("failed to create thread pool")))?;
-                pool.install(decode_batches)?;
-            } else {
-                decode_batches()?;
-            }
-            return Ok(output);
+            let workers = grid_tile_workers((tile_width, tile_height), scratch_budget, max_threads)
+                .min(tile_data_list.len());
+            assemble_rust_grid(
+                &mut output,
+                &tile_data_list,
+                tile_config,
+                (tile_width, tile_height),
+                workers,
+                stop,
+                blit,
+            )?;
+            return Ok((DecodedPrimary::Frame(output), false));
         }
 
         decoder.for_each_tile(
@@ -1452,7 +1546,10 @@ fn decode_grid(
             (tile_width, tile_height),
             scratch_budget,
             stop,
-            blit,
+            |index, frame| {
+                blit(&mut output, index, &frame);
+                Ok(())
+            },
         )?;
     } else {
         for (tile_idx, &tile_id) in tile_ids.iter().enumerate() {
@@ -1468,36 +1565,32 @@ fn decode_grid(
                 stop,
                 max_threads,
             )?;
-            blit(tile_idx, frame)?;
+            blit(&mut output, tile_idx, &frame);
         }
     }
 
-    Ok(output)
+    Ok((DecodedPrimary::Frame(output), false))
+}
+
+fn grid_chroma_subsampling(chroma_format: u8) -> (u32, u32) {
+    match chroma_format {
+        0 | 3 => (1, 1), // Monochrome or 4:4:4
+        2 => (2, 1),     // 4:2:2
+        _ => (2, 2),     // 4:2:0
+    }
 }
 
 /// Copy a single decoded tile into the correct position in the output grid frame.
-#[allow(clippy::too_many_arguments)]
 fn blit_tile_to_grid(
     output: &mut crate::hevc::DecodedFrame,
     tile: &crate::hevc::DecodedFrame,
-    tile_idx: usize,
-    cols: u32,
-    tile_width: u32,
-    tile_height: u32,
-    output_width: u32,
-    output_height: u32,
-    chroma_format: u8,
+    (dst_x, dst_y): (u32, u32),
 ) {
-    let tile_row = tile_idx as u32 / cols;
-    let tile_col = tile_idx as u32 % cols;
-    let dst_x = tile_col * tile_width;
-    let dst_y = tile_row * tile_height;
-
     // Luma: copy visible portion (clamp to output dimensions)
-    let copy_w = tile.cropped_width().min(output_width.saturating_sub(dst_x));
+    let copy_w = tile.cropped_width().min(output.width.saturating_sub(dst_x));
     let copy_h = tile
         .cropped_height()
-        .min(output_height.saturating_sub(dst_y));
+        .min(output.height.saturating_sub(dst_y));
 
     let src_y_start = tile.crop_top;
     let src_x_start = tile.crop_left;
@@ -1515,13 +1608,8 @@ fn blit_tile_to_grid(
     }
 
     // Chroma: copy with subsampling
-    if chroma_format > 0 {
-        let (sub_x, sub_y) = match chroma_format {
-            1 => (2u32, 2u32), // 4:2:0
-            2 => (2, 1),       // 4:2:2
-            3 => (1, 1),       // 4:4:4
-            _ => (2, 2),
-        };
+    if output.chroma_format > 0 {
+        let (sub_x, sub_y) = grid_chroma_subsampling(output.chroma_format);
         let c_copy_w = copy_w.div_ceil(sub_x);
         let c_copy_h = copy_h.div_ceil(sub_y);
         let c_dst_x = dst_x / sub_x;
@@ -1685,89 +1773,58 @@ pub(crate) fn try_decode_grid_streaming(
     crate::progress::total(pulse, tile_data_list.len());
     // Stream tiles: decode, color-convert directly to output, drop
     let mut decoder = crate::backend::TileDecoder::new(backends, tile_data_list.len() > 1);
+    let tile_size = (tile_width, tile_height);
+    let scratch_budget = limits
+        .max_memory_bytes
+        .unwrap_or(u64::MAX)
+        .saturating_sub(required as u64);
+    let write_tile = |tile_idx: usize, mut tile_frame: crate::hevc::DecodedFrame| {
+        if let Some((fr, mc)) = color_override {
+            tile_frame.full_range = fr;
+            tile_frame.matrix_coeffs = mc;
+        }
+        let dst_x = (tile_idx as u32 % cols) * tile_width;
+        let dst_y = (tile_idx as u32 / cols) * tile_height;
+        let copy_w = tile_frame
+            .cropped_width()
+            .min(output_width.saturating_sub(dst_x));
+        let copy_h = tile_frame
+            .cropped_height()
+            .min(output_height.saturating_sub(dst_y));
+        convert_tile_to_output(
+            &tile_frame,
+            output,
+            layout,
+            dst_x,
+            dst_y,
+            copy_w,
+            copy_h,
+            output_width,
+        );
+        pulse.advance(1);
+        check_stop(stop)
+    };
     #[cfg(feature = "parallel")]
     if decoder.uses_rust() {
-        let cols_usize = cols as usize;
-        for row in 0..rows {
-            let row_start = row as usize * cols_usize;
-            let row_end = row_start + cols_usize;
-            let row_tiles = decode_tiles_parallel(
-                &tile_data_list[row_start..row_end],
-                tile_config,
-                max_threads,
-                stop,
-            )?;
-
-            for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
-                if let Some((fr, mc)) = color_override {
-                    tile_frame.full_range = fr;
-                    tile_frame.matrix_coeffs = mc;
-                }
-                let dst_x = col as u32 * tile_width;
-                let dst_y = row * tile_height;
-                let copy_w = tile_frame
-                    .cropped_width()
-                    .min(output_width.saturating_sub(dst_x));
-                let copy_h = tile_frame
-                    .cropped_height()
-                    .min(output_height.saturating_sub(dst_y));
-                convert_tile_to_output(
-                    &tile_frame,
-                    output,
-                    layout,
-                    dst_x,
-                    dst_y,
-                    copy_w,
-                    copy_h,
-                    output_width,
-                );
-                pulse.advance(1);
-                check_stop(stop)?;
-            }
-        }
+        for_each_rust_tile_in_order(
+            &tile_data_list,
+            tile_config,
+            grid_tile_workers(tile_size, scratch_budget, max_threads),
+            stop,
+            write_tile,
+        )?;
         return Ok(Some((output_width, output_height)));
     }
 
     #[cfg(not(feature = "parallel"))]
     let _ = max_threads;
-    let scratch_budget = limits
-        .max_memory_bytes
-        .unwrap_or(u64::MAX)
-        .saturating_sub(required as u64);
     decoder.for_each_tile(
         tile_config,
         &tile_data_list,
-        (tile_width, tile_height),
+        tile_size,
         scratch_budget,
         stop,
-        |tile_idx, mut tile_frame| {
-            if let Some((fr, mc)) = color_override {
-                tile_frame.full_range = fr;
-                tile_frame.matrix_coeffs = mc;
-            }
-            let tile_col = tile_idx as u32 % cols;
-            let tile_row = tile_idx as u32 / cols;
-            let dst_x = tile_col * tile_width;
-            let dst_y = tile_row * tile_height;
-            let copy_w = tile_frame
-                .cropped_width()
-                .min(output_width.saturating_sub(dst_x));
-            let copy_h = tile_frame
-                .cropped_height()
-                .min(output_height.saturating_sub(dst_y));
-            convert_tile_to_output(
-                &tile_frame,
-                output,
-                layout,
-                dst_x,
-                dst_y,
-                copy_w,
-                copy_h,
-                output_width,
-            );
-            pulse.advance(1);
-            check_stop(stop)
-        },
+        write_tile,
     )?;
 
     Ok(Some((output_width, output_height)))
@@ -1909,6 +1966,11 @@ pub(crate) fn try_decode_grid_to_sink(
         let y_offset = row * tile_height;
         let min_bytes = output_width as usize * strip_h as usize * bpp;
         let strip_buf = sink.demand(y_offset, strip_h, min_bytes);
+        let tile_size = (tile_width, tile_height);
+        let scratch_budget = limits
+            .max_memory_bytes
+            .unwrap_or(u64::MAX)
+            .saturating_sub(min_bytes as u64);
 
         let row_data = &tile_data_list[row_start..row_end];
         let write_tile = |col: usize, mut tile_frame: crate::hevc::DecodedFrame| {
@@ -1937,25 +1999,21 @@ pub(crate) fn try_decode_grid_to_sink(
         };
         #[cfg(feature = "parallel")]
         if decoder.uses_rust() {
-            let mut write_tile = write_tile;
-            for (col, frame) in decode_tiles_parallel(row_data, tile_config, max_threads, stop)?
-                .into_iter()
-                .enumerate()
-            {
-                write_tile(col, frame)?;
-            }
+            for_each_rust_tile_in_order(
+                row_data,
+                tile_config,
+                grid_tile_workers(tile_size, scratch_budget, max_threads),
+                stop,
+                write_tile,
+            )?;
             pulse.advance(u64::from(strip_h));
             check_stop(stop)?;
             continue;
         }
-        let scratch_budget = limits
-            .max_memory_bytes
-            .unwrap_or(u64::MAX)
-            .saturating_sub(min_bytes as u64);
         decoder.for_each_tile(
             tile_config,
             row_data,
-            (tile_width, tile_height),
+            tile_size,
             scratch_budget,
             stop,
             write_tile,
