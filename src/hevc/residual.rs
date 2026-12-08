@@ -276,7 +276,7 @@ pub fn decode_residual(
     }
 
     // Get scan tables
-    let scan_sub = get_scan_sub_block(log2_size, scan_order);
+    let (scan_sub, inverse_sub) = get_scan_sub_block(log2_size, scan_order);
     let scan_pos = get_scan_4x4(scan_order);
 
     let scan_idx = scan_order as usize;
@@ -287,12 +287,13 @@ pub fn decode_residual(
     let sb_width = (size / 4) as usize;
     let last_sb_x = last_x / 4;
     let last_sb_y = last_y / 4;
-    let last_sb_idx = find_scan_pos(scan_sub, last_sb_x, last_sb_y, sb_width as u32);
+    let last_sb_idx = u32::from(inverse_sub[last_sb_y as usize * sb_width + last_sb_x as usize]);
 
     // Find last position within sub-block
     let local_x = (last_x % 4) as u8;
     let local_y = (last_y % 4) as u8;
-    let last_pos_in_sb = find_scan_pos_4x4(scan_pos, local_x, local_y);
+    let last_pos_in_sb =
+        INVERSE_SCAN_4X4[scan_idx][usize::from(local_y) * 4 + usize::from(local_x)];
 
     if rc_trace {
         rc_eprintln!(
@@ -633,18 +634,14 @@ pub fn decode_residual(
 
 /// Get sub-block scan order
 /// For TU of size 2^log2_size, sub-blocks are arranged in a grid of size 2^(log2_size-2)
-/// This function returns the diagonal scan order for sub-blocks
-fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> &'static [(u8, u8)] {
+/// Returns scan coordinates and their inverse raster-to-scan mapping.
+fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> (&'static [(u8, u8)], &'static [u8]) {
     // Sub-block scan tables
     // Note: The order here must match how coefficients are accessed in the decoder
     static SCAN_1X1: [(u8, u8); 1] = [(0, 0)];
     static SCAN_2X2_DIAG: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_h: (0,0),(1,0),(0,1),(1,1) — row by row
     static SCAN_2X2_HORIZ: [(u8, u8); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
-    // Per libde265 init_scan_v: (0,0),(0,1),(1,0),(1,1) — column by column
-    // Note: 2x2 diagonal and vertical are identical
-    #[allow(dead_code)]
-    static SCAN_2X2_VERT: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_d(blkSize=4): verified against C++ trace
     static SCAN_4X4_DIAG: [(u8, u8); 16] = [
         (0, 0),
@@ -732,37 +729,63 @@ fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> &'static [(u8, u8)] {
         (7, 7),
     ];
 
-    match log2_size {
-        2 => &SCAN_1X1,
-        3 => match order {
-            ScanOrder::Horizontal => &SCAN_2X2_HORIZ,
-            _ => &SCAN_2X2_DIAG, // Diagonal and Vertical are identical for 2x2
-        },
+    static INVERSE_2X2_DIAG: [u8; 4] = invert_scan(&SCAN_2X2_DIAG, 2);
+    static INVERSE_2X2_HORIZ: [u8; 4] = invert_scan(&SCAN_2X2_HORIZ, 2);
+    static INVERSE_4X4_DIAG: [u8; 16] = invert_scan(&SCAN_4X4_DIAG, 4);
+    static INVERSE_8X8_DIAG: [u8; 64] = invert_scan(&SCAN_8X8_DIAG, 8);
+    match (log2_size, order) {
+        (3, ScanOrder::Horizontal) => (&SCAN_2X2_HORIZ, &INVERSE_2X2_HORIZ),
+        (3, _) => (&SCAN_2X2_DIAG, &INVERSE_2X2_DIAG), // identical diagonal and vertical
         // For 16x16 and larger, scan is always diagonal per H.265
-        4 => &SCAN_4X4_DIAG,
-        5 => &SCAN_8X8_DIAG,
-        _ => &SCAN_1X1,
+        (4, _) => (&SCAN_4X4_DIAG, &INVERSE_4X4_DIAG),
+        (5, _) => (&SCAN_8X8_DIAG, &INVERSE_8X8_DIAG),
+        _ => (&SCAN_1X1, &[0]),
     }
 }
 
-/// Find position in scan order
-fn find_scan_pos(scan: &[(u8, u8)], x: u32, y: u32, _width: u32) -> u32 {
-    for (i, &(sx, sy)) in scan.iter().enumerate() {
-        if sx as u32 == x && sy as u32 == y {
-            return i as u32;
-        }
+const fn invert_scan<const N: usize>(scan: &[(u8, u8); N], width: usize) -> [u8; N] {
+    let mut inverse = [0; N];
+    let mut i = 0;
+    while i < N {
+        let (x, y) = scan[i];
+        inverse[y as usize * width + x as usize] = i as u8;
+        i += 1;
     }
-    0
+    inverse
 }
 
-/// Find position in 4x4 scan order
-fn find_scan_pos_4x4(scan: &[(u8, u8); 16], x: u8, y: u8) -> u8 {
-    for (i, &(sx, sy)) in scan.iter().enumerate() {
-        if sx == x && sy == y {
-            return i as u8;
+static INVERSE_SCAN_4X4: [[u8; 16]; 3] = [
+    invert_scan(get_scan_4x4(ScanOrder::Diagonal), 4),
+    invert_scan(get_scan_4x4(ScanOrder::Horizontal), 4),
+    invert_scan(get_scan_4x4(ScanOrder::Vertical), 4),
+];
+
+#[cfg(test)]
+#[test]
+fn inverse_scans_cover_every_raster_position() {
+    for order in [
+        ScanOrder::Diagonal,
+        ScanOrder::Horizontal,
+        ScanOrder::Vertical,
+    ] {
+        for (i, &(x, y)) in get_scan_4x4(order).iter().enumerate() {
+            assert_eq!(
+                usize::from(INVERSE_SCAN_4X4[order as usize][usize::from(y) * 4 + usize::from(x)]),
+                i
+            );
+        }
+        for log2_size in 2..=5 {
+            let width = 1usize << (log2_size - 2);
+            let (forward, inverse) = get_scan_sub_block(log2_size, order);
+            assert_eq!(forward.len(), width * width);
+            for (i, &(x, y)) in forward.iter().enumerate() {
+                assert_eq!(
+                    usize::from(inverse[usize::from(y) * width + usize::from(x)]),
+                    i
+                );
+            }
         }
     }
-    0
 }
 
 /// Decode last significant coefficient position

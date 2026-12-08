@@ -299,8 +299,8 @@ pub struct SliceContext<'a> {
     /// Reusable residual buffer (inverse transform writes all elements, no re-zeroing needed)
     residual_buf: [i16; 1024],
     coeff_buf: residual::CoeffBuffer,
-    /// Reusable scaling matrix buffer
-    scaling_buf: [u8; 1024],
+    /// Raster-order scaling matrices, expanded lazily per transform size and component.
+    scaling_matrices: [[Option<Vec<u8>>; 6]; 4],
     /// Rice parameter initialization states (H.265 StatCoeff[0..3])
     /// Persists across TUs within a substream; saved/restored for WPP
     pub stat_coeff: [u8; 4],
@@ -664,7 +664,7 @@ impl<'a> SliceContext<'a> {
             sao_map: SaoMap::new(sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs())?,
             residual_buf: [0i16; 1024],
             coeff_buf: residual::CoeffBuffer::default(),
-            scaling_buf: [16u8; 1024],
+            scaling_matrices: core::array::from_fn(|_| core::array::from_fn(|_| None)),
             stat_coeff: [0u8; 4],
             ep_byte_positions: Vec::new(),
             mc_scratch: mc::McScratch::default(),
@@ -2576,18 +2576,22 @@ impl<'a> SliceContext<'a> {
         if let Some(sl) = scaling_list {
             // matrixId: intra Y=0, Cb=1, Cr=2; inter Y=3, Cb=4, Cr=5
             let matrix_id = if is_intra_cu { c_idx } else { c_idx + 3 };
-            // Build scaling matrix in raster order for this TU (reuse persistent buffer)
-            let scaling_matrix = &mut self.scaling_buf;
-            for py in 0..size {
-                for px in 0..size {
-                    scaling_matrix[py * size + px] =
-                        sl.get_scaling_factor(log2_size, matrix_id, px as u32, py as u32);
+            let matrix =
+                &mut self.scaling_matrices[usize::from(log2_size - 2)][usize::from(matrix_id)];
+            if matrix.is_none() {
+                let mut raster =
+                    try_vec![0u8; num_coeffs].map_err(|_| at!(HevcError::AllocationFailed))?;
+                for (y, row) in raster.chunks_exact_mut(size).enumerate() {
+                    for (x, factor) in row.iter_mut().enumerate() {
+                        *factor = sl.get_scaling_factor(log2_size, matrix_id, x as u32, y as u32);
+                    }
                 }
+                *matrix = Some(raster);
             }
             transform::dequantize_scaled(
                 &mut coeffs[..num_coeffs],
                 dequant_params,
-                &scaling_matrix[..num_coeffs],
+                matrix.as_deref().unwrap(),
             );
         } else {
             transform::dequantize(&mut coeffs[..num_coeffs], dequant_params);

@@ -12,7 +12,9 @@ use archmage::prelude::*;
 
 // Explicit imports for safe SIMD load/store (can't glob-import alongside core::arch)
 #[cfg(target_arch = "x86_64")]
-use safe_unaligned_simd::x86_64::{_mm_loadu_si64, _mm_loadu_si128, _mm256_storeu_si256};
+use safe_unaligned_simd::x86_64::{
+    _mm_loadu_si64, _mm_loadu_si128, _mm_storeu_si64, _mm_storeu_si128, _mm256_storeu_si256,
+};
 
 #[cfg(target_arch = "aarch64")]
 use super::color_convert_neon::{convert_420_to_rgb_neon, convert_444_to_rgb_neon};
@@ -213,7 +215,6 @@ fn convert_420_to_rgb_v3(
     let rnd_v = _mm256_set1_epi32(rnd);
     let bias128_v = _mm256_set1_epi32(128);
     let zero = _mm256_setzero_si256();
-    let max255 = _mm256_set1_epi32(255);
     let shr_v = _mm_cvtsi32_si128(shr);
     let shift_v = _mm_cvtsi32_si128(shift as i32);
     let needs_shift = shift > 0;
@@ -318,22 +319,21 @@ fn convert_420_to_rgb_v3(
                 shr_v,
             );
 
-            // Clamp [0, 255]
-            let r = _mm256_min_epi32(_mm256_max_epi32(r, zero), max255);
-            let g = _mm256_min_epi32(_mm256_max_epi32(g, zero), max255);
-            let b = _mm256_min_epi32(_mm256_max_epi32(b, zero), max255);
-
-            // Pack i32→i16→u8: each lane gets [r0-3, g0-3, b0-3, 0000]
+            // Signed narrowing followed by unsigned narrowing clamps to
+            // [0, 255] while packing four pixels per lane.
             let rg = _mm256_packs_epi32(r, g);
             let bz = _mm256_packs_epi32(b, zero);
             let packed = _mm256_packus_epi16(rg, bz);
             let interleaved = _mm256_shuffle_epi8(packed, shuffle);
 
-            // Extract 12 bytes from each 128-bit lane → 24 bytes total
-            let mut buf = [0u8; 32];
-            _mm256_storeu_si256(&mut buf, interleaved);
-            rgb[out_idx..out_idx + 12].copy_from_slice(&buf[..12]);
-            rgb[out_idx + 12..out_idx + 24].copy_from_slice(&buf[16..28]);
+            // Fill the low lane's four padding bytes from the high lane.
+            let lo = _mm256_castsi256_si128(interleaved);
+            let hi = _mm256_extracti128_si256::<1>(interleaved);
+            let first = _mm_or_si128(lo, _mm_slli_si128::<12>(hi));
+            let last = _mm_srli_si128::<4>(hi);
+            let out = &mut rgb[out_idx..out_idx + 24];
+            _mm_storeu_si128::<[u8; 16]>((&mut out[..16]).try_into().unwrap(), first);
+            _mm_storeu_si64::<[u8; 8]>((&mut out[16..]).try_into().unwrap(), last);
             out_idx += 24;
 
             x += 8;
@@ -707,6 +707,66 @@ mod tests {
         convert_420_to_rgb(&y, &cb, &cr, 2, 1, 0, 2, 0, 2, 0, false, 1, &mut rgb);
         for px in rgb.as_chunks::<3>().0 {
             assert_eq!(*px, [255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn convert_420_packed_simd_matches_scalar_with_strides_and_odd_crop() {
+        let (y_stride, c_stride) = (49, 25);
+        let (x_start, x_end, y_start, y_end) = (1, 39, 1, 6);
+        let output_len = ((x_end - x_start) * (y_end - y_start) * 3) as usize;
+        for depth in [8, 10, 12, 16] {
+            let mask = (1u32 << depth) - 1;
+            let make_plane = |len, seed| {
+                (0..len)
+                    .map(|i| ((i * seed + i * i * 67) & mask) as u16)
+                    .collect::<alloc::vec::Vec<_>>()
+            };
+            let mut y = make_plane((y_stride * 7) as u32, 1498);
+            let cb = make_plane((c_stride * 4) as u32, 911);
+            let cr = make_plane((c_stride * 4) as u32, 1727);
+            // Exercise both saturating ends, including out-of-range input.
+            y[y_stride + 2] = u16::MAX;
+            y[y_stride + 3] = 0;
+            for (full_range, matrix) in [(false, 1), (true, 9), (false, 5)] {
+                let mut expected = vec![0x5a; output_len + 12];
+                let mut output = expected.clone();
+                convert_420_to_rgb_scalar(
+                    ScalarToken,
+                    &y,
+                    &cb,
+                    &cr,
+                    y_stride,
+                    c_stride,
+                    y_start,
+                    y_end,
+                    x_start,
+                    x_end,
+                    depth - 8,
+                    full_range,
+                    matrix,
+                    &mut expected,
+                );
+                convert_420_to_rgb(
+                    &y,
+                    &cb,
+                    &cr,
+                    y_stride,
+                    c_stride,
+                    y_start,
+                    y_end,
+                    x_start,
+                    x_end,
+                    depth - 8,
+                    full_range,
+                    matrix,
+                    &mut output,
+                );
+                assert_eq!(
+                    output, expected,
+                    "depth {depth}, full {full_range}, matrix {matrix}"
+                );
+            }
         }
     }
 

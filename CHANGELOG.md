@@ -6,6 +6,14 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Use NEON widening multiplies and rounded shifts for HEVC inverse
+  quantization. Use NEON butterflies for 4×4 and 8×8 inverse DCT and SIMD
+  for 4×4 residual adds.
+- Look up inverse HEVC coefficient scan positions in precomputed tables.
+- Read the final one or two CABAC bypass bins directly.
+- Vectorize HEVC edge SAO, pack RGB8 directly from SIMD registers, and
+  accelerate 90° and 270° plane rotation on WebAssembly SIMD.
+- Expand HEVC scaling matrices once per slice, transform size, and matrix ID.
 - Validate HEIF box boundaries, item extents, and property indexes. Preserve
   color and alpha metadata through identity-derived items and shared decode
   paths.

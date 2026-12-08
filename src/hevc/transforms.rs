@@ -15,6 +15,9 @@ use super::Result;
 use crate::error::HevcError;
 use whereat::at;
 
+#[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
+use archmage::prelude::*;
+
 /// Spatial-transform methods (`mirror_*`, `rotate_*`) on a [`DecodedFrame`].
 ///
 /// Implemented for `DecodedFrame` directly; consumers reach the methods via
@@ -300,6 +303,16 @@ fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Ve
         return Ok(dst);
     }
 
+    #[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
+    if w >= 8
+        && h >= 8
+        && let Some(src) = src.get(..len)
+        && let Some(token) = Wasm128Token::summon()
+    {
+        rotate_plane_wasm::<CLOCKWISE>(token, src, w as usize, h as usize, &mut dst);
+        return Ok(dst);
+    }
+
     #[cfg(feature = "fast-transpose")]
     if let Some(src) = src.get(..len) {
         use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
@@ -340,6 +353,54 @@ fn rotate_plane<const CLOCKWISE: bool>(src: &[u16], w: u32, h: u32) -> Result<Ve
         }
     }
     Ok(dst)
+}
+
+/// Rotate complete 8x8 tiles in registers, then copy the trailing rows and columns.
+#[cfg(all(feature = "fast-transpose", target_arch = "wasm32"))]
+#[arcane]
+fn rotate_plane_wasm<const CLOCKWISE: bool>(
+    _token: Wasm128Token,
+    src: &[u16],
+    width: usize,
+    height: usize,
+    dst: &mut [u16],
+) {
+    use super::transform_simd::transpose_8x8_wasm;
+    use safe_unaligned_simd::wasm32::{v128_load, v128_store};
+
+    let tile_width = width / 8 * 8;
+    let tile_height = height / 8 * 8;
+    for y in (0..tile_height).step_by(8) {
+        for x in (0..tile_width).step_by(8) {
+            let rows = core::array::from_fn(|i| {
+                let row = if CLOCKWISE { y + 7 - i } else { y + i };
+                let start = row * width + x;
+                v128_load::<[u16; 8]>(src[start..start + 8].try_into().unwrap())
+            });
+            let columns = transpose_8x8_wasm(&rows);
+            let (dx, dy) = if CLOCKWISE {
+                (height - y - 8, x)
+            } else {
+                (y, width - x - 8)
+            };
+            for (i, column) in columns.into_iter().enumerate() {
+                let row = if CLOCKWISE { dy + i } else { dy + 7 - i };
+                let start = row * height + dx;
+                v128_store::<[u16; 8]>((&mut dst[start..start + 8]).try_into().unwrap(), column);
+            }
+        }
+    }
+    for y in 0..height {
+        let start_x = if y < tile_height { tile_width } else { 0 };
+        for x in start_x..width {
+            let (dx, dy) = if CLOCKWISE {
+                (height - 1 - y, x)
+            } else {
+                (y, width - 1 - x)
+            };
+            dst[dy * height + dx] = src[y * width + x];
+        }
+    }
 }
 
 /// Alpha is registered to the visible rectangle and has no coded padding.

@@ -15,7 +15,65 @@
 use archmage::prelude::*;
 
 #[cfg(target_arch = "aarch64")]
-use safe_unaligned_simd::aarch64::{vld1q_s16, vld1q_u16, vst1q_s16, vst1q_u16};
+use safe_unaligned_simd::aarch64::{
+    vld1_s16, vld1_u8, vld1_u16, vld1q_s16, vld1q_u16, vst1_u16, vst1q_s16, vst1q_u16,
+};
+
+/// Two packed row pairs become two packed column pairs.
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn transpose4_neon(lo: int16x8_t, hi: int16x8_t) -> (int16x8_t, int16x8_t) {
+    let a = vzip1q_s16(lo, hi);
+    let b = vzip2q_s16(lo, hi);
+    (vzip1q_s16(a, b), vzip2q_s16(a, b))
+}
+
+/// Four columns of a 4-point inverse DCT butterfly.
+#[cfg(target_arch = "aarch64")]
+#[attune(neon)]
+fn idct4_columns_neon(lo: int16x8_t, hi: int16x8_t) -> [int32x4_t; 4] {
+    let row0 = vget_low_s16(lo);
+    let row1 = vget_high_s16(lo);
+    let row2 = vget_low_s16(hi);
+    let row3 = vget_high_s16(hi);
+    let e0 = vshlq_n_s32::<6>(vaddl_s16(row0, row2));
+    let e1 = vshlq_n_s32::<6>(vsubl_s16(row0, row2));
+    let o0 = vmlal_n_s16(vmull_n_s16(row1, 83), row3, 36);
+    let o1 = vmlal_n_s16(vmull_n_s16(row1, 36), row3, -83);
+    [
+        vaddq_s32(e0, o0),
+        vaddq_s32(e1, o1),
+        vsubq_s32(e1, o1),
+        vsubq_s32(e0, o0),
+    ]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[attune(wrap)]
+pub(super) fn idct4_neon(
+    _token: NeonToken,
+    coeffs: &[i16; 16],
+    output: &mut [i16; 16],
+    bit_depth: u8,
+) {
+    let lo = vld1q_s16(coeffs[..8].try_into().unwrap());
+    let hi = vld1q_s16(coeffs[8..].try_into().unwrap());
+    let [a, b, c, d] = idct4_columns_neon(lo, hi).map(|sum| vrshrq_n_s32::<7>(sum));
+    let (lo, hi) = transpose4_neon(
+        vqmovn_high_s32(vqmovn_s32(a), b),
+        vqmovn_high_s32(vqmovn_s32(c), d),
+    );
+    let shift = vdupq_n_s32(i32::from(bit_depth) - 20);
+    let [a, b, c, d] = idct4_columns_neon(lo, hi).map(|sum| vrshlq_s32(sum, shift));
+    // Match the scalar DCT's i16 cast in the second pass.
+    let (lo, hi) = transpose4_neon(
+        vmovn_high_s32(vmovn_s32(a), b),
+        vmovn_high_s32(vmovn_s32(c), d),
+    );
+    let (lo_out, hi_out) = output.split_at_mut(8);
+    vst1q_s16(lo_out.try_into().unwrap(), lo);
+    vst1q_s16(hi_out.try_into().unwrap(), hi);
+}
 
 // =============================================================================
 // 4x4 IDST — native NEON (128-bit, maps perfectly)
@@ -229,38 +287,22 @@ fn transpose_8x8_neon(
     )
 }
 
-/// NEON equivalent of the x86 IDCT8 interleave+madd pattern.
-///
-/// The x86 version interleaves two rows into a __m256i and uses madd_epi16.
-/// For NEON we do: interleave the two rows (zip), then widening multiply + pairwise add.
-///
-/// Takes two i16x8 rows and two coefficients. Returns two int32x4_t (lo, hi halves).
+/// Multiply and accumulate in widened lanes, one transform per column.
 #[cfg(target_arch = "aarch64")]
 #[rite]
-fn interleave_madd_neon(
+fn widen_madd_neon(
     _token: NeonToken,
     ra: int16x8_t,
     rb: int16x8_t,
     ca: i16,
     cb: i16,
 ) -> (int32x4_t, int32x4_t) {
-    // Interleave: zip1/zip2 produce [a0,b0,a1,b1,...] and [a4,b4,a5,b5,...]
-    let interleaved_lo = vzip1q_s16(ra, rb);
-    let interleaved_hi = vzip2q_s16(ra, rb);
-
-    // Create coefficient vector: [ca, cb, ca, cb, ca, cb, ca, cb]
-    let coeff_lo = vreinterpretq_s16_s32(vdupq_n_s32((ca as i32 & 0xFFFF) | ((cb as i32) << 16)));
-
-    // Widening multiply + pairwise add for each half
-    let prod_lo_lo = vmull_s16(vget_low_s16(interleaved_lo), vget_low_s16(coeff_lo));
-    let prod_lo_hi = vmull_s16(vget_high_s16(interleaved_lo), vget_high_s16(coeff_lo));
-    let prod_hi_lo = vmull_s16(vget_low_s16(interleaved_hi), vget_low_s16(coeff_lo));
-    let prod_hi_hi = vmull_s16(vget_high_s16(interleaved_hi), vget_high_s16(coeff_lo));
-
-    let lo = vpaddq_s32(prod_lo_lo, prod_lo_hi);
-    let hi = vpaddq_s32(prod_hi_lo, prod_hi_hi);
-
-    (lo, hi)
+    let lo = vmull_n_s16(vget_low_s16(ra), ca);
+    let hi = vmull_high_n_s16(ra, ca);
+    (
+        vmlal_n_s16(lo, vget_low_s16(rb), cb),
+        vmlal_high_n_s16(hi, rb, cb),
+    )
 }
 
 /// 8-point 1D IDCT on 8 columns simultaneously using NEON.
@@ -294,31 +336,31 @@ fn idct8_1d_columns_neon(
     let neg_shift = vdupq_n_s32(-shift);
 
     // Odd part using interleave+madd pattern
-    let (o0_13l, o0_13h) = interleave_madd_neon(_token, r1, r3, 89, 75);
-    let (o0_57l, o0_57h) = interleave_madd_neon(_token, r5, r7, 50, 18);
+    let (o0_13l, o0_13h) = widen_madd_neon(_token, r1, r3, 89, 75);
+    let (o0_57l, o0_57h) = widen_madd_neon(_token, r5, r7, 50, 18);
     let o0l = vaddq_s32(o0_13l, o0_57l);
     let o0h = vaddq_s32(o0_13h, o0_57h);
 
-    let (o1_13l, o1_13h) = interleave_madd_neon(_token, r1, r3, 75, -18);
-    let (o1_57l, o1_57h) = interleave_madd_neon(_token, r5, r7, -89, -50);
+    let (o1_13l, o1_13h) = widen_madd_neon(_token, r1, r3, 75, -18);
+    let (o1_57l, o1_57h) = widen_madd_neon(_token, r5, r7, -89, -50);
     let o1l = vaddq_s32(o1_13l, o1_57l);
     let o1h = vaddq_s32(o1_13h, o1_57h);
 
-    let (o2_13l, o2_13h) = interleave_madd_neon(_token, r1, r3, 50, -89);
-    let (o2_57l, o2_57h) = interleave_madd_neon(_token, r5, r7, 18, 75);
+    let (o2_13l, o2_13h) = widen_madd_neon(_token, r1, r3, 50, -89);
+    let (o2_57l, o2_57h) = widen_madd_neon(_token, r5, r7, 18, 75);
     let o2l = vaddq_s32(o2_13l, o2_57l);
     let o2h = vaddq_s32(o2_13h, o2_57h);
 
-    let (o3_13l, o3_13h) = interleave_madd_neon(_token, r1, r3, 18, -50);
-    let (o3_57l, o3_57h) = interleave_madd_neon(_token, r5, r7, 75, -89);
+    let (o3_13l, o3_13h) = widen_madd_neon(_token, r1, r3, 18, -50);
+    let (o3_57l, o3_57h) = widen_madd_neon(_token, r5, r7, 75, -89);
     let o3l = vaddq_s32(o3_13l, o3_57l);
     let o3h = vaddq_s32(o3_13h, o3_57h);
 
     // Even part
-    let (ee0l, ee0h) = interleave_madd_neon(_token, r0, r4, 64, 64);
-    let (ee1l, ee1h) = interleave_madd_neon(_token, r0, r4, 64, -64);
-    let (eo0l, eo0h) = interleave_madd_neon(_token, r2, r6, 83, 36);
-    let (eo1l, eo1h) = interleave_madd_neon(_token, r2, r6, 36, -83);
+    let (ee0l, ee0h) = widen_madd_neon(_token, r0, r4, 64, 64);
+    let (ee1l, ee1h) = widen_madd_neon(_token, r0, r4, 64, -64);
+    let (eo0l, eo0h) = widen_madd_neon(_token, r2, r6, 83, 36);
+    let (eo1l, eo1h) = widen_madd_neon(_token, r2, r6, 36, -83);
 
     let e0l = vaddq_s32(ee0l, eo0l);
     let e0h = vaddq_s32(ee0h, eo0h);
@@ -458,6 +500,22 @@ pub(crate) fn add_residual_block_neon(
     let bias = vdupq_n_u16(0x8000);
     let max_v = vdupq_n_u16(max_val as u16);
 
+    if size == 4 {
+        let bias = vget_low_u16(bias);
+        let max_v = vget_low_u16(max_v);
+        for (py, res_row) in residual[..16].as_chunks::<4>().0.iter().enumerate() {
+            let start = (y0 + py) * stride + x0;
+            let row: &mut [u16; 4] = (&mut plane[start..start + 4]).try_into().unwrap();
+            let prediction = vreinterpret_s16_u16(veor_u16(vld1_u16(row), bias));
+            let sum = vqadd_s16(prediction, vld1_s16(res_row));
+            vst1_u16(
+                row,
+                vmin_u16(veor_u16(vreinterpret_u16_s16(sum), bias), max_v),
+            );
+        }
+        return;
+    }
+
     for py in 0..size {
         let row_start = (y0 + py) * stride + x0;
         let row = &mut plane[row_start..row_start + size];
@@ -489,50 +547,50 @@ pub(crate) fn add_residual_block_neon(
 // NEON dequantize: i16 x const -> i16 with shift and clamp
 // =============================================================================
 
-/// Dequantize i16 coefficients using NEON.
-/// Processes 8 coefficients per iteration (128-bit NEON).
+/// Inverse quantize a flat matrix, folding its power-of-two factor into the shift.
 #[cfg(target_arch = "aarch64")]
-#[arcane]
-pub(crate) fn dequantize_neon(
+#[attune(wrap)]
+pub(super) fn dequantize_flat_neon(
     _token: NeonToken,
     coeffs: &mut [i16],
-    combined_scale: i32,
+    level_scale: i16,
     shift: i32,
-    add: i32,
 ) {
-    let scale_v = vdupq_n_s32(combined_scale);
-    let add_v = vdupq_n_s32(add);
-    let neg_shift = vdupq_n_s32(-shift);
-
-    let chunks = coeffs.len() / 8;
-    for c in 0..chunks {
-        let offset = c * 8;
-        let src = vld1q_s16(coeffs[offset..offset + 8].try_into().unwrap());
-
-        // Widen low/high 4 i16 to i32
-        let lo_32 = vmovl_s16(vget_low_s16(src));
-        let hi_32 = vmovl_s16(vget_high_s16(src));
-
-        // Multiply by combined_scale
-        let prod_lo = vmulq_s32(lo_32, scale_v);
-        let prod_hi = vmulq_s32(hi_32, scale_v);
-
-        // Add rounding and shift right (negative shift = right shift in vshlq)
-        let shifted_lo = vshlq_s32(vaddq_s32(prod_lo, add_v), neg_shift);
-        let shifted_hi = vshlq_s32(vaddq_s32(prod_hi, add_v), neg_shift);
-
-        // Pack back to i16 with saturation
-        let result = vcombine_s16(vqmovn_s32(shifted_lo), vqmovn_s32(shifted_hi));
-
-        vst1q_s16(
-            (&mut coeffs[offset..offset + 8]).try_into().unwrap(),
-            result,
-        );
+    let shift = vdupq_n_s32(shift);
+    for block in coeffs.as_chunks_mut::<8>().0 {
+        let coefficients = vld1q_s16(block);
+        let lo = vmull_n_s16(vget_low_s16(coefficients), level_scale);
+        let hi = vmull_high_n_s16(coefficients, level_scale);
+        let lo = vqmovn_s32(vqrshlq_s32(lo, shift));
+        vst1q_s16(block, vqmovn_high_s32(lo, vqrshlq_s32(hi, shift)));
     }
+}
 
-    // Scalar remainder
-    for coef in coeffs.iter_mut().skip(chunks * 8) {
-        let value = (*coef as i32 * combined_scale + add) >> shift;
-        *coef = value.clamp(-32768, 32767) as i16;
+/// Scale the coefficients using their raster-order matrix factors.
+/// The caller passes matching whole transform blocks, with no partial vectors.
+#[cfg(target_arch = "aarch64")]
+#[attune(wrap)]
+pub(super) fn dequantize_scaled_neon(
+    _token: NeonToken,
+    coeffs: &mut [i16],
+    scaling: &[u8],
+    level_scale: u16,
+    shift: i32,
+) {
+    let shift = vdupq_n_s32(shift);
+    for (coeffs, scaling) in coeffs
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(scaling.as_chunks::<8>().0)
+    {
+        // 255 * 72 fits in i16. Widen the coefficient products before
+        // applying the rounded right shift or saturating left shift.
+        let factors = vreinterpretq_s16_u16(vmulq_n_u16(vmovl_u8(vld1_u8(scaling)), level_scale));
+        let values = vld1q_s16(coeffs);
+        let lo = vmull_s16(vget_low_s16(values), vget_low_s16(factors));
+        let hi = vmull_high_s16(values, factors);
+        let lo = vqmovn_s32(vqrshlq_s32(lo, shift));
+        vst1q_s16(coeffs, vqmovn_high_s32(lo, vqrshlq_s32(hi, shift)));
     }
 }

@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 206 lines (supported surface) | heic.features.txt 37 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 450 lines (708 hidden + 0 excluded-feature)
+# files: heic.txt 206 lines (supported surface) | heic.features.txt 37 added (features: av1,backend-d3d11va,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 454 lines (712 hidden + 0 excluded-feature)
 
 ## summary
 #

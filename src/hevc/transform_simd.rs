@@ -1760,7 +1760,7 @@ fn idct8_1d_4col_wasm(src: [v128; 8], shift: u32, add: v128) -> [v128; 8] {
 /// Uses the same 3-phase interleave approach as the SSE/NEON versions.
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn transpose_8x8_wasm(rows: &[v128; 8]) -> [v128; 8] {
+pub(crate) fn transpose_8x8_wasm(rows: &[v128; 8]) -> [v128; 8] {
     // Phase 1: interleave 16-bit pairs
     let t0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rows[0], rows[1]);
     let t1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rows[0], rows[1]);

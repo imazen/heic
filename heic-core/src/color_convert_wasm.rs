@@ -42,8 +42,6 @@ pub(crate) fn convert_420_to_rgb_wasm128(
     let y_scale_v = i32x4_splat(y_scale);
     let rnd_v = i32x4_splat(rnd);
     let bias128_v = i32x4_splat(128);
-    let zero_v = i32x4_splat(0);
-    let max255_v = i32x4_splat(255);
     let shr_u = shr as u32;
     let shift_u = shift;
 
@@ -92,106 +90,49 @@ pub(crate) fn convert_420_to_rgb_wasm128(
             let mut y_lo = u32x4_extend_low_u16x8(y_raw);
             let mut y_hi = u32x4_extend_high_u16x8(y_raw);
 
-            // Load 4 Cb/Cr u16s, zero-extend to i32x4. Duplicate each lane
-            // for 4:2:0 by selecting low/high halves via shuffle on i32x4.
-            let cb_v: v128 = u32x4_load_extend_u16x4::<[u16; 4]>(
+            // Load four samples per chroma plane. Share each chroma contribution
+            // across its two luma samples after the matrix multiply.
+            let mut cb = u32x4_load_extend_u16x4::<[u16; 4]>(
                 cb_plane[c_row + cx..c_row + cx + 4].try_into().unwrap(),
             );
-            let cr_v: v128 = u32x4_load_extend_u16x4::<[u16; 4]>(
+            let mut cr = u32x4_load_extend_u16x4::<[u16; 4]>(
                 cr_plane[c_row + cx..c_row + cx + 4].try_into().unwrap(),
             );
-            // cb_v = [a, b, c, d]; produce [a,a,b,b] and [c,c,d,d] as i32x4
-            let mut cb_lo = i32x4_shuffle::<0, 0, 1, 1>(cb_v, cb_v);
-            let mut cb_hi = i32x4_shuffle::<2, 2, 3, 3>(cb_v, cb_v);
-            let mut cr_lo = i32x4_shuffle::<0, 0, 1, 1>(cr_v, cr_v);
-            let mut cr_hi = i32x4_shuffle::<2, 2, 3, 3>(cr_v, cr_v);
-
-            // 10-bit -> 8-bit shift (logical right shift on positive values)
             if shift_u > 0 {
                 y_lo = u32x4_shr(y_lo, shift_u);
                 y_hi = u32x4_shr(y_hi, shift_u);
-                cb_lo = u32x4_shr(cb_lo, shift_u);
-                cb_hi = u32x4_shr(cb_hi, shift_u);
-                cr_lo = u32x4_shr(cr_lo, shift_u);
-                cr_hi = u32x4_shr(cr_hi, shift_u);
+                cb = u32x4_shr(cb, shift_u);
+                cr = u32x4_shr(cr, shift_u);
             }
 
-            // YCbCr → RGB (fixed-point, signed i32 from here on)
-            let yv_lo = i32x4_mul(i32x4_sub(y_lo, y_bias_v), y_scale_v);
-            let yv_hi = i32x4_mul(i32x4_sub(y_hi, y_bias_v), y_scale_v);
-            let cb_adj_lo = i32x4_sub(cb_lo, bias128_v);
-            let cb_adj_hi = i32x4_sub(cb_hi, bias128_v);
-            let cr_adj_lo = i32x4_sub(cr_lo, bias128_v);
-            let cr_adj_hi = i32x4_sub(cr_hi, bias128_v);
+            let y_lo = i32x4_add(i32x4_mul(i32x4_sub(y_lo, y_bias_v), y_scale_v), rnd_v);
+            let y_hi = i32x4_add(i32x4_mul(i32x4_sub(y_hi, y_bias_v), y_scale_v), rnd_v);
+            let cb = i32x4_sub(cb, bias128_v);
+            let cr = i32x4_sub(cr, bias128_v);
+            let chroma = [
+                i32x4_mul(cr_r_v, cr),
+                i32x4_add(i32x4_mul(cb_g_v, cb), i32x4_mul(cr_g_v, cr)),
+                i32x4_mul(cb_b_v, cb),
+            ];
+            let [r, g, b] = chroma.map(|channel| {
+                let lo = i32x4_shuffle::<0, 0, 1, 1>(channel, channel);
+                let hi = i32x4_shuffle::<2, 2, 3, 3>(channel, channel);
+                let lo = i32x4_shr(i32x4_add(y_lo, lo), shr_u);
+                let hi = i32x4_shr(i32x4_add(y_hi, hi), shr_u);
+                let channel = i16x8_narrow_i32x4(lo, hi);
+                u8x16_narrow_i16x8(channel, channel)
+            });
 
-            // R = (yv + cr_r * cr + rnd) >> shr
-            let r_lo = i32x4_shr(
-                i32x4_add(i32x4_add(yv_lo, i32x4_mul(cr_r_v, cr_adj_lo)), rnd_v),
-                shr_u,
-            );
-            let r_hi = i32x4_shr(
-                i32x4_add(i32x4_add(yv_hi, i32x4_mul(cr_r_v, cr_adj_hi)), rnd_v),
-                shr_u,
-            );
-
-            // G = (yv + cb_g * cb + cr_g * cr + rnd) >> shr
-            let g_lo = i32x4_shr(
-                i32x4_add(
-                    i32x4_add(
-                        i32x4_add(yv_lo, i32x4_mul(cb_g_v, cb_adj_lo)),
-                        i32x4_mul(cr_g_v, cr_adj_lo),
-                    ),
-                    rnd_v,
-                ),
-                shr_u,
-            );
-            let g_hi = i32x4_shr(
-                i32x4_add(
-                    i32x4_add(
-                        i32x4_add(yv_hi, i32x4_mul(cb_g_v, cb_adj_hi)),
-                        i32x4_mul(cr_g_v, cr_adj_hi),
-                    ),
-                    rnd_v,
-                ),
-                shr_u,
-            );
-
-            // B = (yv + cb_b * cb + rnd) >> shr
-            let b_lo = i32x4_shr(
-                i32x4_add(i32x4_add(yv_lo, i32x4_mul(cb_b_v, cb_adj_lo)), rnd_v),
-                shr_u,
-            );
-            let b_hi = i32x4_shr(
-                i32x4_add(i32x4_add(yv_hi, i32x4_mul(cb_b_v, cb_adj_hi)), rnd_v),
-                shr_u,
-            );
-
-            // Clamp [0, 255]
-            let r_lo = i32x4_min(i32x4_max(r_lo, zero_v), max255_v);
-            let r_hi = i32x4_min(i32x4_max(r_hi, zero_v), max255_v);
-            let g_lo = i32x4_min(i32x4_max(g_lo, zero_v), max255_v);
-            let g_hi = i32x4_min(i32x4_max(g_hi, zero_v), max255_v);
-            let b_lo = i32x4_min(i32x4_max(b_lo, zero_v), max255_v);
-            let b_hi = i32x4_min(i32x4_max(b_hi, zero_v), max255_v);
-
-            // Extract and interleave to RGB bytes. Wasm128 has no AVX-style
-            // shuffle that lays out R G B for free, so spill and write.
-            let mut r_arr = [0i32; 8];
-            let mut g_arr = [0i32; 8];
-            let mut b_arr = [0i32; 8];
-            v128_store::<[i32; 4]>((&mut r_arr[0..4]).try_into().unwrap(), r_lo);
-            v128_store::<[i32; 4]>((&mut r_arr[4..8]).try_into().unwrap(), r_hi);
-            v128_store::<[i32; 4]>((&mut g_arr[0..4]).try_into().unwrap(), g_lo);
-            v128_store::<[i32; 4]>((&mut g_arr[4..8]).try_into().unwrap(), g_hi);
-            v128_store::<[i32; 4]>((&mut b_arr[0..4]).try_into().unwrap(), b_lo);
-            v128_store::<[i32; 4]>((&mut b_arr[4..8]).try_into().unwrap(), b_hi);
-
-            for i in 0..8 {
-                rgb[out_idx] = r_arr[i] as u8;
-                rgb[out_idx + 1] = g_arr[i] as u8;
-                rgb[out_idx + 2] = b_arr[i] as u8;
-                out_idx += 3;
-            }
+            // Interleave eight triples and store the exact 24-byte output.
+            let rg = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r, g);
+            let first =
+                u8x16_shuffle::<0, 1, 16, 2, 3, 17, 4, 5, 18, 6, 7, 19, 8, 9, 20, 10>(rg, b);
+            let last =
+                u8x16_shuffle::<11, 21, 12, 13, 22, 14, 15, 23, 0, 0, 0, 0, 0, 0, 0, 0>(rg, b);
+            let out = &mut rgb[out_idx..out_idx + 24];
+            v128_store::<[u8; 16]>((&mut out[..16]).try_into().unwrap(), first);
+            out[16..].copy_from_slice(&u64x2_extract_lane::<0>(last).to_le_bytes());
+            out_idx += 24;
 
             x += 8;
         }

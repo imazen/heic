@@ -477,7 +477,7 @@ impl<'a> CabacDecoder<'a> {
             }
             return Ok(bins);
         }
-        while n != 0 {
+        while n >= 3 {
             let run = self.bypass_run(n);
             if run >= 3
                 && let Some(bits) = self.peek_bypass(run)
@@ -489,6 +489,9 @@ impl<'a> CabacDecoder<'a> {
                 bins = (bins << 1) | u32::from(self.decode_bypass_bin());
                 n -= 1;
             }
+        }
+        for _ in 0..n {
+            bins = (bins << 1) | u32::from(self.decode_bypass_bin());
         }
         Ok(bins)
     }

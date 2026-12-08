@@ -18,9 +18,12 @@ use super::transform_simd::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::transform_simd_neon::{
-    dequantize_neon, idct8_neon, idct16_neon, idct32_neon, idst4_neon,
+    dequantize_flat_neon, dequantize_scaled_neon, idct4_neon, idct8_neon, idct16_neon, idct32_neon,
+    idst4_neon,
 };
 use archmage::incant;
+#[cfg(target_arch = "aarch64")]
+use archmage::{NeonToken, SimdToken};
 
 /// Maximum number of coefficients (32x32 transform)
 pub const MAX_COEFF: usize = 32 * 32;
@@ -84,6 +87,15 @@ pub(crate) fn idst4_inner(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth:
 
 /// Inverse 4x4 DCT
 pub fn idct4(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth: u8) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = NeonToken::summon() {
+        idct4_neon(token, coeffs, output, bit_depth);
+        return;
+    }
+    idct4_scalar(coeffs, output, bit_depth);
+}
+
+fn idct4_scalar(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth: u8) {
     let shift1 = 7;
     let shift2 = 20 - bit_depth;
     let add1 = 1 << (shift1 - 1);
@@ -685,13 +697,24 @@ pub fn dequantize(coeffs: &mut [i16], params: DequantParams) {
     let qp = params.qp.min(180);
     let qp_per = qp / 6;
     let qp_rem = qp % 6;
+    // When m[x][y]=16 (flat), absorb the factor into shift: bdShift - 4.
+    let shift = params.bit_depth as i32 - 9 + params.log2_tr_size as i32;
+    #[cfg(target_arch = "aarch64")]
+    if coeffs.len().is_multiple_of(8)
+        && let Some(token) = NeonToken::summon()
+    {
+        dequantize_flat_neon(
+            token,
+            coeffs,
+            LEVEL_SCALE[qp_rem as usize] as i16,
+            qp_per - shift,
+        );
+        return;
+    }
     // i64 so `scale << qp_per` (qp_per up to 30, scale up to 72) cannot overflow
     // on the way to the threshold test below — previously `scale * (1 << qp_per)`
     // overflowed i32 for high qp_per.
     let combined_scale = (LEVEL_SCALE[qp_rem as usize] as i64) << qp_per;
-
-    // When m[x][y]=16 (flat), absorb the factor into shift: bdShift - 4
-    let shift = params.bit_depth as i32 - 9 + params.log2_tr_size as i32;
 
     // Fast path: when combined_scale fits the i32 kernel WITHOUT the
     // per-coefficient product `coef(±32767) * combined_scale` overflowing i32,
@@ -704,7 +727,7 @@ pub fn dequantize(coeffs: &mut [i16], params: DequantParams) {
         let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
         incant!(
             dequantize(coeffs, combined_scale, shift, add),
-            [v3, neon, wasm128, scalar]
+            [v3, wasm128, scalar]
         );
         return;
     }
@@ -743,6 +766,23 @@ pub fn dequantize_scaled(coeffs: &mut [i16], params: DequantParams, scaling_matr
     // Full bdShift = BitDepth + Log2(nTbS) - 5 (H.265 Eq 8-309)
     // Clamp to prevent shift overflow from crafted parameters.
     let bd_shift = (params.bit_depth as i32 + params.log2_tr_size as i32 - 5).min(30);
+    debug_assert_eq!(coeffs.len(), scaling_matrix.len());
+    #[cfg(target_arch = "aarch64")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(8)
+        && let Some(token) = NeonToken::summon()
+    {
+        // Fold 2^qp_per into the right shift. For a right shift, adding
+        // half the divisor still rounds ties toward positive infinity.
+        dequantize_scaled_neon(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as u16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
     let add = if bd_shift > 0 {
         1i64 << (bd_shift - 1)
     } else {
@@ -751,19 +791,17 @@ pub fn dequantize_scaled(coeffs: &mut [i16], params: DequantParams, scaling_matr
 
     // Use i64 for intermediate products: coef * m * level_scale * (1 << qp_per)
     // can exceed i32 range with large QP and scaling matrix values.
-    let qp_scale = 1i64 << qp_per;
+    let qp_scale = i64::from(level_scale) << qp_per;
 
     if bd_shift >= 0 {
-        for (i, coef) in coeffs.iter_mut().enumerate() {
-            let m = scaling_matrix.get(i).copied().unwrap_or(16) as i64;
-            let value = (*coef as i64 * m * level_scale as i64 * qp_scale + add) >> bd_shift;
+        for (coef, &factor) in coeffs.iter_mut().zip(scaling_matrix) {
+            let value = (i64::from(*coef) * i64::from(factor) * qp_scale + add) >> bd_shift;
             *coef = value.clamp(-32768, 32767) as i16;
         }
     } else {
         let neg_shift = -bd_shift;
-        for (i, coef) in coeffs.iter_mut().enumerate() {
-            let m = scaling_matrix.get(i).copied().unwrap_or(16) as i64;
-            let value = (*coef as i64 * m * level_scale as i64 * qp_scale) << neg_shift;
+        for (coef, &factor) in coeffs.iter_mut().zip(scaling_matrix) {
+            let value = (i64::from(*coef) * i64::from(factor) * qp_scale) << neg_shift;
             *coef = value.clamp(-32768, 32767) as i16;
         }
     }
@@ -814,6 +852,22 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn idct4_dispatch_matches_scalar() {
+        for depth in 8..=16 {
+            for seed in 0..32 {
+                let mut input: [i16; 16] = pseudo_coeffs(16, seed).try_into().unwrap();
+                input[seed as usize % 16] = i16::MIN;
+                input[(seed as usize + 5) % 16] = i16::MAX;
+                let mut expected = [0; 16];
+                idct4_scalar(&input, &mut expected, depth);
+                let mut output = [0; 16];
+                idct4(&input, &mut output, depth);
+                assert_eq!(output, expected, "depth {depth}, seed {seed}");
+            }
+        }
+    }
 
     /// Deterministic pseudo-random coefficients in a realistic transform range.
     fn pseudo_coeffs(n: usize, seed: u32) -> Vec<i16> {
@@ -959,20 +1013,18 @@ mod tests {
         );
     }
 
-    /// `dequantize` across the full QP × bit-depth × transform-size grid —
-    /// covers the AVX2 kernel, the i64 high-QP fallback, and the negative-shift
-    /// branch; output must stay clamped to i16 (no overflow panic).
+    /// Check flat dequantization against the full-width reference.
     #[test]
-    fn dequantize_full_grid_no_overflow() {
+    fn dequantize_flat_matches_reference() {
+        let level_scale = [40i64, 45, 51, 57, 64, 72];
         for bd in [8u8, 10, 12, 16] {
             for log2_tr in 2u8..=5 {
                 let n = 1usize << (2 * log2_tr);
-                for qp in (0i32..=180).step_by(7) {
-                    let mut coeffs = pseudo_coeffs(
-                        n,
-                        (qp as u32) ^ ((bd as u32) << 8) ^ ((log2_tr as u32) << 16),
-                    );
-                    coeffs[0] = i16::MAX;
+                let shift = bd + log2_tr - 5;
+                for qp in (0i32..=180).step_by(7).chain([180]) {
+                    let mut input = pseudo_coeffs(n, (qp as u32) ^ (u32::from(bd) << 8));
+                    input[..4].copy_from_slice(&[i16::MIN, i16::MAX, -1, 1]);
+                    let mut coeffs = input.clone();
                     dequantize(
                         &mut coeffs,
                         DequantParams {
@@ -981,30 +1033,51 @@ mod tests {
                             log2_tr_size: log2_tr,
                         },
                     );
-                    assert!(coeffs.iter().all(|&v| (i16::MIN..=i16::MAX).contains(&v)));
+                    let scale = level_scale[(qp % 6) as usize] << (qp / 6);
+                    for (&value, raw) in coeffs.iter().zip(input) {
+                        let scaled =
+                            ((16 * i64::from(raw) * scale) + (1i64 << (shift - 1))) >> shift;
+                        assert_eq!(
+                            value,
+                            scaled.clamp(-32768, 32767) as i16,
+                            "bd {bd}, log2 {log2_tr}, qp {qp}"
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// `dequantize_scaled` (custom scaling matrix path) across sizes.
+    /// Compare custom scaling against the HEVC equation before clipping.
     #[test]
-    fn dequantize_scaled_runs_all_sizes() {
-        let scaling = [16u8; 1024];
-        for bd in [8u8, 10, 12] {
-            for log2_tr in 2u8..=5 {
-                let n = 1usize << (2 * log2_tr);
-                let mut coeffs = pseudo_coeffs(n, 99);
-                dequantize_scaled(
-                    &mut coeffs,
-                    DequantParams {
-                        qp: 120,
-                        bit_depth: bd,
-                        log2_tr_size: log2_tr,
-                    },
-                    &scaling[..n],
-                );
-                assert!(coeffs.iter().all(|&v| (i16::MIN..=i16::MAX).contains(&v)));
+    fn dequantize_scaled_matches_reference() {
+        let scaling: [u8; 1024] = core::array::from_fn(|i| (i * 97 + 1) as u8);
+        let level_scale = [40i64, 45, 51, 57, 64, 72];
+        for depth in [8u8, 10, 12, 16] {
+            for log2_size in 2u8..=5 {
+                let n = 1usize << (2 * log2_size);
+                let mut input = pseudo_coeffs(n, 99);
+                input[..4].copy_from_slice(&[i16::MIN, i16::MAX, -1, 1]);
+                let shift = depth + log2_size - 5;
+                for qp in [0, 1, 27, 57, 120, 180] {
+                    let mut coeffs = input.clone();
+                    dequantize_scaled(
+                        &mut coeffs,
+                        DequantParams {
+                            qp,
+                            bit_depth: depth,
+                            log2_tr_size: log2_size,
+                        },
+                        &scaling[..n],
+                    );
+                    for (i, &value) in coeffs.iter().enumerate() {
+                        let product = i64::from(input[i])
+                            * i64::from(scaling[i])
+                            * level_scale[(qp % 6) as usize];
+                        let rounded = ((product << (qp / 6)) + (1i64 << (shift - 1))) >> shift;
+                        assert_eq!(value, rounded.clamp(-32768, 32767) as i16);
+                    }
+                }
             }
         }
     }
