@@ -142,6 +142,8 @@ pub struct CoeffBuffer {
     pub num_nonzero: u16,
     #[cfg(target_arch = "wasm32")]
     active_end: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) active_sub_block_columns: u32,
 }
 
 impl Default for CoeffBuffer {
@@ -152,6 +154,8 @@ impl Default for CoeffBuffer {
             num_nonzero: 0,
             #[cfg(target_arch = "wasm32")]
             active_end: 0,
+            #[cfg(target_arch = "wasm32")]
+            active_sub_block_columns: 0,
         }
     }
 }
@@ -166,6 +170,7 @@ impl CoeffBuffer {
         {
             self.coeffs[..self.active_end].fill(0);
             self.active_end = 0;
+            self.active_sub_block_columns = 0;
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.coeffs[..1 << (2 * log2_size)].fill(0);
@@ -340,7 +345,10 @@ pub fn decode_residual(
 
     // Track coded_sub_block_flag for prevCsbf calculation
     // Max sub-block grid is 8x8 for 32x32 TU
+    #[cfg(not(target_arch = "wasm32"))]
     let mut coded_sb_flags = [[false; 8]; 8];
+    #[cfg(target_arch = "wasm32")]
+    let mut coded_sb_flags = 0u64;
 
     // Track whether the previously-processed subblock had any greater1_flag == 1
     // This is used for ctx_set derivation per H.265 section 9.3.4.2.6
@@ -354,6 +362,7 @@ pub fn decode_residual(
         // Calculate neighbor flags BEFORE decoding coded_sub_block_flag
         // These are used for both coded_sub_block_flag and sig_coeff_flag contexts
         // Per H.265: bit 0 = right neighbor coded, bit 1 = below neighbor coded
+        #[cfg(not(target_arch = "wasm32"))]
         let csbf_neighbors = {
             let right_coded = if (sb_x as usize + 1) < sb_width {
                 coded_sb_flags[sb_y as usize][sb_x as usize + 1]
@@ -366,6 +375,15 @@ pub fn decode_residual(
                 false
             };
             (if right_coded { 1 } else { 0 }) | (if below_coded { 2 } else { 0 })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let block_bit = u32::from(sb_y) * 8 + u32::from(sb_x);
+        #[cfg(target_arch = "wasm32")]
+        let csbf_neighbors = {
+            let flags = coded_sb_flags >> block_bit;
+            let right = (flags >> 1) as u8 & u8::from(sb_x != 7);
+            let below = (flags >> 7) as u8 & 2;
+            right | below
         };
 
         // Check if sub-block is coded
@@ -382,7 +400,14 @@ pub fn decode_residual(
 
         // Track coded sub-block flag
         if sb_coded {
-            coded_sb_flags[sb_y as usize][sb_x as usize] = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                coded_sb_flags[sb_y as usize][sb_x as usize] = true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                coded_sb_flags |= 1 << block_bit;
+            }
         }
 
         if !sb_coded {
@@ -419,29 +444,47 @@ pub fn decode_residual(
 
         // Decode significant_coeff_flags for positions last_coeff down to 1
         // (DC at position 0 is handled separately for inference)
-        for n in (1..=last_coeff).rev() {
-            let ctx_idx = usize::from(sig_contexts[n as usize]);
-            let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
-            if rc_trace {
-                let (_range, _, _) = cabac.get_state_extended();
-                let (_byte_pos, _, _) = cabac.get_position();
-                let (x_in_sb, y_in_sb) = scan_pos[n as usize];
-                let _xc = sb_x * 4 + x_in_sb;
-                let _yc = sb_y * 4 + y_in_sb;
-                rc_eprintln!(
-                    "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
-                    n,
-                    _xc,
-                    _yc,
-                    ctx_idx,
-                    if sig { 1 } else { 0 },
-                    _range,
-                    _byte_pos
-                );
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let batched = if !rc_trace && last_coeff >= 3 {
+            let mut mask =
+                cabac.decode_context_mask(ctx, &sig_contexts[1..=usize::from(last_coeff)])?;
+            while mask != 0 {
+                let position = 16 - mask.leading_zeros();
+                sig_positions[num_coeffs] = position as u8;
+                num_coeffs += 1;
+                mask ^= 1 << (position - 1);
             }
-            // A zero flag leaves this slot free for the next position.
-            sig_positions[num_coeffs] = n;
-            num_coeffs += usize::from(sig);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let batched = false;
+        if !batched {
+            for n in (1..=last_coeff).rev() {
+                let ctx_idx = usize::from(sig_contexts[n as usize]);
+                let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
+                if rc_trace {
+                    let (_range, _, _) = cabac.get_state_extended();
+                    let (_byte_pos, _, _) = cabac.get_position();
+                    let (x_in_sb, y_in_sb) = scan_pos[n as usize];
+                    let _xc = sb_x * 4 + x_in_sb;
+                    let _yc = sb_y * 4 + y_in_sb;
+                    rc_eprintln!(
+                        "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
+                        n,
+                        _xc,
+                        _yc,
+                        ctx_idx,
+                        if sig { 1 } else { 0 },
+                        _range,
+                        _byte_pos
+                    );
+                }
+                // A zero flag leaves this slot free for the next position.
+                sig_positions[num_coeffs] = n;
+                num_coeffs += usize::from(sig);
+            }
         }
 
         // Handle DC coefficient (position 0)
@@ -658,6 +701,16 @@ pub fn decode_residual(
 
         // Update prev_subblock_had_gt1 for the next subblock (lower scan index)
         prev_subblock_had_gt1 = first_g1_idx.is_some();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if log2_size == 5 {
+        // Fold the eight sub-block rows into one column mask. The last
+        // occupied group bounds the input after inverse quantization, too.
+        let columns = coded_sb_flags | (coded_sb_flags >> 32);
+        let columns = columns | (columns >> 16);
+        let columns = (columns | (columns >> 8)) as u8;
+        buffer.active_sub_block_columns = u8::BITS - columns.leading_zeros();
     }
 
     if rc_trace {

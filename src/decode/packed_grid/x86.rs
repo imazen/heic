@@ -1,7 +1,5 @@
 //! Write rotated color-converted strips into a tile's disjoint output rows.
 
-use alloc::vec::Vec;
-
 #[cfg(target_os = "android")]
 pub(super) use archmage::X64V2Token as RotationToken;
 #[cfg(not(target_os = "android"))]
@@ -10,57 +8,13 @@ use archmage::attune;
 #[cfg(target_os = "windows")]
 use archmage::{X64V3Token, arcane};
 #[cfg(target_os = "android")]
-use rotate_strip_v2_t as rotate_strip;
+pub(super) use rotate_strip_v2_t as rotate_strip;
 #[cfg(not(target_os = "android"))]
-use rotate_strip_v3_t as rotate_strip;
-use whereat::at;
-use zenpixels::Orientation;
-
-use super::convert_420_to_rgba;
-use crate::{HeicError, Result};
-
-pub(super) fn convert_rotated_tile(
-    token: RotationToken,
-    tile: &crate::hevc::DecodedFrame,
-    orientation: Orientation,
-    color: (bool, u8),
-    rows: &mut [&mut [u8]],
-    scratch: &mut Vec<u8>,
-) -> Result<()> {
-    // Consume the packed strip while it is hot rather than staging the whole tile.
-    const STRIP_ROWS: usize = 32;
-    let stride = rows.len() * 4;
-    let height = rows[0].len() / 4;
-    let len = stride * height.min(STRIP_ROWS);
-    if scratch.len() < len {
-        scratch
-            .try_reserve_exact(len - scratch.len())
-            .map_err(|_| at!(HeicError::OutOfMemory))?;
-        scratch.resize(len, 0);
-    }
-    for y in (0..height).step_by(STRIP_ROWS) {
-        let count = (height - y).min(STRIP_ROWS);
-        let strip = &mut scratch[..stride * count];
-        convert_420_to_rgba(
-            tile,
-            tile.crop_top + y as u32,
-            stride / 4,
-            color,
-            false,
-            strip,
-        );
-        if orientation == Orientation::Rotate90 {
-            rotate_strip::<true>(token, strip, rows, height - y - count, count);
-        } else {
-            rotate_strip::<false>(token, strip, rows, y, count);
-        }
-    }
-    Ok(())
-}
+pub(super) use rotate_strip_v3_t as rotate_strip;
 
 #[cfg_attr(target_os = "android", attune(_v2_t, import_intrinsics))]
 #[cfg_attr(not(target_os = "android"), attune(_v3_t, import_intrinsics))]
-fn rotate_strip<const CLOCKWISE: bool>(
+pub(super) fn rotate_strip<const CLOCKWISE: bool>(
     _token: Token,
     src: &[u8],
     dst: &mut [&mut [u8]],

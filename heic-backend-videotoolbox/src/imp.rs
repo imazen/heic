@@ -9,9 +9,10 @@
 //! Pipeline (per `decode_hevc` call):
 //!
 //! 1. `CMVideoFormatDescriptionCreateFromHEVCParameterSets` from the
-//!    VPS / SPS / PPS NAL payloads in `HvccParams.nal_units`. Cached on
-//!    `Inner` across subsequent decodes with matching dimensions /
-//!    bit-depth so the second tile of a grid skips the rebuild.
+//!    VPS / SPS / PPS NAL payloads in `HvccParams.nal_units`. Decodes
+//!    with the same format reuse the session on `Inner`. On Apple Silicon
+//!    macOS, a small pool can also reuse drained still-image sessions across
+//!    requests.
 //! 2. `VTDecompressionSessionCreate` with a synchronous output callback
 //!    that captures the produced `CVPixelBuffer` into a thread-local
 //!    slot (we drive decode synchronously per the
@@ -35,8 +36,10 @@
     target_os = "visionos"
 ))]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::{Mutex, PoisonError};
 use std::vec;
 use std::vec::Vec;
 
@@ -116,6 +119,7 @@ struct Cached {
     format_desc: CFRetained<CMFormatDescription>,
     length_size: u8,
     parameter_sets: Vec<Vec<u8>>,
+    poolable: bool,
 }
 
 // SAFETY: see VideoToolboxBackend's unsafe impl Send — CF types here are
@@ -123,6 +127,96 @@ struct Cached {
 unsafe impl Send for Cached {}
 // SAFETY: same as Cached above — Inner holds only Send-safe components.
 unsafe impl Send for Inner {}
+
+const MAX_IDLE_SESSIONS: usize = 2;
+// Bound the size of decoded surfaces kept alive by each idle session.
+const MAX_IDLE_CODED_PIXELS: u64 = 1920 * 1088;
+static IDLE_SESSIONS: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
+
+impl Cached {
+    fn matches(&self, config: &HvccParams<'_>, pixel_format: u32) -> bool {
+        self.width == config.width
+            && self.height == config.height
+            && self.pixel_format == pixel_format
+            && self.length_size == config.length_size
+            && self
+                .parameter_sets
+                .iter()
+                .map(Vec::as_slice)
+                .eq(config.nal_units.iter().copied())
+    }
+}
+
+fn retain_idle(cached: Option<Cached>) {
+    let Some(cached) = cached.filter(|cached| cached.poolable) else {
+        return;
+    };
+    let evicted = {
+        let mut idle = IDLE_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = if idle.len() == MAX_IDLE_SESSIONS {
+            idle.pop_front()
+        } else {
+            None
+        };
+        idle.push_back(cached);
+        evicted
+    };
+    drop(evicted);
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        retain_idle(self.cached.take());
+    }
+}
+
+// Idle sessions must not depend on reference pictures, carry a new
+// parameter set, or contain an additional picture. The scan follows
+// the hvcC lengths without touching slice payloads beyond their headers.
+fn is_independent_still(mut data: &[u8], length_size: u8) -> bool {
+    if !(1..=4).contains(&length_size) {
+        return false;
+    }
+    let mut picture_kind = None;
+    for _ in 0..16 {
+        if data.is_empty() {
+            break;
+        }
+        let Some((prefix, rest)) = data.split_at_checked(length_size as usize) else {
+            return false;
+        };
+        let length = prefix
+            .iter()
+            .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+        let Some((nal, rest)) = rest.split_at_checked(length) else {
+            return false;
+        };
+        let [first, second, payload @ ..] = nal else {
+            return false;
+        };
+        if first & 0x81 != 0 || second >> 3 != 0 || second & 7 == 0 {
+            return false;
+        }
+        match (first >> 1) & 0x3f {
+            kind @ (19 | 20) => {
+                let Some(&header) = payload.first() else {
+                    return false;
+                };
+                let starts_picture = header & 0x80 != 0;
+                if picture_kind.map_or(!starts_picture, |previous| {
+                    starts_picture || previous != kind
+                }) {
+                    return false;
+                }
+                picture_kind = Some(kind);
+            }
+            35 | 38..=40 => {} // AUD, filler data, and prefix/suffix SEI.
+            _ => return false,
+        }
+        data = rest;
+    }
+    data.is_empty() && picture_kind.is_some()
+}
 
 impl Inner {
     pub(super) fn decode(
@@ -144,25 +238,82 @@ impl Inner {
             )));
         }
         let pixel_format = pixel_format(config);
-        if self.cached.as_ref().is_none_or(|cached| {
-            cached.width != config.width
-                || cached.height != config.height
-                || cached.pixel_format != pixel_format
-                || cached.length_size != config.length_size
-                || !cached
-                    .parameter_sets
+        let poolable = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && u64::from(config.coded_width) * u64::from(config.coded_height)
+                <= MAX_IDLE_CODED_PIXELS
+            && is_independent_still(image_data, config.length_size);
+        let mut reused = false;
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|cached| !cached.matches(config, pixel_format))
+        {
+            let previous = self.cached.take();
+            if poolable {
+                let mut idle = IDLE_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(index) = idle
                     .iter()
-                    .map(Vec::as_slice)
-                    .eq(config.nal_units.iter().copied())
-        }) {
-            self.cached = Some(build_cached(config, pixel_format)?);
+                    .position(|cached| cached.matches(config, pixel_format))
+                {
+                    self.cached = idle.remove(index);
+                    reused = true;
+                }
+            }
+            retain_idle(previous);
+            if self.cached.is_none() {
+                self.cached = Some(build_cached(config, pixel_format)?);
+            }
         }
-        let cached = self.cached.as_ref().expect("cached set above");
-        let result = decode_one_frame(cached, config, image_data);
+        let cached = self.cached.as_mut().expect("cached set above");
+        cached.poolable &= poolable;
+        let mut result = decode_one_frame(cached, config, image_data);
+        if reused && result.is_err() {
+            // Drop the failed session before asking VideoToolbox for a new one.
+            self.cached = None;
+            if stop.should_stop() {
+                return Err(BackendError::Cancelled);
+            }
+            let mut fresh = build_cached(config, pixel_format)?;
+            fresh.poolable = poolable;
+            result = decode_one_frame(&fresh, config, image_data);
+            self.cached = Some(fresh);
+        }
         if result.is_err() {
             self.cached = None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::is_independent_still;
+
+    #[test]
+    fn idle_session_requires_one_self_contained_idr() {
+        // Two-byte length prefixes, layer 0, temporal_id_plus1 = 1.
+        let prefix_sei = [0, 3, 39 << 1, 1, 0x80];
+        let first_slice = [0, 3, 19 << 1, 1, 0x80];
+        let next_slice = [0, 3, 19 << 1, 1, 0];
+        let inter_slice = [0, 3, 1 << 1, 1, 0x80];
+        let inline_sps = [0, 3, 33 << 1, 1, 0x80];
+        let valid = [prefix_sei, first_slice, next_slice].concat();
+        assert!(is_independent_still(&valid, 2));
+        assert!(!is_independent_still(&valid[..valid.len() - 1], 2));
+        assert!(!is_independent_still(&next_slice, 2));
+        assert!(!is_independent_still(&inter_slice, 2));
+        assert!(!is_independent_still(
+            &[inline_sps, first_slice].concat(),
+            2
+        ));
+        assert!(!is_independent_still(
+            &[first_slice, first_slice].concat(),
+            2
+        ));
+        assert!(!is_independent_still(
+            &[first_slice, inter_slice].concat(),
+            2
+        ));
     }
 }
 
@@ -189,6 +340,7 @@ fn build_cached(config: &HvccParams<'_>, pixel_format: u32) -> Result<Cached, Ba
         format_desc,
         length_size: config.length_size,
         parameter_sets: config.nal_units.iter().map(|nal| nal.to_vec()).collect(),
+        poolable: true,
     })
 }
 

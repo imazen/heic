@@ -5,8 +5,8 @@
 //! pairs → 8 i32. This perfectly matches the DCT butterfly's multiply-accumulate pattern.
 //!
 //! wasm32: IDST4 and IDCT8 use `v128` with four columns of i32 arithmetic per pass.
-//! IDCT16 uses the scalar butterfly. IDCT32 can reduce both passes when the input
-//! has empty columns.
+//! IDCT16 uses packed integer dot products. IDCT32 selects a butterfly from the
+//! occupied coefficient columns.
 
 // The `#[arcane]` macro generates multiple function variants for SIMD dispatch;
 // the allow attribute on individual functions does not propagate to generated code.
@@ -1295,6 +1295,131 @@ pub(crate) fn idst4_v3(
     _mm_storeu_si128::<[i16; 8]>((&mut output[8..16]).try_into().unwrap(), final_hi);
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn transpose4_v3(lo: __m128i, hi: __m128i) -> (__m128i, __m128i) {
+    let a = _mm_unpacklo_epi16(lo, hi);
+    let b = _mm_unpackhi_epi16(lo, hi);
+    (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn transform4_columns_v3<const DST: bool>(lo: __m128i, hi: __m128i) -> [__m128i; 4] {
+    let evens = _mm_unpacklo_epi16(lo, hi);
+    let odds = _mm_unpackhi_epi16(lo, hi);
+    if DST {
+        [
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(29, 84))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(74, 55))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(55, -29))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(74, -84))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(74, -74))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(0, 74))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(84, 55))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(-74, -29))),
+            ),
+        ]
+    } else {
+        let e0 = _mm_madd_epi16(evens, _mm_set1_epi32(pack(64, 64)));
+        let e1 = _mm_madd_epi16(evens, _mm_set1_epi32(pack(64, -64)));
+        let o0 = _mm_madd_epi16(odds, _mm_set1_epi32(pack(83, 36)));
+        let o1 = _mm_madd_epi16(odds, _mm_set1_epi32(pack(36, -83)));
+        [
+            _mm_add_epi32(e0, o0),
+            _mm_add_epi32(e1, o1),
+            _mm_sub_epi32(e1, o1),
+            _mm_sub_epi32(e0, o0),
+        ]
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn inverse4_packed_v3<const DST: bool>(lo: __m128i, hi: __m128i, depth: u8) -> (__m128i, __m128i) {
+    let rounding = _mm_set1_epi32(64);
+    let [a, b, c, d] = transform4_columns_v3::<DST>(lo, hi)
+        .map(|row| _mm_srai_epi32::<7>(_mm_add_epi32(row, rounding)));
+    let (lo, hi) = transpose4_v3(_mm_packs_epi32(a, b), _mm_packs_epi32(c, d));
+
+    let shift = 20 - i32::from(depth);
+    let rounding = _mm_set1_epi32(1 << (shift - 1));
+    let shift = _mm_cvtsi32_si128(shift);
+    let [a, b, c, d] = transform4_columns_v3::<DST>(lo, hi)
+        .map(|row| _mm_sra_epi32(_mm_add_epi32(row, rounding), shift));
+    if DST {
+        transpose4_v3(_mm_packs_epi32(a, b), _mm_packs_epi32(c, d))
+    } else {
+        // The IDCT narrows by truncation in the second pass.
+        let retain_low_words =
+            _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
+        let [a, b, c, d] = [a, b, c, d].map(|row| _mm_shuffle_epi8(row, retain_low_words));
+        transpose4_v3(_mm_unpacklo_epi64(a, b), _mm_unpacklo_epi64(c, d))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[arcane(import_intrinsics)]
+pub(crate) fn reconstruct4_v3(
+    _token: X64V3Token,
+    coeffs: &[i16; 16],
+    plane: &mut [u16],
+    stride: usize,
+    qp: i32,
+    bit_depth: u8,
+    dst: bool,
+) -> bool {
+    let scale = i64::from(super::transform::LEVEL_SCALE[(qp % 6) as usize]) << (qp / 6);
+    if scale > 65534 {
+        return false;
+    }
+    let half = scale as i32 / 2;
+    let scale = _mm256_set1_epi32(((scale as i32 - half) << 16) | half);
+    let shift = i32::from(bit_depth) - 7;
+    let rounding = _mm256_set1_epi32(1 << (shift - 1));
+    let shift = _mm_cvtsi32_si128(shift);
+    let raw = _mm256_loadu_si256(coeffs);
+    // Unpack duplicates each coefficient, so the two half-scales add to the
+    // original scale. Packing the products restores the coefficient order.
+    let a = _mm256_madd_epi16(_mm256_unpacklo_epi16(raw, raw), scale);
+    let b = _mm256_madd_epi16(_mm256_unpackhi_epi16(raw, raw), scale);
+    let a = _mm256_sra_epi32(_mm256_add_epi32(a, rounding), shift);
+    let b = _mm256_sra_epi32(_mm256_add_epi32(b, rounding), shift);
+    let coeffs = _mm256_packs_epi32(a, b);
+    let lo = _mm256_castsi256_si128(coeffs);
+    let hi = _mm256_extracti128_si256::<1>(coeffs);
+    let (first, second) = if dst {
+        inverse4_packed_v3::<true>(lo, hi, bit_depth)
+    } else {
+        inverse4_packed_v3::<false>(lo, hi, bit_depth)
+    };
+
+    let bias = _mm_set1_epi16(i16::MIN);
+    let maximum = _mm_set1_epi16(((1i32 << bit_depth) - 1) as i16);
+    for (py, samples) in [(0, first), (2, second)] {
+        let first = py * stride;
+        let second = first + stride;
+        let lo = _mm_loadu_si64(plane[first..].first_chunk::<4>().unwrap());
+        let hi = _mm_loadu_si64(plane[second..].first_chunk::<4>().unwrap());
+        let prediction = _mm_unpacklo_epi64(lo, hi);
+        let sum = _mm_adds_epi16(_mm_xor_si128(prediction, bias), samples);
+        let output = _mm_min_epu16(_mm_xor_si128(sum, bias), maximum);
+        _mm_storeu_si64(plane[first..].first_chunk_mut::<4>().unwrap(), output);
+        _mm_storeu_si64(
+            plane[second..].first_chunk_mut::<4>().unwrap(),
+            _mm_srli_si128::<8>(output),
+        );
+    }
+    true
+}
+
 /// Scalar fallback for IDST 4x4
 pub(crate) fn idst4_scalar(
     _token: ScalarToken,
@@ -1851,38 +1976,44 @@ pub(crate) fn idct8_wasm128(
 }
 
 // --- WASM128 IDCT 16x16 and 32x32 ---
-// The compiler vectorizes the scalar butterflies for SIMD128. Detect empty
-// columns with SIMD before choosing a full or narrow 32-point pass.
+// Select the 32-point butterfly from the occupied coefficient columns.
 
-/// WASM128 16x16 IDCT — delegates to scalar inner implementation.
+/// WASM128 16x16 IDCT with packed odd coefficients.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn idct16_wasm128(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     coeffs: &[i16; 256],
     output: &mut [i16; 256],
     bit_depth: u8,
 ) {
-    super::transform::idct16_inner(coeffs, output, bit_depth);
+    super::transform::wasm_dot::idct16(token, coeffs, output, bit_depth);
 }
 
-/// Omit trailing empty columns from both passes of a sparse transform.
+/// Dispatch a 32-point inverse DCT using the occupied coefficient columns.
 #[cfg(target_arch = "wasm32")]
 #[arcane]
 pub(crate) fn idct32_wasm128(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     coeffs: &[i16; 1024],
     output: &mut [i16; 1024],
     bit_depth: u8,
 ) {
-    let mut rows = coeffs.as_chunks::<32>().0.iter();
-    let upper_half_empty = rows.clone().all(|row| {
-        let lo = v128_load::<[i16; 8]>(row[16..24].try_into().unwrap());
-        let hi = v128_load::<[i16; 8]>(row[24..32].try_into().unwrap());
-        !v128_any_true(v128_or(lo, hi))
-    });
-    if !upper_half_empty {
-        super::transform::idct32_inner(coeffs, output, bit_depth);
-    } else if rows.all(|row| !v128_any_true(v128_load::<[i16; 8]>(row[8..16].try_into().unwrap())))
+    let rows = coeffs.as_chunks::<32>().0;
+    let mut middle_columns = i16x8_splat(0);
+    for row in rows {
+        let high = v128_load::<[i16; 8]>(row[24..32].try_into().unwrap());
+        if v128_any_true(high) {
+            super::transform::idct32_inner(coeffs, output, bit_depth);
+            return;
+        }
+        let center = v128_load::<[i16; 8]>(row[16..24].try_into().unwrap());
+        middle_columns = v128_or(middle_columns, center);
+    }
+    if v128_any_true(middle_columns) {
+        super::transform::wasm_dot::idct32_24_columns(token, coeffs, output, bit_depth);
+    } else if rows
+        .iter()
+        .all(|row| !v128_any_true(v128_load::<[i16; 8]>(row[8..16].try_into().unwrap())))
     {
         super::transform::idct32_narrow_columns::<8>(coeffs, output, bit_depth);
     } else {

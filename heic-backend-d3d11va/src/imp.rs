@@ -25,18 +25,74 @@
 
 #![cfg(target_os = "windows")]
 
+use std::sync::{Mutex, PoisonError};
 use std::vec::Vec;
 
 use heic_core::{BackendError, DecodedFrame, HvccParams};
 
-use crate::decoder::DecoderSession;
+use crate::decoder::{DecoderSession, create_d3d11_device};
+use crate::dxva_read::Readback;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
+// Retain at most one device between requests. Decoder state and textures
+// belong to the request and are destroyed before the device is returned.
+struct IdleDevice(ID3D11Device);
+
+// SAFETY: Devices are created without D3D11_CREATE_DEVICE_SINGLETHREADED.
+// Only an idle device with no live session is put in the pool. Taking the
+// slot gives one decoder exclusive access to its immediate context.
+unsafe impl Send for IdleDevice {}
+
+static IDLE_DEVICE: Mutex<Option<IdleDevice>> = Mutex::new(None);
+
+fn device_is_usable(device: &ID3D11Device) -> bool {
+    // SAFETY: This is a read-only device status query on a live interface.
+    unsafe { device.GetDeviceRemovedReason() }.is_ok()
+}
+
+fn take_device() -> Result<ID3D11Device, BackendError> {
+    let idle = IDLE_DEVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(IdleDevice(device)) = idle
+        && device_is_usable(&device)
+    {
+        if std::env::var_os("HEIC_D3D11VA_DEBUG").is_some() {
+            eprintln!("D3D11VA device reused from idle slot");
+        }
+        return Ok(device);
+    }
+    if std::env::var_os("HEIC_D3D11VA_DEBUG").is_some() {
+        eprintln!("D3D11VA creating hardware device");
+    }
+    create_d3d11_device()
+}
 
 #[derive(Default)]
 pub(super) struct Inner {
     /// Cached decoder session — rebuilt when dimensions or bit depth
     /// change between calls.
-    cached: Option<(DecoderSession, crate::dxva_read::Readback)>,
+    cached: Option<(DecoderSession, Readback)>,
     status_feedback: u32,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let Some((session, readback)) = self.cached.take() else {
+            return;
+        };
+        let device = session.device.clone();
+        drop(readback);
+        drop(session);
+
+        if device_is_usable(&device) {
+            let mut idle = IDLE_DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+            if idle.is_none() {
+                *idle = Some(IdleDevice(device));
+            }
+        }
+    }
 }
 
 impl Inner {
@@ -50,13 +106,12 @@ impl Inner {
             return Err(BackendError::Cancelled);
         }
         let sps = required_sps(config)?;
-        self.prepare_session(sps, config.bit_depth_luma)?;
-        let (session, readback) = self.cached.as_ref().expect("cached set above");
+        let (session, readback) = self.take_session(sps, config.bit_depth_luma)?;
         let (nal_count, nal_type_first) =
-            submit_tile(session, config, sps, image_data, &mut self.status_feedback)?;
+            submit_tile(&session, config, sps, image_data, &mut self.status_feedback)?;
 
         let planes = session.read_with(
-            readback,
+            &readback,
             config.width,
             config.height,
             config.crop_left,
@@ -132,14 +187,15 @@ impl Inner {
             );
         }
 
+        self.cached = Some((session, readback));
         Ok(decoded_frame(config, planes))
     }
 
-    fn prepare_session(
+    fn take_session(
         &mut self,
         sps: &heic_core::sps::ParsedSps,
         bit_depth: u8,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(DecoderSession, Readback), BackendError> {
         // Use the SPS-declared coded dimensions directly. Picking
         // anything else (e.g. the ispe-derived visible size) makes
         // the texture and PicWidthInMinCbsY disagree, and the driver
@@ -149,17 +205,23 @@ impl Inner {
         let coded_w = sps.pic_width_in_luma_samples;
         let coded_h = sps.pic_height_in_luma_samples;
 
-        // Rebuild on dimension / bit-depth mismatch (or first call).
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(session, _)| !session.matches(coded_w, coded_h, bit_depth))
-        {
-            let session = DecoderSession::new(coded_w, coded_h, bit_depth)?;
-            let readback = session.create_readback()?;
-            self.cached = Some((session, readback));
-        }
-        Ok(())
+        // Keep successful sessions available. On a failed decode the caller
+        // drops the current session instead of returning a busy device.
+        let device = match self.cached.take() {
+            Some((session, readback)) if session.matches(coded_w, coded_h, bit_depth) => {
+                return Ok((session, readback));
+            }
+            Some((session, readback)) if device_is_usable(&session.device) => {
+                let device = session.device.clone();
+                drop(readback);
+                drop(session);
+                device
+            }
+            _ => take_device()?,
+        };
+        let session = DecoderSession::with_device(device, coded_w, coded_h, bit_depth)?;
+        let readback = session.create_readback()?;
+        Ok((session, readback))
     }
 
     pub(super) fn decode_tile_stream<'data>(
@@ -183,10 +245,9 @@ impl Inner {
             return Ok(());
         }
         let sps = required_sps(config)?;
-        self.prepare_session(sps, config.bit_depth_luma)?;
-        let (session, first) = self.cached.as_ref().expect("configured session");
+        let (session, first) = self.take_session(sps, config.bit_depth_luma)?;
         let second = session.create_readback()?;
-        let staging = [first, &second];
+        let staging = [&first, &second];
         let mut take_frame = |source: &crate::dxva_read::Readback| {
             if stop.should_stop() {
                 return Err(BackendError::Cancelled);
@@ -205,7 +266,7 @@ impl Inner {
             if stop.should_stop() {
                 return Err(BackendError::Cancelled);
             }
-            submit_tile(session, config, sps, data, &mut self.status_feedback)?;
+            submit_tile(&session, config, sps, data, &mut self.status_feedback)?;
             let slot = index % staging.len();
             // Queue the new copy before mapping the preceding tile's staging resource.
             // All calls run in order on the same immediate context.
@@ -217,6 +278,7 @@ impl Inner {
         if let Some(previous) = pending {
             take_frame(staging[previous])?;
         }
+        self.cached = Some((session, first));
         Ok(())
     }
 }

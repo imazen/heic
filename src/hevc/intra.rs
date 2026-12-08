@@ -620,24 +620,57 @@ fn predict_angular(
             }
         }
 
-        // For left references the projected offset and fraction are constant down each column.
-        let mut projections = [(0usize, 0i32); MAX_INTRA_PRED_BLOCK_SIZE];
-        for (x, (base, fraction)) in projections[..n_u].iter_mut().enumerate() {
-            (*base, *fraction) = angular_reference_position(x, intra_pred_angle);
-        }
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        let vectorized = if n_u >= 8
+            && mode != 10
+            && block_fits
+            && stride >= n_u
+            && let Some(token) = NeonToken::summon()
+        {
+            let start = y as usize * stride + x as usize;
+            predict_angular_left_neon(
+                token,
+                &mut plane[start..last_row_end],
+                stride,
+                n_u,
+                intra_pred_angle,
+                max_val,
+                &ref_arr,
+            );
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+        let vectorized = false;
+        if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) && mode == 10 {
+            for py in 0..n_u {
+                let start = (y as usize + py) * stride + x as usize;
+                let row = plane.get_mut(start..).unwrap_or_default();
+                let count = n_u.min(row.len());
+                let sample = border[center - 1 - py].clamp(0, max_val) as u16;
+                row[..count].fill(sample);
+            }
+        } else if !vectorized {
+            // For left references the projected offset and fraction are constant down each column.
+            let mut projections = [(0usize, 0i32); MAX_INTRA_PRED_BLOCK_SIZE];
+            for (x, (base, fraction)) in projections[..n_u].iter_mut().enumerate() {
+                (*base, *fraction) = angular_reference_position(x, intra_pred_angle);
+            }
 
-        for py in 0..n_u {
-            let start = (y as usize + py) * stride + x as usize;
-            let row = plane.get_mut(start..).unwrap_or_default();
-            let count = n_u.min(row.len());
-            for (out, &(base, fraction)) in row[..count].iter_mut().zip(&projections[..n_u]) {
-                let idx = base + py;
-                let pred = if fraction == 0 {
-                    ref_arr[idx]
-                } else {
-                    ((32 - fraction) * ref_arr[idx] + fraction * ref_arr[idx + 1] + 16) >> 5
-                };
-                *out = pred.clamp(0, max_val) as u16;
+            for py in 0..n_u {
+                let start = (y as usize + py) * stride + x as usize;
+                let row = plane.get_mut(start..).unwrap_or_default();
+                let count = n_u.min(row.len());
+                for (out, &(base, fraction)) in row[..count].iter_mut().zip(&projections[..n_u]) {
+                    let idx = base + py;
+                    let pred = if fraction == 0 {
+                        ref_arr[idx]
+                    } else {
+                        interpolate_angular_sample(ref_arr[idx], ref_arr[idx + 1], fraction)
+                    };
+                    *out = pred.clamp(0, max_val) as u16;
+                }
             }
         }
 
@@ -668,6 +701,16 @@ fn angular_reference_position(row: usize, angle: i32) -> (usize, i32) {
 }
 
 #[inline]
+fn interpolate_angular_sample(a: i32, b: i32, fraction: i32) -> i32 {
+    if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+        // Separate the integer base from the fractional contribution.
+        a + ((fraction * (b - a) + 16) >> 5)
+    } else {
+        ((32 - fraction) * a + fraction * b + 16) >> 5
+    }
+}
+
+#[inline]
 fn interpolate_angular_top(row: &mut [u16], refs: &[i32], fraction: i32, max_val: i32) {
     if fraction == 0 {
         for (out, &a) in row.iter_mut().zip(refs) {
@@ -675,7 +718,7 @@ fn interpolate_angular_top(row: &mut [u16], refs: &[i32], fraction: i32, max_val
         }
     } else {
         for ((out, &a), &b) in row.iter_mut().zip(refs).zip(&refs[1..]) {
-            let pred = ((32 - fraction) * a + fraction * b + 16) >> 5;
+            let pred = interpolate_angular_sample(a, b, fraction);
             *out = pred.clamp(0, max_val) as u16;
         }
     }
@@ -752,17 +795,85 @@ fn predict_angular_top_neon(
     let round = vdupq_n_s32(16);
     for (y, row) in block.chunks_mut(stride).take(size).enumerate() {
         let (base, fraction) = angular_reference_position(y, angle);
-        let w0 = 32 - fraction;
         for (x, out) in row[..size].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let idx = base + x * 4;
             let a = vld1q_s32(refs[idx..idx + 4].try_into().unwrap());
             let pred = if fraction != 0 {
                 let b = vld1q_s32(refs[idx + 1..idx + 5].try_into().unwrap());
-                vshrq_n_s32::<5>(vmlaq_n_s32(vmlaq_n_s32(round, a, w0), b, fraction))
+                if cfg!(target_vendor = "apple") {
+                    vaddq_s32(
+                        a,
+                        vshrq_n_s32::<5>(vmlaq_n_s32(round, vsubq_s32(b, a), fraction)),
+                    )
+                } else {
+                    let weighted = vmlaq_n_s32(round, a, 32 - fraction);
+                    vshrq_n_s32::<5>(vmlaq_n_s32(weighted, b, fraction))
+                }
             } else {
                 a
             };
             vst1_u16(out, vqmovun_s32(vminq_s32(pred, max)));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+#[arcane]
+fn predict_angular_left_neon(
+    token: NeonToken,
+    block: &mut [u16],
+    stride: usize,
+    size: usize,
+    angle: i32,
+    max_val: i32,
+    refs: &[i32],
+) {
+    use safe_unaligned_simd::aarch64::{vld1q_s32, vst1q_u16};
+    let max = vdupq_n_s32(max_val);
+    let round = vdupq_n_s32(16);
+    // Vectorize along the columns, where the references are consecutive,
+    // then transpose each block back to the destination's row order.
+    for tile_x in (0..size).step_by(8) {
+        let projections: [(usize, i32); 8] =
+            core::array::from_fn(|x| angular_reference_position(tile_x + x, angle));
+        for tile_y in (0..size).step_by(8) {
+            let mut columns = [vdupq_n_s16(0); 8];
+            for (column, (base, fraction)) in columns.iter_mut().zip(projections) {
+                let start = base + tile_y;
+                let a0 = vld1q_s32(refs[start..start + 4].try_into().unwrap());
+                let a1 = vld1q_s32(refs[start + 4..start + 8].try_into().unwrap());
+                let (p0, p1) = if fraction == 0 {
+                    (a0, a1)
+                } else {
+                    let b0 = vld1q_s32(refs[start + 1..start + 5].try_into().unwrap());
+                    let b1 = vld1q_s32(refs[start + 5..start + 9].try_into().unwrap());
+                    (
+                        vaddq_s32(
+                            a0,
+                            vshrq_n_s32::<5>(vmlaq_n_s32(round, vsubq_s32(b0, a0), fraction)),
+                        ),
+                        vaddq_s32(
+                            a1,
+                            vshrq_n_s32::<5>(vmlaq_n_s32(round, vsubq_s32(b1, a1), fraction)),
+                        ),
+                    )
+                };
+                *column = vreinterpretq_s16_u16(vcombine_u16(
+                    vqmovun_s32(vminq_s32(p0, max)),
+                    vqmovun_s32(vminq_s32(p1, max)),
+                ));
+            }
+            let [c0, c1, c2, c3, c4, c5, c6, c7] = columns;
+            let (r0, r1, r2, r3, r4, r5, r6, r7) = super::transform_simd_neon::transpose_8x8_neon(
+                token, c0, c1, c2, c3, c4, c5, c6, c7,
+            );
+            for (y, row) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
+                let offset = (tile_y + y) * stride + tile_x;
+                vst1q_u16(
+                    (&mut block[offset..offset + 8]).try_into().unwrap(),
+                    vreinterpretq_u16_s16(row),
+                );
+            }
         }
     }
 }
@@ -835,6 +946,49 @@ mod tests {
                     incant!(
                         predict_angular_top(&mut actual, stride, size, angle, max_val, &refs),
                         [v3, neon, scalar]
+                    );
+                    assert_eq!(actual, expected, "depth={depth} size={size} angle={angle}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    #[test]
+    fn left_angular_neon_matches_scalar_with_padded_rows() {
+        let token = NeonToken::summon().unwrap();
+        let refs: [i32; ANGULAR_REF_CENTER * 2 + 1] =
+            core::array::from_fn(|i| ((i * 49157) & 0xffff) as i32);
+
+        for depth in [8, 10, 12, 16] {
+            let max_val = (1i32 << depth) - 1;
+            for size in [8, 16, 32] {
+                let stride = size + 5;
+                for &angle in &INTRA_PRED_ANGLE[2..18] {
+                    let angle = i32::from(angle);
+                    let mut expected = [u16::MAX; 37 * 32];
+                    let mut actual = expected;
+                    for y in 0..size {
+                        for x in 0..size {
+                            let (base, fraction) = angular_reference_position(x, angle);
+                            let a = refs[base + y];
+                            let predicted = if fraction == 0 {
+                                a
+                            } else {
+                                let b = refs[base + y + 1];
+                                ((32 - fraction) * a + fraction * b + 16) >> 5
+                            };
+                            expected[y * stride + x] = predicted.clamp(0, max_val) as u16;
+                        }
+                    }
+                    predict_angular_left_neon(
+                        token,
+                        &mut actual,
+                        stride,
+                        size,
+                        angle,
+                        max_val,
+                        &refs,
                     );
                     assert_eq!(actual, expected, "depth={depth} size={size} angle={angle}");
                 }

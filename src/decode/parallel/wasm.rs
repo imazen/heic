@@ -5,6 +5,18 @@ use safe_unaligned_simd::wasm32::{u32x4_load_extend_u16x4, v128_load, v128_store
 
 use crate::hevc::{DecodedFrame, color_convert::get_coefficients};
 
+pub(super) fn paired_token(frame: &DecodedFrame, top: u32, width: usize) -> Option<Wasm128Token> {
+    if width != 0
+        && width.is_multiple_of(8)
+        && top.is_multiple_of(2)
+        && frame.crop_left.is_multiple_of(2)
+    {
+        Wasm128Token::summon()
+    } else {
+        None
+    }
+}
+
 #[arcane]
 pub(super) fn convert_pairs<const SHIFT: bool>(
     _token: Wasm128Token,
@@ -99,7 +111,8 @@ pub(super) fn convert_pairs<const SHIFT: bool>(
 #[cfg(test)]
 #[test]
 fn paired_rgba_matches_frame_conversion_at_each_depth() {
-    use super::paired_conversion_frame;
+    use super::{paired_conversion_frame, to_pixels_parallel};
+    use crate::PixelLayout;
 
     let Some(token) = Wasm128Token::summon() else {
         return;
@@ -118,6 +131,8 @@ fn paired_rgba_matches_frame_conversion_at_each_depth() {
                 convert_pairs::<true>(token, &frame, frame.crop_top, 16, color, &mut actual);
             }
             assert_eq!(actual, expected, "{depth}-bit, {color:?}");
+            let packed = to_pixels_parallel(&frame, PixelLayout::Rgba8, Some(1)).unwrap();
+            assert_eq!(packed, expected, "sub-megapixel {depth}-bit, {color:?}");
         }
     }
 }

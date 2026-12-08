@@ -1410,10 +1410,12 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Limit the number of threads used for parallel tile decoding.
+    /// Limit the number of threads used to decode a picture.
     ///
     /// With the `parallel` feature, tile decoding and RGB conversion use
-    /// up to this many threads. A limit of 1 forces sequential decoding.
+    /// up to this many threads. The Rust backend on native and threaded WASI
+    /// targets can also reconstruct wavefront rows of a single image within
+    /// this limit. A limit of 1 forces sequential decoding.
     /// By default, parallel requests use a shared pool. They respect an
     /// enclosing Rayon pool and the `RAYON_NUM_THREADS` environment setting.
     ///
@@ -1675,7 +1677,14 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode_yuv(self) -> Result<hevc::DecodedFrame> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode YCbCr"]);
-        let result = progress.run(|pulse| self.decode_yuv_observed(pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || self.decode_yuv_observed(pulse))
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_yuv_observed(pulse)
+        });
         progress.complete(result)
     }
 

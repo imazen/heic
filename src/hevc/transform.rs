@@ -21,14 +21,22 @@ use super::transform_simd_neon::{
     dequantize_flat_neon, dequantize_scaled_neon, idct4_neon, idct8_neon, idct16_neon, idct32_neon,
     idst4_neon,
 };
+#[cfg(target_arch = "wasm32")]
+use archmage::Wasm128Token;
 use archmage::incant;
 #[cfg(target_arch = "aarch64")]
 use archmage::{NeonToken, SimdToken};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
 pub(super) mod odd;
 #[cfg(target_arch = "x86_64")]
 mod v2;
+#[cfg(target_arch = "wasm32")]
+pub(super) mod wasm_dot;
 #[cfg(target_arch = "x86_64")]
 use v2::{idct8_v2, idct16_v2, idct32_v2};
 
@@ -653,6 +661,23 @@ pub fn idct32(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_depth: u8) {
     )
 }
 
+/// Use the coefficient parser's column bound for a Wasm inverse transform.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn idct32_with_column_bound(
+    token: Wasm128Token,
+    coeffs: &[i16; 1024],
+    output: &mut [i16; 1024],
+    bit_depth: u8,
+    sub_block_columns: u32,
+) {
+    match sub_block_columns {
+        0..=2 => idct32_narrow_columns::<8>(coeffs, output, bit_depth),
+        3..=4 => idct32_narrow_columns::<16>(coeffs, output, bit_depth),
+        5..=6 => wasm_dot::idct32_24_columns(token, coeffs, output, bit_depth),
+        _ => idct32_inner(coeffs, output, bit_depth),
+    }
+}
+
 /// Scalar 32x32 IDCT using partial butterfly (called by SIMD scalar fallback)
 // Keep the fallback's scratch stack out of the x86 SIMD dispatch.
 #[cfg_attr(target_arch = "x86_64", inline(never))]
@@ -722,11 +747,11 @@ pub struct DequantParams {
     pub log2_tr_size: u8,
 }
 
+// Scaling factors from H.265 Table 8-8.
+pub(super) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+
 /// Dequantize coefficients (flat scaling — when scaling lists disabled)
 pub fn dequantize(coeffs: &mut [i16], params: DequantParams) {
-    // Scaling factors from H.265 Table 8-8
-    static LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
-
     // QP validated at SPS parse (bit_depth max 16 → max QP ~99 → qp_per max 16).
     // Defense-in-depth: clamp to 180 (qp_per=30) to prevent shift overflow even
     // if QP derivation produces an out-of-range value.
@@ -889,6 +914,37 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn idct32_column_bound_matches_full_transform() {
+        let token = <Wasm128Token as archmage::SimdToken>::summon().unwrap();
+        for depth in [8, 10, 12, 16] {
+            for columns in [0, 8, 9, 16, 17, 24, 25, 32] {
+                let mut coefficients = [0; 1024];
+                let source = pseudo_coeffs(1024, columns as u32 + u32::from(depth));
+                for (row, values) in coefficients.chunks_exact_mut(32).enumerate() {
+                    values[..columns].copy_from_slice(&source[row * 32..row * 32 + columns]);
+                }
+                let mut expected = [0; 1024];
+                idct32_inner(&coefficients, &mut expected, depth);
+                for bound in columns.div_ceil(4)..=8 {
+                    let mut actual = [0; 1024];
+                    idct32_with_column_bound(
+                        token,
+                        &coefficients,
+                        &mut actual,
+                        depth,
+                        bound as u32,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "depth={depth}, columns={columns}, bound={bound}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn idct4_dispatch_matches_scalar() {
         for depth in 8..=16 {
@@ -901,6 +957,76 @@ mod tests {
                 let mut output = [0; 16];
                 idct4(&input, &mut output, depth);
                 assert_eq!(output, expected, "depth {depth}, seed {seed}");
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn fused_reconstruction_matches_separate_stages() {
+        use super::super::transform_simd::reconstruct4_v3;
+        use archmage::{SimdToken, X64V3Token};
+
+        let Some(token) = X64V3Token::summon() else {
+            return;
+        };
+        let stride = 9;
+        let start = stride + 2;
+        let end = start + 3 * stride + 4;
+        for depth in 8..=16 {
+            let max_sample = (1i32 << depth) - 1;
+            for qp in [0, 5, 17, 31, 51, 63, 64, 180] {
+                for seed in 0..16 {
+                    let mut coeffs: [i16; 16] = pseudo_coeffs(16, seed).try_into().unwrap();
+                    coeffs[seed as usize] = i16::MIN;
+                    coeffs[(seed as usize + 5) % 16] = i16::MAX;
+                    let mut quantized = coeffs;
+                    dequantize(
+                        &mut quantized,
+                        DequantParams {
+                            qp,
+                            bit_depth: depth,
+                            log2_tr_size: 2,
+                        },
+                    );
+                    for dst in [false, true] {
+                        let mut residual = [0; 16];
+                        if dst {
+                            idst4_v3(token, &quantized, &mut residual, depth);
+                        } else {
+                            idct4_scalar(&quantized, &mut residual, depth);
+                        }
+                        let mut actual: [u16; 54] = core::array::from_fn(|i| match i % 4 {
+                            0 => 0,
+                            1 => max_sample as u16,
+                            2 => (max_sample / 2) as u16,
+                            _ => u16::MAX,
+                        });
+                        let mut expected = actual;
+                        let applied = reconstruct4_v3(
+                            token,
+                            &coeffs,
+                            &mut actual[start..end],
+                            stride,
+                            qp,
+                            depth,
+                            dst,
+                        );
+                        assert_eq!(applied, qp <= 63);
+                        if applied {
+                            for (i, sample) in residual.into_iter().enumerate() {
+                                let pixel = &mut expected[start + (i / 4) * stride + i % 4];
+                                *pixel = (i32::from(*pixel) + i32::from(sample))
+                                    .clamp(0, max_sample)
+                                    as u16;
+                            }
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "depth {depth}, qp {qp}, seed {seed}, DST {dst}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1009,6 +1135,32 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn idct16_wasm_matches_scalar_at_coefficient_limits() {
+        use archmage::prelude::*;
+
+        let token = Wasm128Token::summon().unwrap();
+        for bit_depth in [8, 10, 12, 16] {
+            for mask in [1, 31, 63, 127, 255, 4095, u16::MAX] {
+                for seed in 0..12 {
+                    let coeffs = core::array::from_fn(|i| {
+                        let random = (i as u32 + 1).wrapping_mul(2654435761).rotate_left(seed);
+                        ((random as u16 & mask) as i32 - i32::from(mask.div_ceil(2))) as i16
+                    });
+                    let mut actual = [0; 256];
+                    let mut expected = [0; 256];
+                    idct16_wasm128(token, &coeffs, &mut actual, bit_depth);
+                    idct16_inner(&coeffs, &mut expected, bit_depth);
+                    assert_eq!(
+                        actual, expected,
+                        "bit depth {bit_depth}, mask {mask}, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn idct32_simd_matches_scalar() {
         for (seed, bd) in [(7u32, 8u8), (8, 10)] {
@@ -1021,12 +1173,11 @@ mod tests {
         }
     }
 
-    /// DC-only input through each IDCT produces a uniform block.
     #[cfg(target_arch = "wasm32")]
     #[test]
-    fn idct32_sparse_columns_match_scalar_at_both_cutoffs() {
+    fn idct32_column_dispatch_matches_scalar_at_each_boundary() {
         for bit_depth in [8, 10, 12, 16] {
-            for width in [8, 16] {
+            for width in [8, 16, 17, 24, 25, 32] {
                 let mut coefficients = [0; 1024];
                 for (y, row) in coefficients.as_chunks_mut::<32>().0.iter_mut().enumerate() {
                     for (x, sample) in row[..width].iter_mut().enumerate() {
@@ -1045,6 +1196,7 @@ mod tests {
         }
     }
 
+    /// DC-only input through each IDCT produces a uniform block.
     #[test]
     fn idct_dc_only_is_uniform() {
         let mut c8 = [0i16; 64];

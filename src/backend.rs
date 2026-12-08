@@ -530,6 +530,18 @@ impl<'a> TileDecoder<'a> {
         height: u32,
         stop: &dyn Stop,
     ) -> Result<DecodedFrame> {
+        self.decode_with_wavefront(config, image_data, width, height, stop, None)
+    }
+
+    pub(crate) fn decode_with_wavefront(
+        &mut self,
+        config: &HevcDecoderConfig,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        stop: &dyn Stop,
+        _wavefront: Option<crate::hevc::WavefrontBudget>,
+    ) -> Result<DecodedFrame> {
         let backends = self.backends;
         if backends.is_empty() {
             return Err(at!(HeicError::NoBackendSelected));
@@ -543,7 +555,7 @@ impl<'a> TileDecoder<'a> {
             // boundary, appending this frame (`.at()`) so the trace reads
             // decoder-origin → here → caller (#25).
             let _ = (width, height);
-            return crate::hevc::decode_with_config_stop(config, image_data, stop)
+            return crate::hevc::decode_configured(config, image_data, stop, None, _wavefront)
                 .map_err(crate::error::hevc_at)
                 .at();
         }
@@ -572,7 +584,7 @@ impl<'a> TileDecoder<'a> {
             #[cfg(feature = "backend-rust")]
             if b == Backend::Rust {
                 // Fast path even when Rust is mid-allowlist — bypass trait.
-                return crate::hevc::decode_with_config_stop(config, image_data, stop)
+                return crate::hevc::decode_configured(config, image_data, stop, None, _wavefront)
                     .map_err(crate::error::hevc_at)
                     .at();
             }

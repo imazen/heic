@@ -43,6 +43,7 @@ readme = "README.crates.md"
 keywords = ["heic", "heif", "hevc", "image", "decoder"]
 categories = ["multimedia::images", "parser-implementations"]
 include = [
+    "/build.rs",
     "/src/**",
     "/README.crates.md",
     "/CHANGELOG.md",

@@ -97,7 +97,7 @@ use async_io::{AsyncIo, Output as AsyncOutput};
 #[cfg(target_arch = "x86_64")]
 use image_reader::ImageReader;
 
-/// Reuse a single drained software codec across requests on the emulator.
+/// Reuse drained software codecs across requests on the emulator.
 #[cfg(target_arch = "x86_64")]
 static IDLE_GRID_CODECS: std::sync::Mutex<[Option<Cached>; 2]> =
     std::sync::Mutex::new([None, None]);
@@ -131,10 +131,43 @@ struct Cached {
 
 impl Cached {
     fn matches_grid_config(&self, config: &HvccParams<'_>) -> bool {
+        self.matches_grid_format(config) && self.has_parameter_sets(config.nal_units)
+    }
+
+    fn matches_grid_format(&self, config: &HvccParams<'_>) -> bool {
         self.width == config.coded_width.max(config.width)
             && self.height == config.coded_height.max(config.height)
             && self.bit_depth == config.bit_depth_luma
-            && self.has_parameter_sets(config.nal_units)
+    }
+
+    /// Restart a drained surface codec with the next picture's parameter sets.
+    #[cfg(target_arch = "x86_64")]
+    fn reconfigure_grid(&mut self, config: &HvccParams<'_>) -> Result<(), BackendError> {
+        let window =
+            self.reader
+                .as_ref()
+                .and_then(ImageReader::window)
+                .ok_or(BackendError::Unavailable(
+                    "MediaCodec grid window is unavailable",
+                ))?;
+        let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
+        let format = build_format(self.width, self.height, self.bit_depth, &csd0)?;
+        // SAFETY: the drained codec and its window are still owned by this cache entry.
+        let status = unsafe { ndk::AMediaCodec_stop(self.codec.as_ptr()) };
+        if status != ndk::media_status_t::AMEDIA_OK {
+            return Err(BackendError::Decode(format!(
+                "AMediaCodec_stop failed: {status:?}"
+            )));
+        }
+
+        configure_existing_codec(self.codec, &format, window.as_ptr())?;
+        self.codec_config = csd0;
+        self.color_format = COLOR_FORMAT_YUV420_FLEXIBLE;
+        self.stride = self.width as i32;
+        self.slice_height = self.height as i32;
+        self.resend_parameter_sets = false;
+        self.reusable = false;
+        Ok(())
     }
 
     fn has_parameter_sets(&self, nal_units: &[&[u8]]) -> bool {
@@ -255,26 +288,49 @@ impl Inner {
             return Err(BackendError::Cancelled);
         }
         #[cfg(target_arch = "x86_64")]
-        let restored = if self.prefer_undrained && optimize_stream && self.cached.is_none() {
-            let mut idle = IDLE_GRID_CODECS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slot) = idle.iter_mut().find(|slot| {
-                slot.as_ref()
-                    .is_some_and(|codec| codec.matches_grid_config(config))
-            }) {
-                self.cached = slot.take();
+        let (restored, changed_parameter_sets) =
+            if self.prefer_undrained && optimize_stream && self.cached.is_none() {
+                let mut idle = IDLE_GRID_CODECS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let matching = idle.iter().position(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|codec| codec.matches_grid_config(config))
+                });
+                let slot = matching.or_else(|| {
+                    if !can_read_image(config) {
+                        return None;
+                    }
+                    idle.iter().position(|slot| {
+                        slot.as_ref().is_some_and(|codec| {
+                            codec.reader.is_some() && codec.matches_grid_format(config)
+                        })
+                    })
+                });
+                if let Some(index) = slot {
+                    self.cached = idle[index].take();
+                    (true, matching.is_none())
+                } else {
+                    let evicted = std::mem::take(&mut *idle);
+                    drop(idle);
+                    drop(evicted);
+                    (false, false)
+                }
             } else {
-                let evicted = std::mem::take(&mut *idle);
-                drop(idle);
-                drop(evicted);
-            }
-            self.cached.is_some()
-        } else {
-            false
-        };
+                (false, false)
+            };
         #[cfg(not(target_arch = "x86_64"))]
         let restored = false;
+
+        #[cfg(target_arch = "x86_64")]
+        if changed_parameter_sets {
+            let cached = self.cached.as_mut().expect("restored codec");
+            if cached.reconfigure_grid(config).is_ok() {
+                return Ok(true);
+            }
+            // Release the previous session before creating its replacement.
+            self.cached = None;
+        }
 
         let needs_reconfig = self.cached.as_ref().is_none_or(|c| {
             #[cfg(target_arch = "x86_64")]
@@ -550,6 +606,20 @@ fn configure_and_start_with_window(
     format: &FormatHandle,
     window: *mut ndk::ANativeWindow,
 ) -> Result<(), BackendError> {
+    let result = configure_existing_codec(codec, format, window);
+    if result.is_err() {
+        // SAFETY: callers transfer ownership of the fresh codec on error.
+        unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
+    }
+    result
+}
+
+/// Configure and start an unconfigured codec, keeping ownership with the caller.
+fn configure_existing_codec(
+    codec: NonNull<ndk::AMediaCodec>,
+    format: &FormatHandle,
+    window: *mut ndk::ANativeWindow,
+) -> Result<(), BackendError> {
     // SAFETY: codec and format are live. Configure copies the format
     // contents before returning.
     let status = unsafe {
@@ -562,8 +632,6 @@ fn configure_and_start_with_window(
         )
     };
     if status != ndk::media_status_t::AMEDIA_OK {
-        // SAFETY: codec is alive; delete it before returning the error.
-        unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
         return Err(BackendError::Decode(format!(
             "AMediaCodec_configure failed: media_status {status:?}"
         )));
@@ -572,8 +640,6 @@ fn configure_and_start_with_window(
     // SAFETY: codec is valid + configured.
     let status = unsafe { ndk::AMediaCodec_start(codec.as_ptr()) };
     if status != ndk::media_status_t::AMEDIA_OK {
-        // SAFETY: codec was created but failed to start; delete it.
-        unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
         return Err(BackendError::Decode(format!(
             "AMediaCodec_start failed: media_status {status:?}"
         )));

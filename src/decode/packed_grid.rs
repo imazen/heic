@@ -34,6 +34,17 @@ use archmage::X64V3Token;
 ))]
 mod x86;
 
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows", target_os = "android")
+))]
+use self::x86::{RotationToken, rotate_strip};
+#[cfg(target_arch = "wasm32")]
+use {self::wasm::rotate_strip, archmage::Wasm128Token as RotationToken};
+
 #[cfg(any(
     target_arch = "wasm32",
     all(target_arch = "aarch64", target_os = "android"),
@@ -101,7 +112,56 @@ fn has_packed_transpose() -> bool {
     true
 }
 
+#[cfg(any(
+    target_arch = "wasm32",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows", target_os = "android")
+    )
+))]
+fn convert_rotated_tile(
+    token: RotationToken,
+    tile: &crate::hevc::DecodedFrame,
+    orientation: Orientation,
+    color: (bool, u8),
+    rows: &mut [&mut [u8]],
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    // Consume the packed strip while it is hot rather than staging the whole tile.
+    const STRIP_ROWS: usize = if cfg!(target_arch = "wasm32") { 64 } else { 32 };
+    let stride = rows.len() * 4;
+    let height = rows[0].len() / 4;
+    let len = stride * height.min(STRIP_ROWS);
+    if scratch.len() < len {
+        scratch
+            .try_reserve_exact(len - scratch.len())
+            .map_err(|_| at!(HeicError::OutOfMemory))?;
+        scratch.resize(len, 0);
+    }
+    for y in (0..height).step_by(STRIP_ROWS) {
+        let count = (height - y).min(STRIP_ROWS);
+        let strip = &mut scratch[..stride * count];
+        convert_420_to_rgba(
+            tile,
+            tile.crop_top + y as u32,
+            stride / 4,
+            color,
+            false,
+            strip,
+        );
+        if orientation == Orientation::Rotate90 {
+            rotate_strip::<true>(token, strip, rows, height - y - count, count);
+        } else {
+            rotate_strip::<false>(token, strip, rows, y, count);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270)
+        && Wasm128Token::summon().is_some();
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     return matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270)
         && X64V3Token::summon().is_some();
@@ -116,6 +176,7 @@ pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
         Orientation::Identity | Orientation::Rotate90 | Orientation::Rotate270
     ) && X64V2Token::summon().is_some();
     #[cfg(not(any(
+        target_arch = "wasm32",
         all(
             target_arch = "x86_64",
             any(target_os = "linux", target_os = "android")
@@ -148,8 +209,8 @@ type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
 ))]
 enum RowPlacement {
     Identity,
-    #[cfg(target_arch = "x86_64")]
-    Rotated(x86::RotationToken),
+    #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+    Rotated(RotationToken),
 }
 
 #[cfg(any(
@@ -198,6 +259,10 @@ impl RowPlacement {
                 #[cfg(not(target_os = "android"))]
                 let token = X64V3Token::summon()?;
                 Some((Self::Rotated(token), rotation_workers))
+            }
+            #[cfg(target_arch = "wasm32")]
+            Orientation::Rotate90 | Orientation::Rotate270 if workers == 1 => {
+                Some((Self::Rotated(Wasm128Token::summon()?), 1))
             }
             _ => None,
         }
@@ -345,7 +410,7 @@ impl Grid {
             RowPlacement::for_grid(self.orientation, workers).and_then(|(placement, minimum)| {
                 let horizontal_tiles = match placement {
                     RowPlacement::Identity => self.columns,
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
                     RowPlacement::Rotated(_) => self.rows,
                 };
                 let row_count = u64::from(out_height) * u64::from(horizontal_tiles);
@@ -369,9 +434,12 @@ impl Grid {
                 (fits && row_workers >= minimum).then_some((placement, row_workers))
             })
         };
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows", target_os = "android")
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows", target_os = "android")
+            )
         ))]
         if workers == 1 && row_placement.is_none() {
             return Ok(None);
@@ -409,7 +477,7 @@ impl Grid {
         if let Some((placement, row_workers)) = row_placement {
             let tile_rows = self.split_tile_rows(&mut output, stride, tiles.len(), stop)?;
             let complete = match placement {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
                 RowPlacement::Rotated(token) => for_each_rust_tile_with::<_, false>(
                     tiles,
                     config,
@@ -425,7 +493,7 @@ impl Grid {
                         if !valid_tile(index, tile, width as u32, height as u32) {
                             return Ok(false);
                         }
-                        x86::convert_rotated_tile(
+                        convert_rotated_tile(
                             token,
                             tile,
                             self.orientation,
@@ -1363,6 +1431,57 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
 #[test]
 fn primary_rgba_request_uses_packed_grid() {
     assert_packed_grid_matches_frame(Backend::Rust);
+}
+
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+#[test]
+fn wasm_packed_rotation_matches_frame_over_multiple_strips() {
+    use crate::hevc::{DecodedFrame, transforms::DecodedFrameTransformExt};
+
+    let (width, height) = (70, 134);
+    let mut tile = DecodedFrame::with_params(width, height, 10, 1).unwrap();
+    tile.full_range = true;
+    tile.matrix_coeffs = 1;
+    for (plane, step) in [
+        (&mut tile.y_plane, 47),
+        (&mut tile.cb_plane, 71),
+        (&mut tile.cr_plane, 131),
+    ] {
+        for (index, sample) in plane.iter_mut().enumerate() {
+            *sample = ((index * step + 319) & 1023) as u16;
+        }
+    }
+
+    let token = Wasm128Token::summon().unwrap();
+    let mut scratch = Vec::new();
+    for (orientation, expected) in [
+        (
+            Orientation::Rotate90,
+            tile.rotate_90_cw(1).unwrap().to_rgba().unwrap(),
+        ),
+        (
+            Orientation::Rotate270,
+            tile.rotate_270_cw(1).unwrap().to_rgba().unwrap(),
+        ),
+    ] {
+        let mut output = vec![0; expected.len()];
+        let mut rows: Vec<_> = output.chunks_exact_mut(height as usize * 4).collect();
+        convert_rotated_tile(
+            token,
+            &tile,
+            orientation,
+            (true, 1),
+            &mut rows,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(output, expected, "{orientation:?}");
+    }
 }
 
 #[cfg(all(

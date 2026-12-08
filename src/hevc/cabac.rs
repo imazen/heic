@@ -155,6 +155,17 @@ static CONTEXT_TRANSITION: [u8; 256] = {
 
 const COMBINE_BIN_TABLES: bool = cfg!(all(target_arch = "x86_64", target_os = "linux"));
 
+#[inline(always)]
+fn select_bin(is_lps: bool, lps: u32, mps: u32) -> u32 {
+    if COMBINE_BIN_TABLES {
+        core::hint::select_unpredictable(is_lps, lps, mps)
+    } else if is_lps {
+        lps
+    } else {
+        mps
+    }
+}
+
 // Low to high bytes hold the LPS range, its normalization shift, the MPS
 // transition, and the LPS transition. One lookup serves both outcomes.
 static BIN_TABLE: [u32; 512] = {
@@ -391,9 +402,9 @@ impl<'a> CabacDecoder<'a> {
                 all(target_arch = "x86_64", target_os = "windows"),
             ));
         let is_lps = self.value >= scaled_range;
-        let range = if is_lps { lps_range } else { mps_range };
+        let range = select_bin(is_lps, lps_range, mps_range);
         let value = if use_local_registers {
-            self.value - if is_lps { scaled_range } else { 0 }
+            select_bin(is_lps, self.value.wrapping_sub(scaled_range), self.value)
         } else {
             self.range = range;
             if is_lps {
@@ -403,15 +414,20 @@ impl<'a> CabacDecoder<'a> {
         };
         let bin_val = (packed & 1) ^ u8::from(is_lps);
         ctx.0 = if COMBINE_BIN_TABLES {
-            (combined >> if is_lps { 24 } else { 16 }) as u8
+            select_bin(is_lps, combined >> 24, combined >> 16) as u8
         } else {
             CONTEXT_TRANSITION[usize::from(packed | (u8::from(is_lps) << 7))]
         };
 
         if use_local_registers && range != 0 {
             // Normalize into locals so the common path writes each register once.
-            let shift = if COMBINE_BIN_TABLES && is_lps {
-                (combined >> 8) & 255
+            let shift = if COMBINE_BIN_TABLES {
+                let mps_shift = if mps_range >= 128 {
+                    u32::from(mps_range < 256)
+                } else {
+                    mps_range.leading_zeros().saturating_sub(23)
+                };
+                select_bin(is_lps, (combined >> 8) & 255, mps_shift)
             } else {
                 range.leading_zeros().saturating_sub(23)
             };
@@ -437,25 +453,124 @@ impl<'a> CabacDecoder<'a> {
 
         #[cfg(feature = "std")]
         if BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed) > 0 {
-            let count = BIN_TRACE_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let limit = BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed);
-            if count < limit {
-                // Log POST-decode range/value to match dec265's format
-                eprintln!(
-                    "B{} c r={} v={} s={} m={} b={} bp={} bn={}",
-                    count,
-                    self.range,
-                    self.value,
-                    packed >> 1,
-                    packed & 1,
-                    bin_val,
-                    self.byte_pos,
-                    self.bits_needed
-                );
-            }
+            self.trace_context_bin(packed, bin_val);
         }
 
         Ok(bin_val)
+    }
+
+    #[cfg(feature = "std")]
+    #[cfg_attr(all(target_arch = "x86_64", target_os = "linux"), cold)]
+    #[cfg_attr(all(target_arch = "x86_64", target_os = "linux"), inline(never))]
+    #[cfg_attr(not(all(target_arch = "x86_64", target_os = "linux")), inline(always))]
+    fn trace_context_bin(&self, packed: u8, bin: u8) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let count = BIN_TRACE_COUNTER.fetch_add(1, Relaxed);
+        if count < BIN_TRACE_LIMIT.load(Relaxed) {
+            // Log the post-decode range and value to match dec265.
+            eprintln!(
+                "B{} c r={} v={} s={} m={} b={} bp={} bn={}",
+                count,
+                self.range,
+                self.value,
+                packed >> 1,
+                packed & 1,
+                bin,
+                self.byte_pos,
+                self.bits_needed
+            );
+        }
+    }
+
+    /// Decode a short sequence of context flags in reverse order.
+    /// The first supplied context index corresponds to the low bit of the result.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline(never)]
+    pub(super) fn decode_context_mask(
+        &mut self,
+        contexts: &mut [ContextModel],
+        indices: &[u8],
+    ) -> Result<u16> {
+        debug_assert!(indices.len() <= 16);
+        if !Self::bin_trace_enabled()
+            && let Some(mask) = self.decode_context_mask_wide(contexts, indices)
+        {
+            return Ok(mask);
+        }
+        let mut mask = 0u16;
+        for &index in indices.iter().rev() {
+            mask = (mask << 1) | u16::from(self.decode_bin(&mut contexts[usize::from(index)])?);
+        }
+        Ok(mask)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline]
+    fn decode_context_mask_wide(
+        &mut self,
+        contexts: &mut [ContextModel],
+        indices: &[u8],
+    ) -> Option<u16> {
+        // Shift future bits into otherwise unused low positions. In the
+        // regular register these positions are zero until the next byte is
+        // logically consumed, and the decision boundary is aligned to 128.
+        let bits = self.bits_needed;
+        if !(-8..=-1).contains(&bits)
+            || !(256..=510).contains(&self.range)
+            || self.value >= self.range << 7
+            || self.value & ((1 << (8 + bits)) - 1) != 0
+        {
+            return None;
+        }
+        let mut input = self.byte_pos;
+        let prefix: [u8; 2] = self.data.get(input..input + 2)?.try_into().ok()?;
+        let mut value = (self.value << 16) | (u32::from(u16::from_be_bytes(prefix)) << (8 + bits));
+        input += 2;
+        let mut range = self.range;
+        let mut bits_until_load = bits - 16;
+        let mut mask = 0u16;
+        for &index in indices.iter().rev() {
+            let context = &mut contexts[usize::from(index)];
+            let packed = context.0;
+            let q_range_idx = (range >> 6) & 3;
+            let combined = BIN_TABLE[((usize::from(packed) & 127) << 2) | q_range_idx as usize];
+            let lps = combined & 255;
+            let mps = range - lps;
+            let boundary = mps << 23;
+            let is_lps = value >= boundary;
+            range = select_bin(is_lps, lps, mps);
+            value = select_bin(is_lps, value.wrapping_sub(boundary), value);
+            context.0 = select_bin(is_lps, combined >> 24, combined >> 16) as u8;
+            let shift = select_bin(is_lps, (combined >> 8) & 255, u32::from(mps < 256));
+            range <<= shift;
+            value <<= shift;
+            bits_until_load += shift as i32;
+            if bits_until_load >= 0 {
+                let next = if let Some(pair) = self.data.get(input..input + 2) {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from(self.data.get(input).copied().unwrap_or(0)) << 8
+                };
+                value |= u32::from(next) << (8 + bits_until_load);
+                input += 2;
+                bits_until_load -= 16;
+            }
+            mask = (mask << 1) | u16::from((packed & 1) ^ u8::from(is_lps));
+        }
+        // The wide countdown has accounted for each two-byte refill. Add
+        // those bytes back to recover the logical count at the group end.
+        let logical_bits = bits_until_load + 8 * (input - self.byte_pos) as i32;
+        let bytes_read = ((logical_bits + 8) >> 3) as usize;
+        let actual_bytes = bytes_read.min(self.data.len() - self.byte_pos);
+        let bits_needed = logical_bits - 8 * bytes_read as i32;
+        self.byte_pos += actual_bytes;
+        self.overread_bytes = self
+            .overread_bytes
+            .saturating_add((bytes_read - actual_bytes) as u32);
+        self.value = (value >> 16) & (u32::MAX << (8 + bits_needed));
+        self.range = range;
+        self.bits_needed = bits_needed;
+        Some(mask)
     }
 
     #[inline(never)]
@@ -1101,6 +1216,98 @@ mod tests {
                     assert_eq!(decoder.bits_needed, expected_bits);
                     assert_eq!(decoder.overread_bytes, expected_overread);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod context_mask_tests {
+    use super::*;
+
+    #[test]
+    fn wide_group_matches_all_legal_starting_bit_counts() {
+        let indices = [0, 3, 6, 9, 12, 15, 1, 5, 11, 15, 2, 0, 1, 4, 5];
+        for bits in -8..=-1 {
+            for seed in 0..128u32 {
+                let bytes = core::array::from_fn::<_, 8, _>(|index| {
+                    (seed.wrapping_mul(0x9e37_79b9).rotate_left(index as u32 * 3) >> 24) as u8
+                });
+                for len in 4..=8 {
+                    let data = &bytes[..len];
+                    let mut wide = CabacDecoder::new(data).unwrap();
+                    let mut narrow = CabacDecoder::new(data).unwrap();
+                    let range = 256 + (seed * 73) % 255;
+                    let raw = if seed & 1 == 0 {
+                        (range << 7) - 1 - seed
+                    } else {
+                        seed * 503 % (range << 7)
+                    };
+                    let value = raw & (u32::MAX << (8 + bits));
+                    wide.range = range;
+                    narrow.range = range;
+                    wide.value = value;
+                    narrow.value = value;
+                    wide.bits_needed = bits;
+                    narrow.bits_needed = bits;
+                    let mut a: [ContextModel; 16] = core::array::from_fn(|i| {
+                        ContextModel(((i as u32 * 25 + seed) % 128) as u8)
+                    });
+                    let mut b = a;
+                    let mut expected = 0u16;
+                    for &index in indices.iter().rev() {
+                        expected = (expected << 1)
+                            | u16::from(narrow.decode_bin(&mut b[usize::from(index)]).unwrap());
+                    }
+                    assert_eq!(
+                        wide.decode_context_mask_wide(&mut a, &indices),
+                        Some(expected)
+                    );
+                    assert_eq!(wide.get_state_extended(), narrow.get_state_extended());
+                    assert_eq!(wide.byte_pos, narrow.byte_pos);
+                    assert_eq!(wide.overread_bytes, narrow.overread_bytes);
+                    assert_eq!(a.map(|model| model.0), b.map(|model| model.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_flags_match_single_bins_and_keep_the_same_state() {
+        let mut random = 1u32;
+        for len in [2usize, 3, 7, 19, 512] {
+            let mut bytes = [0; 512];
+            for byte in &mut bytes[..len] {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (random >> 24) as u8;
+            }
+            bytes[0] &= 127;
+            let mut grouped = CabacDecoder::new(&bytes[..len]).unwrap();
+            let mut scalar = CabacDecoder::new(&bytes[..len]).unwrap();
+            let mut grouped_models: [ContextModel; 16] =
+                core::array::from_fn(|i| ContextModel((i * 9 % 128) as u8));
+            let mut scalar_models = grouped_models;
+            let indices = [0, 6, 12, 6, 3, 13, 3, 8, 1, 15, 1, 9, 7, 0, 2, 14];
+            for step in 0..93 {
+                let indices = &indices[..step % 17];
+                let mut expected = 0u16;
+                for &index in indices.iter().rev() {
+                    let bin = scalar
+                        .decode_bin(&mut scalar_models[usize::from(index)])
+                        .unwrap();
+                    expected = (expected << 1) | u16::from(bin);
+                }
+                assert_eq!(
+                    grouped.decode_context_mask(&mut grouped_models, indices),
+                    Ok(expected)
+                );
+                assert_eq!(grouped.get_state_extended(), scalar.get_state_extended());
+                assert_eq!(grouped.byte_pos, scalar.byte_pos);
+                assert_eq!(grouped.overread_bytes, scalar.overread_bytes);
+                assert_eq!(
+                    grouped_models.map(|state| state.0),
+                    scalar_models.map(|state| state.0)
+                );
             }
         }
     }

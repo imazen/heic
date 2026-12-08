@@ -404,8 +404,40 @@ fn decode_item(
             }
             let image_data = container.get_item_data(item.id)?;
             if let Some(ref config) = item.hevc_config {
+                #[cfg(all(
+                    feature = "backend-rust",
+                    feature = "parallel",
+                    any(not(target_family = "wasm"), heic_wasi_threads),
+                ))]
+                let wavefront = if item.item_type == ItemType::Hvc1
+                    && budget.depth == 0
+                    && budget.defer_transforms
+                    && budget.backends.contains(&crate::Backend::Rust)
+                {
+                    let workers = parallel::tile_worker_limit(max_threads);
+                    (workers > 1).then_some(crate::hevc::WavefrontBudget {
+                        workers,
+                        memory: limits.max_memory_bytes,
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(all(
+                    feature = "backend-rust",
+                    feature = "parallel",
+                    any(not(target_family = "wasm"), heic_wasi_threads),
+                )))]
+                let wavefront = None;
+
                 let (w, h) = item.dimensions.unwrap_or((0, 0));
-                crate::backend::decode_one_tile(budget.backends, config, &image_data, w, h, stop)?
+                crate::backend::TileDecoder::new(budget.backends, false).decode_with_wavefront(
+                    config,
+                    &image_data,
+                    w,
+                    h,
+                    stop,
+                    wavefront,
+                )?
             } else if item.item_type == ItemType::Hvc1 {
                 crate::backend::decode_without_config(budget.backends, &image_data, stop)?
             } else {

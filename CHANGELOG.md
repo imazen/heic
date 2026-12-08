@@ -6,6 +6,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+- Decode eligible intra HEVC wavefront rows in parallel on native and threaded WASI targets.
+  The row workers respect the decode request's thread and memory limits.
 - Use NEON widening multiplies and rounded shifts for HEVC inverse
   quantization. Use NEON butterflies for 4×4 and 8×8 inverse DCT and SIMD
   for 4×4 residual adds.

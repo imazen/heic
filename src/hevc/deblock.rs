@@ -15,6 +15,7 @@ use super::slice::PredMode;
         target_arch = "aarch64",
         any(target_vendor = "apple", target_os = "android")
     ),
+    target_arch = "wasm32",
     all(target_arch = "x86_64", target_os = "android")
 ))]
 use archmage::SimdToken;
@@ -585,6 +586,35 @@ fn filter_edge_luma<const SIMD: bool>(
         return;
     }
 
+    #[cfg(target_arch = "wasm32")]
+    if SIMD
+        && bit_depth <= 10
+        && x + 4 <= frame.width
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::Wasm128Token::summon()
+        && super::deblock_wasm::filter_luma(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
+        return;
+    }
+
     // Read samples for edge decision at k=0 and k=3
     let k3 = 3 * step_along;
     let p0_0 = plane[base_p] as i32;
@@ -1049,6 +1079,30 @@ fn neon_luma_edges_match_scalar() {
 fn x86_luma_edges_match_scalar() {
     let token =
         archmage::X64V2Token::summon().expect("SSE4.1 deblocking requires an x86-64-v2 CPU");
+    paired_luma_edges_match_scalar(|plane, base, stride, vertical, beta, tc, max| {
+        super::deblock_x86::filter_luma(token, plane, base, stride, vertical, beta, tc, max)
+    });
+}
+
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
+#[test]
+fn wasm_luma_edges_match_scalar() {
+    let token = archmage::Wasm128Token::summon().expect("Wasm SIMD128 deblocking");
+    paired_luma_edges_match_scalar(|plane, base, stride, vertical, beta, tc, max| {
+        super::deblock_wasm::filter_luma(token, plane, base, stride, vertical, beta, tc, max)
+    });
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_arch = "x86_64", target_os = "android"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+fn paired_luma_edges_match_scalar(
+    filter: impl Fn(&mut [u16], usize, usize, bool, i16, i16, i16) -> bool,
+) {
     const WIDTH: usize = 21;
     const HEIGHT: usize = 17;
     const EDGE: usize = 8;
@@ -1088,8 +1142,7 @@ fn x86_luma_edges_match_scalar() {
                 changed += usize::from(candidate.y_plane != reference.y_plane);
                 let beta = BETA_PRIME[qp as usize] as i16 * scale as i16;
                 let tc = TC_PRIME[(qp + 2) as usize] as i16 * scale as i16;
-                assert!(super::deblock_x86::filter_luma(
-                    token,
+                assert!(filter(
                     &mut candidate.y_plane,
                     base,
                     WIDTH,
@@ -1106,8 +1159,7 @@ fn x86_luma_edges_match_scalar() {
             assert!(changed > 0);
             candidate.y_plane[base] = u16::MAX;
             let previous = candidate.y_plane.clone();
-            assert!(!super::deblock_x86::filter_luma(
-                token,
+            assert!(!filter(
                 &mut candidate.y_plane,
                 base,
                 WIDTH,

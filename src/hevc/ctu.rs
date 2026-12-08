@@ -65,6 +65,13 @@ use archmage::incant;
 use super::Result;
 use whereat::at;
 
+#[cfg(all(
+    feature = "backend-rust",
+    feature = "parallel",
+    any(not(target_family = "wasm"), heic_wasi_threads)
+))]
+pub(super) mod wavefront;
+
 /// Global SE counter for syntax element tracing
 pub static SE_COUNTER: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "std")]
@@ -237,6 +244,8 @@ pub struct SliceContext<'a> {
     pub pps: &'a Pps,
     /// Slice header
     pub header: &'a SliceHeader,
+    /// Height of the picture or the row strip owned by this context.
+    picture_height: u32,
     /// CABAC decoder
     pub cabac: CabacDecoder<'a>,
     /// Context models
@@ -488,6 +497,10 @@ fn get_tile_id(col_bd: &[u32], row_bd: &[u32], ctb_x: u32, ctb_y: u32) -> u32 {
     tr * num_cols + tc
 }
 
+fn ebsp_offset_to_rbsp(positions: &[u32], offset: u32) -> u32 {
+    offset - positions.partition_point(|&position| position < offset) as u32
+}
+
 impl<'a> SliceContext<'a> {
     /// Create a new slice context
     pub fn new(
@@ -496,6 +509,44 @@ impl<'a> SliceContext<'a> {
         header: &'a SliceHeader,
         slice_data: &'a [u8],
     ) -> Result<Self> {
+        Self::with_height(
+            sps,
+            pps,
+            header,
+            slice_data,
+            sps.pic_height_in_luma_samples,
+            true,
+        )
+    }
+
+    /// Create a stateless intra slice context for a still picture.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn new_still(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        header: &'a SliceHeader,
+        slice_data: &'a [u8],
+    ) -> Result<Self> {
+        Self::with_height(
+            sps,
+            pps,
+            header,
+            slice_data,
+            sps.pic_height_in_luma_samples,
+            false,
+        )
+    }
+
+    fn with_height(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        header: &'a SliceHeader,
+        slice_data: &'a [u8],
+        picture_height: u32,
+        track_inter_maps: bool,
+    ) -> Result<Self> {
+        debug_assert!(track_inter_maps || header.slice_type.is_intra());
+
         // DEBUG: Print first few bytes of slice data
         debug_trace!(
             "DEBUG: Slice data first 16 bytes: {:02x?}",
@@ -504,7 +555,7 @@ impl<'a> SliceContext<'a> {
         debug_trace!(
             "DEBUG: SPS: {}x{}, ctb_size={}, min_cb_size={}, scaling_list={}",
             sps.pic_width_in_luma_samples,
-            sps.pic_height_in_luma_samples,
+            picture_height,
             sps.ctb_size(),
             1 << sps.log2_min_cb_size(),
             sps.scaling_list_enabled_flag
@@ -597,7 +648,7 @@ impl<'a> SliceContext<'a> {
         // Map is in units of min_cb_size (typically 8x8)
         let min_cb_size = 1u32 << sps.log2_min_cb_size();
         let ct_depth_map_stride = sps.pic_width_in_luma_samples.div_ceil(min_cb_size);
-        let ct_depth_map_height = sps.pic_height_in_luma_samples.div_ceil(min_cb_size);
+        let ct_depth_map_height = picture_height.div_ceil(min_cb_size);
         let ct_map_size = (ct_depth_map_stride as usize)
             .checked_mul(ct_depth_map_height as usize)
             .ok_or_else(|| at!(HevcError::DecodingError("ct_depth_map size overflow")))?;
@@ -608,7 +659,7 @@ impl<'a> SliceContext<'a> {
         // This supports NxN partition PU-level resolution
         let min_pu_size = (min_cb_size / 2).max(1);
         let intra_mode_map_stride = sps.pic_width_in_luma_samples.div_ceil(min_pu_size);
-        let intra_mode_map_height = sps.pic_height_in_luma_samples.div_ceil(min_pu_size);
+        let intra_mode_map_height = picture_height.div_ceil(min_pu_size);
         let pu_map_size = (intra_mode_map_stride as usize)
             .checked_mul(intra_mode_map_height as usize)
             .ok_or_else(|| at!(HevcError::DecodingError("pu_map size overflow")))?;
@@ -620,17 +671,21 @@ impl<'a> SliceContext<'a> {
         // QP map at min_tb_size granularity
         let min_tb_size = 1u32 << sps.log2_min_tb_size();
         let qp_map_stride = sps.pic_width_in_luma_samples.div_ceil(min_tb_size);
-        let qp_map_height = sps.pic_height_in_luma_samples.div_ceil(min_tb_size);
+        let qp_map_height = picture_height.div_ceil(min_tb_size);
         let qp_map_size = (qp_map_stride as usize)
             .checked_mul(qp_map_height as usize)
             .ok_or_else(|| at!(HevcError::DecodingError("qp_map size overflow")))?;
         let qp_map =
             try_vec![slice_qp as i8; qp_map_size].map_err(|_| at!(HevcError::AllocationFailed))?;
 
+        let pic_w_ctbs = sps.pic_width_in_ctbs();
+        let pic_h_ctbs = picture_height.div_ceil(sps.ctb_size());
+        let (tile_col_bd, tile_row_bd) = compute_tile_boundaries(pps, pic_w_ctbs, pic_h_ctbs);
         Ok(Self {
             sps,
             pps,
             header,
+            picture_height,
             cabac,
             ctx,
             ctb_x: 0,
@@ -658,22 +713,32 @@ impl<'a> SliceContext<'a> {
             last_qpy_in_prev_qg: slice_qp,
             current_qg_x: -1,
             current_qg_y: -1,
-            sao_map: SaoMap::new(sps.pic_width_in_ctbs(), sps.pic_height_in_ctbs())?,
+            sao_map: SaoMap::new(pic_w_ctbs, pic_h_ctbs)?,
             residual_buf: [0i16; 1024],
             coeff_buf: residual::CoeffBuffer::default(),
             scaling_matrices: core::array::from_fn(|_| core::array::from_fn(|_| None)),
             stat_coeff: [0u8; 4],
             ep_byte_positions: Vec::new(),
             mc_scratch: mc::McScratch::default(),
-            pred_mode_map: try_vec![PredMode::Intra; pu_map_size]
-                .map_err(|_| at!(HevcError::AllocationFailed))?,
-            mv_info: try_vec![PbMotion::UNAVAILABLE; pu_map_size]
-                .map_err(|_| at!(HevcError::AllocationFailed))?,
-            cbf_map: {
+            pred_mode_map: if track_inter_maps {
+                try_vec![PredMode::Intra; pu_map_size]
+                    .map_err(|_| at!(HevcError::AllocationFailed))?
+            } else {
+                Vec::new()
+            },
+            mv_info: if track_inter_maps {
+                try_vec![PbMotion::UNAVAILABLE; pu_map_size]
+                    .map_err(|_| at!(HevcError::AllocationFailed))?
+            } else {
+                Vec::new()
+            },
+            cbf_map: if track_inter_maps {
                 let cbf_size = (sps.pic_width_in_luma_samples.div_ceil(4) as usize)
-                    .checked_mul(sps.pic_height_in_luma_samples.div_ceil(4) as usize)
+                    .checked_mul(picture_height.div_ceil(4) as usize)
                     .ok_or_else(|| at!(HevcError::DecodingError("cbf_map size overflow")))?;
                 try_vec![false; cbf_size].map_err(|_| at!(HevcError::AllocationFailed))?
+            } else {
+                Vec::new()
             },
             cbf_map_stride: sps.pic_width_in_luma_samples.div_ceil(4),
             curr_poc: 0,
@@ -681,20 +746,8 @@ impl<'a> SliceContext<'a> {
             ref_frames: Vec::new(),
             collocated_data: None,
             intra_slice_top: 0,
-            tile_col_bd: if pps.tiles_enabled_flag {
-                let pic_w_ctbs = sps.pic_width_in_ctbs();
-                let pic_h_ctbs = sps.pic_height_in_ctbs();
-                compute_tile_boundaries(pps, pic_w_ctbs, pic_h_ctbs).0
-            } else {
-                vec![0, sps.pic_width_in_ctbs()]
-            },
-            tile_row_bd: if pps.tiles_enabled_flag {
-                let pic_w_ctbs = sps.pic_width_in_ctbs();
-                let pic_h_ctbs = sps.pic_height_in_ctbs();
-                compute_tile_boundaries(pps, pic_w_ctbs, pic_h_ctbs).1
-            } else {
-                vec![0, sps.pic_height_in_ctbs()]
-            },
+            tile_col_bd,
+            tile_row_bd,
         })
     }
 
@@ -712,12 +765,7 @@ impl<'a> SliceContext<'a> {
     /// Convert an EBSP byte offset within `slice_data` to the corresponding
     /// RBSP offset, accounting for stripped emulation prevention bytes.
     fn ebsp_offset_to_rbsp(&self, ebsp_offset: u32) -> u32 {
-        let count = self
-            .ep_byte_positions
-            .iter()
-            .filter(|&&p| p < ebsp_offset)
-            .count() as u32;
-        ebsp_offset - count
+        ebsp_offset_to_rbsp(&self.ep_byte_positions, ebsp_offset)
     }
 
     /// Inject picture-level maps from a previous slice into this slice context.
@@ -781,7 +829,7 @@ impl<'a> SliceContext<'a> {
 
         let ctb_size = self.sps.ctb_size();
         let pic_width_in_ctbs = self.sps.pic_width_in_ctbs();
-        let pic_height_in_ctbs = self.sps.pic_height_in_ctbs();
+        let pic_height_in_ctbs = self.picture_height.div_ceil(self.sps.ctb_size());
         #[allow(unused)]
         let tile_debug = false;
         let wpp = self.pps.entropy_coding_sync_enabled_flag;
@@ -1400,7 +1448,7 @@ impl<'a> SliceContext<'a> {
     ) -> Result<()> {
         let cb_size = 1u32 << log2_cb_size;
         let pic_width = self.sps.pic_width_in_luma_samples;
-        let pic_height = self.sps.pic_height_in_luma_samples;
+        let pic_height = self.picture_height;
         let log2_min_cb_size = self.sps.log2_min_cb_size();
 
         // Determine if we need to split
@@ -1534,7 +1582,7 @@ impl<'a> SliceContext<'a> {
         }
         let xu = x as u32;
         let yu = y as u32;
-        if xu >= self.sps.pic_width_in_luma_samples || yu >= self.sps.pic_height_in_luma_samples {
+        if xu >= self.sps.pic_width_in_luma_samples || yu >= self.picture_height {
             return false;
         }
         // Tile boundary check: neighbor must be in the same tile as current CTB
@@ -1658,7 +1706,7 @@ impl<'a> SliceContext<'a> {
                     // Mark boundaries and QP for deblocking
                     frame.mark_tu_boundary(x0, y0, cb_size);
                     frame.store_block_qp(x0, y0, cb_size, self.current_qpy as i8);
-                    self.store_cbf(x0, y0, cb_size, false);
+                    self.store_luma_cbf(x0, y0, cb_size, false);
                     return Ok(());
                 }
             }
@@ -1677,7 +1725,7 @@ impl<'a> SliceContext<'a> {
             // Mark CU boundary and QP for deblocking (skip has no residual, so cbf=false)
             frame.mark_tu_boundary(x0, y0, cb_size);
             frame.store_block_qp(x0, y0, cb_size, self.current_qpy as i8);
-            self.store_cbf(x0, y0, cb_size, false);
+            self.store_luma_cbf(x0, y0, cb_size, false);
 
             if self.mv_trace {
                 #[cfg(feature = "std")]
@@ -1908,7 +1956,7 @@ impl<'a> SliceContext<'a> {
                 // No residual: still need to mark CU boundary and QP for deblocking
                 frame.mark_tu_boundary(x0, y0, cb_size);
                 frame.store_block_qp(x0, y0, cb_size, self.current_qpy as i8);
-                self.store_cbf(x0, y0, cb_size, false);
+                self.store_luma_cbf(x0, y0, cb_size, false);
             }
         } else {
             // Intra: residual always present (rqt_root_cbf implied 1). The
@@ -2299,8 +2347,8 @@ impl<'a> SliceContext<'a> {
         frame.mark_tu_boundary(x0, y0, tu_size);
         frame.store_block_qp(x0, y0, tu_size, self.current_qpy as i8);
 
-        // Store CBF for deblocking boundary strength (bS=2 at TU boundaries with coefficients)
-        self.store_cbf(x0, y0, tu_size, cbf_luma || cbf.any());
+        // Transform-block coefficients raise bS only when the luma block has residual coefficients.
+        self.store_luma_cbf(x0, y0, tu_size, cbf_luma);
 
         // Look up intra mode at actual TU position (correct for NxN where sub-TUs differ)
         let actual_luma_mode = self.get_intra_mode_at(x0, y0);
@@ -2556,6 +2604,8 @@ impl<'a> SliceContext<'a> {
 
         #[cfg(target_arch = "wasm32")]
         let quantized_len = self.coeff_buf.dequantization_len();
+        #[cfg(target_arch = "wasm32")]
+        let sub_block_columns = self.coeff_buf.active_sub_block_columns;
         #[cfg(not(target_arch = "wasm32"))]
         let quantized_len = num_coeffs;
         let coeffs = &mut self.coeff_buf.coeffs;
@@ -2575,6 +2625,33 @@ impl<'a> SliceContext<'a> {
         } else {
             None
         };
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if log2_size == 2
+            && !transform_skip
+            && scaling_list.is_none()
+            && (0..=180).contains(&qp)
+            && (8..=16).contains(&bit_depth)
+            && let Some(token) = <archmage::X64V3Token as archmage::SimdToken>::summon()
+        {
+            let (plane, stride) = frame.plane_mut(c_idx);
+            let offset = y0 as usize * stride + x0 as usize;
+            let end = offset + 3 * stride + 4;
+            if x0 as usize + 4 <= stride
+                && end <= plane.len()
+                && super::transform_simd::reconstruct4_v3(
+                    token,
+                    coeffs[..16].try_into().unwrap(),
+                    &mut plane[offset..end],
+                    stride,
+                    qp,
+                    bit_depth,
+                    c_idx == 0 && is_intra_cu,
+                )
+            {
+                return Ok(());
+            }
+        }
 
         if let Some(sl) = scaling_list {
             // matrixId: intra Y=0, Cb=1, Cr=2; inter Y=3, Cb=4, Cr=5
@@ -2621,6 +2698,21 @@ impl<'a> SliceContext<'a> {
             }
         } else {
             let is_intra_4x4_luma = log2_size == 2 && c_idx == 0 && is_intra_cu;
+            #[cfg(target_arch = "wasm32")]
+            if size == 32
+                && let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon()
+            {
+                transform::idct32_with_column_bound(
+                    token,
+                    coeffs,
+                    residual,
+                    bit_depth,
+                    sub_block_columns,
+                );
+            } else {
+                transform::inverse_transform(coeffs, residual, size, bit_depth, is_intra_4x4_luma);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             transform::inverse_transform(coeffs, residual, size, bit_depth, is_intra_4x4_luma);
         }
 
@@ -3029,6 +3121,9 @@ impl<'a> SliceContext<'a> {
 
     /// Store prediction mode for a CU region
     fn store_pred_mode(&mut self, x0: u32, y0: u32, log2_size: u8, mode: PredMode) {
+        if self.pred_mode_map.is_empty() {
+            return;
+        }
         let min_pu = self.min_pu_size();
         let stride = self.intra_mode_map_stride;
         let count = ((1u32 << log2_size) / min_pu).max(1);
@@ -3074,8 +3169,11 @@ impl<'a> SliceContext<'a> {
         }
     }
 
-    /// Store CBF (coded block flag) for a TU region at 4x4 granularity
-    fn store_cbf(&mut self, x0: u32, y0: u32, size: u32, has_coeffs: bool) {
+    /// Store the luma coded block flag for a TU region at 4x4 granularity.
+    fn store_luma_cbf(&mut self, x0: u32, y0: u32, size: u32, has_coeffs: bool) {
+        if self.cbf_map.is_empty() {
+            return;
+        }
         let bx = x0 / 4;
         let by = y0 / 4;
         let bs = (size / 4).max(1);
@@ -3132,7 +3230,7 @@ impl<'a> SliceContext<'a> {
             pu_stride: self.intra_mode_map_stride,
             min_pu_size: self.min_pu_size(),
             pic_width: self.sps.pic_width_in_luma_samples,
-            pic_height: self.sps.pic_height_in_luma_samples,
+            pic_height: self.picture_height,
             curr_poc: self.curr_poc,
             ref_pic_lists: &self.ref_pic_lists,
             is_b_slice: self.header.slice_type == SliceType::B,

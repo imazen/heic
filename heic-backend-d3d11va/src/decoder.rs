@@ -95,19 +95,23 @@ pub struct DecoderSession {
 }
 
 impl DecoderSession {
-    /// Build a fresh session for the given stream dimensions + bit
-    /// depth. Creates a new D3D11 device on every call — callers that
-    /// want device reuse across sessions should hold the device
-    /// externally and pass it in (future extension).
+    /// Build a fresh session and hardware device for the given stream dimensions and depth.
     pub fn new(width: u32, height: u32, bit_depth: u8) -> Result<Self, BackendError> {
+        Self::with_device(create_d3d11_device()?, width, height, bit_depth)
+    }
+
+    pub(crate) fn with_device(
+        device: ID3D11Device,
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+    ) -> Result<Self, BackendError> {
         let (profile_guid, output_format) = if bit_depth >= 10 {
             (HEVC_VLD_MAIN10, DXGI_FORMAT_P010)
         } else {
             (HEVC_VLD_MAIN, DXGI_FORMAT_NV12)
         };
 
-        // 1. D3D11 hardware device.
-        let device = create_d3d11_device()?;
         // 2. Get the video device + check format support.
         // SAFETY: device is alive; cast queries IUnknown::QueryInterface.
         let video_device: ID3D11VideoDevice = device
@@ -581,7 +585,7 @@ fn buffer_desc(
 
 /// Create a hardware D3D11 device (no software fallback — HEVC decode
 /// requires GPU acceleration).
-fn create_d3d11_device() -> Result<ID3D11Device, BackendError> {
+pub(crate) fn create_d3d11_device() -> Result<ID3D11Device, BackendError> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_0];
     let mut device: Option<ID3D11Device> = None;
     // SAFETY: standard D3D11 device creation against the default

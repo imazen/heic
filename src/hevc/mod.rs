@@ -13,6 +13,8 @@ mod deblock;
     any(target_vendor = "apple", target_os = "android")
 ))]
 mod deblock_neon;
+#[cfg(target_arch = "wasm32")]
+mod deblock_wasm;
 #[cfg(all(target_arch = "x86_64", target_os = "android"))]
 mod deblock_x86;
 pub(crate) mod debug;
@@ -66,7 +68,7 @@ pub fn decode(data: &[u8]) -> Result<DecodedFrame> {
 pub(crate) fn decode_with_stop(data: &[u8], stop: &dyn enough::Stop) -> Result<DecodedFrame> {
     // Parse NAL units
     let nal_units = bitstream::parse_nal_units(data)?;
-    decode_nal_units(&nal_units, stop, None)
+    decode_nal_units(&nal_units, stop, None, None)
 }
 
 /// Decode HEVC from HEIC container (config + image data)
@@ -99,6 +101,32 @@ pub(crate) fn decode_with_config_reusing(
     stop: &dyn enough::Stop,
     recycled: Option<DecodedFrame>,
 ) -> Result<DecodedFrame> {
+    decode_configured(config, image_data, stop, recycled, None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WavefrontBudget {
+    #[cfg(all(
+        feature = "backend-rust",
+        feature = "parallel",
+        any(not(target_family = "wasm"), heic_wasi_threads)
+    ))]
+    pub(crate) workers: usize,
+    #[cfg(all(
+        feature = "backend-rust",
+        feature = "parallel",
+        any(not(target_family = "wasm"), heic_wasi_threads)
+    ))]
+    pub(crate) memory: Option<u64>,
+}
+
+pub(crate) fn decode_configured(
+    config: &HevcDecoderConfig,
+    image_data: &[u8],
+    stop: &dyn enough::Stop,
+    recycled: Option<DecodedFrame>,
+    wavefront: Option<WavefrontBudget>,
+) -> Result<DecodedFrame> {
     stop.check()
         .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
     let mut nal_units = Vec::new();
@@ -115,7 +143,7 @@ pub(crate) fn decode_with_config_reusing(
     let mut slice_nals = bitstream::parse_length_prefixed_ext(image_data, length_size)?;
     nal_units.append(&mut slice_nals);
 
-    decode_nal_units(&nal_units, stop, recycled)
+    decode_nal_units(&nal_units, stop, recycled, wavefront)
 }
 
 /// Get image info from HEIC config
@@ -141,6 +169,7 @@ fn decode_nal_units(
     nal_units: &[bitstream::NalUnit<'_>],
     stop: &dyn enough::Stop,
     recycled: Option<DecodedFrame>,
+    wavefront: Option<WavefrontBudget>,
 ) -> Result<DecodedFrame> {
     // Find and parse parameter sets
     let mut _vps = None;
@@ -234,11 +263,14 @@ fn decode_nal_units(
         );
     }
 
-    // Decode slice data (base layer only — skip enhancement layer NALs in L-HEVC streams)
-    for nal in nal_units {
-        if nal.nal_type.is_slice() && nal.nuh_layer_id == 0 {
-            decode_slice(nal, &sps, &pps, &mut frame, stop)?;
-        }
+    // Skip enhancement-layer NALs in L-HEVC streams. A wavefront row's
+    // neighbor availability assumes the one slice spans the entire picture.
+    let slices = nal_units
+        .iter()
+        .filter(|nal| nal.nal_type.is_slice() && nal.nuh_layer_id == 0);
+    let wavefront = wavefront.filter(|_| slices.clone().take(2).count() == 1);
+    for nal in slices {
+        decode_slice(nal, &sps, &pps, &mut frame, stop, wavefront)?;
     }
 
     // A complete decode writes every coded luma sample. If any remain at the
@@ -906,7 +938,7 @@ fn apply_loop_filters(
     slice_header: &slice::SliceHeader,
     sps: &params::Sps,
     pps: &params::Pps,
-    ctx: &ctu::SliceContext<'_>,
+    sao: &sao::SaoMap,
     frame: &mut DecodedFrame,
 ) {
     if !slice_header.slice_deblocking_filter_disabled_flag {
@@ -914,30 +946,17 @@ fn apply_loop_filters(
         let tc_offset = slice_header.slice_tc_offset_div2 as i32 * 2;
         let cb_qp_offset = pps.pps_cb_qp_offset as i32;
         let cr_qp_offset = pps.pps_cr_qp_offset as i32;
-        let inter_ctx = if !slice_header.slice_type.is_intra() {
-            Some(deblock::InterDeblockCtx {
-                pred_mode: &ctx.pred_mode_map,
-                mv_info: &ctx.mv_info,
-                pu_stride: ctx.intra_mode_map_stride,
-                min_pu_size: ctx.min_pu_size(),
-                cbf_map: &ctx.cbf_map,
-                cbf_map_stride: ctx.cbf_map_stride,
-                ref_poc: ctx.ref_pic_lists.poc,
-            })
-        } else {
-            None
-        };
         deblock::apply_deblocking_filter(
             frame,
             beta_offset,
             tc_offset,
             cb_qp_offset,
             cr_qp_offset,
-            inter_ctx.as_ref(),
+            None,
         );
     }
     if slice_header.slice_sao_luma_flag || slice_header.slice_sao_chroma_flag {
-        sao::apply_sao(frame, &ctx.sao_map, sps.ctb_size());
+        sao::apply_sao(frame, sao, sps.ctb_size());
     }
 }
 
@@ -952,6 +971,7 @@ fn decode_slice(
     pps: &params::Pps,
     frame: &mut DecodedFrame,
     stop: &dyn enough::Stop,
+    _wavefront: Option<WavefrontBudget>,
 ) -> Result<()> {
     let parse_result = slice::SliceHeader::parse(nal, sps, pps)?;
     let slice_header = parse_result.header;
@@ -964,14 +984,54 @@ fn decode_slice(
     }
 
     let slice_data = &nal.payload[data_offset..];
+    let ep_positions = compute_ep_positions_in_slice_data(&nal.ep_byte_positions, data_offset);
+
+    #[cfg(all(
+        feature = "backend-rust",
+        feature = "parallel",
+        any(not(target_family = "wasm"), heic_wasi_threads)
+    ))]
+    if let Some(budget) = _wavefront
+        && budget.workers > 1
+        && cabac::BIN_TRACE_LIMIT.load(core::sync::atomic::Ordering::Relaxed) == 0
+    {
+        let request = ctu::wavefront::Request {
+            sps,
+            pps,
+            header: &slice_header,
+            slice: slice_data,
+            ep_positions: &ep_positions,
+            stop,
+        };
+        match request.try_reconstruct(budget.workers, budget.memory, frame) {
+            Ok(Some(sao)) if !frame.y_plane.contains(&picture::UNINIT_SAMPLE) => {
+                apply_loop_filters(&slice_header, sps, pps, &sao, frame);
+                return Ok(());
+            }
+            Ok(None) => (),
+            Err(error) if matches!(error.error(), HevcError::Cancelled(_)) => return Err(error),
+            _ => {
+                // A failed parallel decode can leave earlier rows in the frame.
+                // The ordered decoder must start with a fresh picture.
+                stop.check()
+                    .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+                frame.y_plane.fill(picture::UNINIT_SAMPLE);
+                frame.cb_plane.fill(picture::UNINIT_SAMPLE);
+                frame.cr_plane.fill(picture::UNINIT_SAMPLE);
+                frame.deblock_flags.fill(0);
+                frame.qp_map.fill(0);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut ctx = ctu::SliceContext::new_still(sps, pps, &slice_header, slice_data)?;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let mut ctx = ctu::SliceContext::new(sps, pps, &slice_header, slice_data)?;
-    ctx.set_ep_byte_positions(compute_ep_positions_in_slice_data(
-        &nal.ep_byte_positions,
-        data_offset,
-    ));
+    ctx.set_ep_byte_positions(ep_positions);
     ctx.decode_slice(frame, stop)?;
 
-    apply_loop_filters(&slice_header, sps, pps, &ctx, frame);
+    apply_loop_filters(&slice_header, sps, pps, &ctx.sao_map, frame);
 
     Ok(())
 }

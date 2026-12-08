@@ -217,7 +217,7 @@ pub(crate) fn idst4_neon(
 /// Transpose an 8x8 matrix of i16 values stored in 8 int16x8_t registers.
 #[cfg(target_arch = "aarch64")]
 #[rite]
-fn transpose_8x8_neon(
+pub(super) fn transpose_8x8_neon(
     _token: NeonToken,
     r0: int16x8_t,
     r1: int16x8_t,

@@ -23,9 +23,6 @@ use archmage::{NeonToken, SimdToken};
 pub(super) mod neon;
 
 #[cfg(target_arch = "wasm32")]
-use archmage::{SimdToken, Wasm128Token};
-
-#[cfg(target_arch = "wasm32")]
 mod wasm;
 
 const WORKER_LIMIT_WITHOUT_CPU_COUNT: usize = 16;
@@ -103,16 +100,31 @@ pub(crate) fn to_pixels_parallel(
     let chroma_samples = frame
         .c_stride()
         .saturating_mul(frame.height.div_ceil(2) as usize);
+    let small_frame = u64::from(width) * u64::from(height) < 1024 * 1024;
+    // The paired SIMD kernel makes even sub-megapixel RGBA conversion cheap
+    // on Wasm. Convert the whole frame in one call below the threading cutoff.
+    #[cfg(target_arch = "wasm32")]
+    let small_simd_rgba = small_frame
+        && layout == PixelLayout::Rgba8
+        && height != 0
+        && height.is_multiple_of(2)
+        && wasm::paired_token(frame, frame.crop_top, width as usize).is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let small_simd_rgba = false;
     if frame.chroma_format != 1
         || frame.matrix_coeffs == 0
         || (layout.has_alpha() && frame.alpha_plane.is_some())
         || frame.cb_plane.len() < chroma_samples
         || frame.cr_plane.len() < chroma_samples
-        || u64::from(width) * u64::from(height) < 1024 * 1024
+        || (small_frame && !small_simd_rgba)
     {
         return serial();
     }
-    let workers = tile_worker_limit(max_threads);
+    let workers = if small_frame {
+        1
+    } else {
+        tile_worker_limit(max_threads)
+    };
     if workers == 1 && layout == PixelLayout::Rgb8 {
         return serial();
     }
@@ -206,11 +218,8 @@ pub(super) fn convert_420_to_rgba(
 ) {
     #[cfg(target_arch = "wasm32")]
     if !swap_red_blue
-        && width.is_multiple_of(8)
-        && top.is_multiple_of(2)
-        && frame.crop_left.is_multiple_of(2)
+        && let Some(token) = wasm::paired_token(frame, top, width)
         && output.len().is_multiple_of(width * 8)
-        && let Some(token) = Wasm128Token::summon()
     {
         let color = (full_range, matrix);
         if frame.bit_depth == 8 {
