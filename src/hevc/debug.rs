@@ -10,6 +10,9 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+/// Collect and print the CABAC tracker and verbose CTU diagnostics.
+pub(super) const DEBUG_TRACE: bool = false;
+
 /// Enable verbose coefficient logging
 pub static VERBOSE_COEFFS: AtomicBool = AtomicBool::new(false);
 

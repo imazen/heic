@@ -10,11 +10,23 @@ use whereat::{ResultAtExt, at};
 use super::grid_chroma_subsampling;
 use crate::{DecoderConfig, HeicError, PixelLayout, Result};
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "android")
+))]
 use archmage::{NeonToken, SimdToken};
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-mod neon;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "android")
+))]
+pub(super) mod neon;
+
+#[cfg(target_arch = "wasm32")]
+use archmage::{SimdToken, Wasm128Token};
+
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
 const WORKER_LIMIT_WITHOUT_CPU_COUNT: usize = 16;
 
@@ -192,7 +204,26 @@ pub(super) fn convert_420_to_rgba(
     swap_red_blue: bool,
     output: &mut [u8],
 ) {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(target_arch = "wasm32")]
+    if !swap_red_blue
+        && width.is_multiple_of(8)
+        && top.is_multiple_of(2)
+        && frame.crop_left.is_multiple_of(2)
+        && output.len().is_multiple_of(width * 8)
+        && let Some(token) = Wasm128Token::summon()
+    {
+        let color = (full_range, matrix);
+        if frame.bit_depth == 8 {
+            wasm::convert_pairs::<false>(token, frame, top, width, color, output);
+        } else {
+            wasm::convert_pairs::<true>(token, frame, top, width, color, output);
+        }
+        return;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "android")
+    ))]
     if !swap_red_blue
         && width.is_multiple_of(8)
         && top.is_multiple_of(2)
@@ -263,6 +294,35 @@ pub(super) fn convert_420_rgba_rows<'a>(
             }
         }
     }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "wasm32",
+        all(target_arch = "x86_64", target_os = "windows")
+    )
+))]
+pub(super) fn paired_conversion_frame(bit_depth: u8) -> crate::hevc::DecodedFrame {
+    let mut frame = crate::hevc::DecodedFrame::with_params(24, 8, bit_depth, 1).unwrap();
+    frame.crop_left = 2;
+    frame.crop_right = 6;
+    frame.crop_top = 2;
+    frame.crop_bottom = 2;
+    let mask = (1u16 << bit_depth) - 1;
+    for (i, value) in frame.y_plane.iter_mut().enumerate() {
+        *value = (i as u16 * 13 + 29) & mask;
+    }
+    for (i, (cb, cr)) in frame
+        .cb_plane
+        .iter_mut()
+        .zip(&mut frame.cr_plane)
+        .enumerate()
+    {
+        *cb = (i as u16 * 37 + 43) & mask;
+        *cr = (i as u16 * 59 + 53) & mask;
+    }
+    frame
 }
 
 #[cfg(test)]
@@ -383,14 +443,15 @@ pub(super) fn for_each_rust_tile_in_order(
 /// Keep one decoded tile per worker. Each worker claims another tile as soon as
 /// the consumer finishes with its last one, including when decode times differ.
 /// A rejected tile lets the caller retry through its raster-ordered path.
-pub(super) fn for_each_rust_tile(
+/// Prioritize compressed tile sizes on Android when output rows are disjoint.
+pub(super) fn for_each_rust_tile<const PRIORITIZE: bool>(
     data: &[Cow<'_, [u8]>],
     config: &crate::heif::HevcDecoderConfig,
     workers: usize,
     stop: &dyn Stop,
     consume: impl Fn(usize, &crate::hevc::DecodedFrame) -> Result<bool> + Sync,
 ) -> Result<bool> {
-    for_each_rust_tile_with(
+    for_each_rust_tile_with::<_, PRIORITIZE>(
         data,
         config,
         workers,
@@ -401,7 +462,7 @@ pub(super) fn for_each_rust_tile(
 }
 
 /// Give each tile worker its own scratch state for the lifetime of the job.
-pub(super) fn for_each_rust_tile_with<S>(
+pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
     data: &[Cow<'_, [u8]>],
     config: &crate::heif::HevcDecoderConfig,
     workers: usize,
@@ -413,31 +474,81 @@ pub(super) fn for_each_rust_tile_with<S>(
 
     if workers == 1 {
         let mut scratch = prepare();
+        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+        let mut recycled = None;
         for (index, tile_data) in data.iter().enumerate() {
-            if !consume(
-                &mut scratch,
-                index,
-                &decode_rust_tile(config, tile_data, stop)?,
-            )? {
+            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+            let tile =
+                crate::hevc::decode_with_config_reusing(config, tile_data, stop, recycled.take())
+                    .map_err(crate::error::hevc_at)
+                    .at()?;
+            #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
+            let tile = decode_rust_tile(config, tile_data, stop)?;
+            if !consume(&mut scratch, index, &tile)? {
                 return Ok(false);
+            }
+            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+            {
+                recycled = Some(tile);
             }
         }
         return Ok(true);
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    let mut ordered_indices: [u8; 256] = core::array::from_fn(|index| index as u8);
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    let order = if PRIORITIZE
+        && workers >= 7
+        && data.len() / 2 >= workers
+        && data.len() <= ordered_indices.len()
+    {
+        // Start costlier tiles early so a heavy tile is less likely to keep
+        // the remaining workers idle at the end. Keep typical phone grids
+        // on the stack so the schedule doesn't need a scratch allocation.
+        let indices = &mut ordered_indices[..data.len()];
+        indices.sort_unstable_by_key(|&index| {
+            (core::cmp::Reverse(data[usize::from(index)].len()), index)
+        });
+        &indices[..]
+    } else {
+        &[]
+    };
     let next = AtomicUsize::new(0);
     let rejected = AtomicBool::new(false);
     (0..workers)
         .into_par_iter()
         .try_for_each(|_| -> Result<()> {
             let mut scratch = prepare();
+            #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+            let mut recycled = None;
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
+                #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+                let index = order.get(index).copied().map_or(index, usize::from);
                 let Some(tile_data) = data.get(index) else {
                     return Ok(());
                 };
-                let accepted = decode_rust_tile(config, tile_data, stop)
-                    .and_then(|tile| consume(&mut scratch, index, &tile))
+                #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+                let tile = crate::hevc::decode_with_config_reusing(
+                    config,
+                    tile_data,
+                    stop,
+                    recycled.take(),
+                )
+                .map_err(crate::error::hevc_at)
+                .at();
+                #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
+                let tile = decode_rust_tile(config, tile_data, stop);
+                let accepted = tile
+                    .and_then(|tile| {
+                        let accepted = consume(&mut scratch, index, &tile)?;
+                        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+                        {
+                            recycled = Some(tile);
+                        }
+                        Ok(accepted)
+                    })
                     .inspect_err(|_| {
                         next.fetch_max(data.len(), Ordering::Relaxed);
                     })?;
@@ -466,7 +577,7 @@ pub(super) fn assemble_rust_grid(
     // last tile in raster order must win.
     if workers > 1 && tile_width.is_multiple_of(sub_x) && tile_height.is_multiple_of(sub_y) {
         let assembly = Mutex::new(&mut *output);
-        if for_each_rust_tile(data, config, workers, stop, |index, tile| {
+        if for_each_rust_tile::<false>(data, config, workers, stop, |index, tile| {
             // The bitstream can override the container's tile dimensions.
             // An oversized tile may also overlap the next tile.
             if tile.cropped_width() > tile_width || tile.cropped_height() > tile_height {

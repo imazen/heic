@@ -86,6 +86,9 @@ const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const DEQUEUE_POLL_US: i64 = 20_000;
 
+mod async_io;
+use async_io::{AsyncIo, Output as AsyncOutput};
+
 /// Reuse a single drained software codec across requests on the emulator.
 #[cfg(target_arch = "x86_64")]
 static IDLE_GRID_CODEC: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
@@ -102,6 +105,7 @@ struct Cached {
     height: u32,
     bit_depth: u8,
     codec: NonNull<ndk::AMediaCodec>,
+    async_io: Option<AsyncIo>,
     codec_config: Vec<u8>,
     color_format: i32,
     stride: i32,
@@ -137,7 +141,8 @@ unsafe impl Send for Cached {}
 impl Drop for Cached {
     fn drop(&mut self) {
         // SAFETY: the wrapper owns the codec. Stop also accepts a codec
-        // that has already stopped.
+        // that has already stopped. Callback state remains live until delete
+        // returns and Rust drops the fields of this struct.
         unsafe {
             ndk::AMediaCodec_stop(self.codec.as_ptr());
             ndk::AMediaCodec_delete(self.codec.as_ptr());
@@ -206,14 +211,13 @@ impl Inner {
         &mut self,
         config: &HvccParams<'_>,
         stop: &dyn enough::Stop,
-        allow_emulator_software: bool,
+        optimize_stream: bool,
     ) -> Result<bool, BackendError> {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
         #[cfg(target_arch = "x86_64")]
-        let restored = if self.prefer_undrained && allow_emulator_software && self.cached.is_none()
-        {
+        let restored = if self.prefer_undrained && optimize_stream && self.cached.is_none() {
             self.cached = IDLE_GRID_CODEC
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -233,7 +237,8 @@ impl Inner {
             c.width != coded_w
                 || c.height != coded_h
                 || c.bit_depth != bit_depth
-                || (c.emulator_software && !allow_emulator_software)
+                || (c.async_io.is_some() && !optimize_stream)
+                || (c.emulator_software && !optimize_stream)
                 || !c.has_parameter_sets(config.nal_units)
         });
         if !needs_reconfig {
@@ -253,7 +258,7 @@ impl Inner {
         self.cached = Some(build_codec(
             config,
             !self.prefer_undrained,
-            allow_emulator_software,
+            optimize_stream,
         )?);
         Ok(true)
     }
@@ -287,11 +292,11 @@ impl Inner {
         tiles: impl Iterator<Item = &'a [u8]>,
         in_flight: usize,
         stop: &dyn enough::Stop,
-        allow_emulator_software: bool,
+        optimize_stream: bool,
         mut recycle: impl FnMut() -> Option<DecodedFrame>,
         mut consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
-        self.prepare(config, stop, allow_emulator_software)?;
+        self.prepare(config, stop, optimize_stream)?;
         // Only return a drained stream to the backend. If the consumer
         // unwinds while frames are queued, the local codec is dropped.
         let mut cached = self.cached.take().expect("prepared codec");
@@ -339,7 +344,7 @@ impl Inner {
 fn build_codec(
     config: &HvccParams<'_>,
     requires_eos: bool,
-    allow_emulator_software: bool,
+    optimize_stream: bool,
 ) -> Result<Cached, BackendError> {
     let coded_w = config.coded_width.max(config.width);
     let coded_h = config.coded_height.max(config.height);
@@ -348,18 +353,12 @@ fn build_codec(
     let csd0 = heic_core::nal::annexb_parameter_sets(config.nal_units);
     let format = build_format(coded_w, coded_h, bit_depth, &csd0)?;
 
-    let mime = c"video/hevc";
-    // SAFETY: mime is a valid NUL-terminated C string; the NDK copies
-    // the bytes internally.
-    let codec = NonNull::new(unsafe { ndk::AMediaCodec_createDecoderByType(mime.as_ptr()) })
-        .ok_or(BackendError::Unavailable(
-            "AMediaCodec_createDecoderByType(\"video/hevc\") returned null",
-        ))?;
+    let codec = create_default_codec()?;
 
     // Goldfish decodes through the emulator host. Android's decoder runs in
     // the guest and avoids that round trip for grids of independent pictures.
     #[cfg(target_arch = "x86_64")]
-    let software = if allow_emulator_software && !requires_eos && is_goldfish_decoder(codec) {
+    let software = if optimize_stream && !requires_eos && is_goldfish_decoder(codec) {
         // SAFETY: the name is a valid NUL-terminated string.
         NonNull::new(unsafe {
             ndk::AMediaCodec_createCodecByName(c"c2.android.hevc.decoder".as_ptr())
@@ -369,18 +368,15 @@ fn build_codec(
         None
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let software = {
-        let _ = allow_emulator_software;
-        None
-    };
+    let software = None;
     let emulator_software = software.is_some();
-    let codec = if let Some(software) = software {
+    let (codec, async_io) = if let Some(software) = software {
         // SAFETY: the original unconfigured handle is owned here.
         unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
-        software
+        (software, None)
     } else {
-        configure_and_start(codec, &format)?;
-        codec
+        let use_callbacks = cfg!(target_arch = "aarch64") && optimize_stream && !requires_eos;
+        start_default_codec(codec, &format, use_callbacks)?
     };
 
     Ok(Cached {
@@ -388,6 +384,7 @@ fn build_codec(
         height: coded_h,
         bit_depth,
         codec,
+        async_io,
         codec_config: csd0,
         color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
         stride: coded_w as i32,
@@ -399,6 +396,36 @@ fn build_codec(
         #[cfg(target_arch = "x86_64")]
         reusable: false,
     })
+}
+
+fn create_default_codec() -> Result<NonNull<ndk::AMediaCodec>, BackendError> {
+    // SAFETY: the MIME type is a static, NUL-terminated string.
+    NonNull::new(unsafe { ndk::AMediaCodec_createDecoderByType(c"video/hevc".as_ptr()) }).ok_or(
+        BackendError::Unavailable("AMediaCodec_createDecoderByType(\"video/hevc\") returned null"),
+    )
+}
+
+fn start_default_codec(
+    mut codec: NonNull<ndk::AMediaCodec>,
+    format: &FormatHandle,
+    use_callbacks: bool,
+) -> Result<(NonNull<ndk::AMediaCodec>, Option<AsyncIo>), BackendError> {
+    if use_callbacks && let Some(register) = async_io::registration() {
+        let io = AsyncIo::new();
+        // SAFETY: `io` remains live until deletion in this scope or in Cached::drop.
+        if unsafe { io.register(codec, register) } {
+            // configure_and_start deletes the handle on failure.
+            if configure_and_start(codec, format).is_ok() {
+                return Ok((codec, Some(io)));
+            }
+        } else {
+            // SAFETY: the initial, unconfigured handle is owned here.
+            unsafe { ndk::AMediaCodec_delete(codec.as_ptr()) };
+        }
+        codec = create_default_codec()?;
+    }
+    configure_and_start(codec, format)?;
+    Ok((codec, None))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -497,9 +524,10 @@ fn build_format(
             ndk::AMEDIAFORMAT_KEY_HEIGHT,
             coded_h as i32,
         );
+        // This key predates the NDK constant introduced in API 28.
         ndk::AMediaFormat_setBuffer(
             handle.as_ptr(),
-            ndk::AMEDIAFORMAT_KEY_CSD_0,
+            c"csd-0".as_ptr(),
             csd0.as_ptr().cast(),
             csd0.len(),
         );
@@ -601,8 +629,13 @@ fn try_queue_frame(
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
-        // SAFETY: codec is a live AMediaCodec handle.
-        in_idx = unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), timeout) };
+        in_idx = if let Some(io) = &cached.async_io {
+            io.input(timeout)?
+                .map_or(INFO_TRY_AGAIN_LATER, |index| index as isize)
+        } else {
+            // SAFETY: codec is a live AMediaCodec handle.
+            unsafe { ndk::AMediaCodec_dequeueInputBuffer(codec.as_ptr(), timeout) }
+        };
         if in_idx != INFO_TRY_AGAIN_LATER {
             break;
         }
@@ -692,9 +725,29 @@ fn read_frame(
             presentationTimeUs: 0,
             flags: 0,
         };
-        // SAFETY: codec is alive; info is a writable local.
-        let idx = unsafe {
-            ndk::AMediaCodec_dequeueOutputBuffer(codec.as_ptr(), &mut info, DEQUEUE_POLL_US)
+        let idx = if let Some(io) = &cached.async_io {
+            match io.output(DEQUEUE_POLL_US)? {
+                Some(AsyncOutput::Buffer(index, output_info)) => {
+                    info = output_info;
+                    index as isize
+                }
+                Some(AsyncOutput::Format {
+                    color_format,
+                    stride,
+                    slice_height,
+                }) => {
+                    cached.color_format = color_format.unwrap_or(cached.color_format);
+                    cached.stride = stride.unwrap_or(cached.stride);
+                    cached.slice_height = slice_height.unwrap_or(cached.slice_height);
+                    continue;
+                }
+                None => INFO_TRY_AGAIN_LATER,
+            }
+        } else {
+            // SAFETY: codec is alive; info is a writable local.
+            unsafe {
+                ndk::AMediaCodec_dequeueOutputBuffer(codec.as_ptr(), &mut info, DEQUEUE_POLL_US)
+            }
         };
         match idx {
             INFO_TRY_AGAIN_LATER => continue,
@@ -834,168 +887,147 @@ fn unpack_planes(
     let sh = slice_height as usize;
     let w = visible_w as usize;
     let h = visible_h as usize;
+    let luma_sample_bytes = if color_format == COLOR_FORMAT_YUV_P010 {
+        2
+    } else {
+        1
+    };
+    let luma_columns = s / luma_sample_bytes;
 
-    // ── Geometry validation (untrusted SPS crop + HEIF `ispe`) ───────────
-    // The visible region (`width`/`height`), the crop offsets (SPS conformance
-    // window), and the decoder's reported `stride`/`slice_height` come from
-    // three independent sources in a `.heic`.
     if w == 0 || h == 0 {
         return Err(BackendError::Decode(
             "MediaCodec: zero visible dimension".into(),
         ));
     }
 
-    // MediaCodec may emit either the already-cropped (visible) buffer OR the
-    // full coded buffer. If applying the SPS crop offset would run past the
-    // buffer's own rows/cols, the decoder already cropped — so the visible
-    // image starts at the buffer origin and the offset is 0; otherwise the
-    // buffer holds the coded frame and we apply the crop. This makes
-    // example.heic (coded 856 -> decoder emits 854 visible rows, slice_height
-    // 854) read correctly instead of being rejected or reading shifted pixels.
-    // A crop that still doesn't fit after zeroing is genuinely inconsistent
-    // geometry (crafted SPS + mismatched ispe) -> reject, and the dispatcher
-    // falls through to the pure-Rust backend.
-    let cx = if (crop_x as usize).checked_add(w).is_some_and(|r| r <= s) {
+    // Prefer the SPS crop offset when it fits the reported buffer. A codec
+    // that already applied the crop can report only the visible rectangle.
+    let cx = if (crop_x as usize)
+        .checked_add(w)
+        .is_some_and(|right| right <= luma_columns)
+    {
         crop_x as usize
     } else {
         0
     };
-    let cy = if (crop_y as usize).checked_add(h).is_some_and(|r| r <= sh) {
+    let cy = if (crop_y as usize)
+        .checked_add(h)
+        .is_some_and(|bottom| bottom <= sh)
+    {
         crop_y as usize
     } else {
         0
     };
-    if cx + w > s || cy + h > sh {
+    if cx + w > luma_columns || cy + h > sh {
         return Err(BackendError::Decode(format!(
-            "MediaCodec: visible region {w}x{h} at ({cx},{cy}) exceeds output buffer {s}x{sh}"
+            "MediaCodec: visible region {w}x{h} at ({cx},{cy}) exceeds output buffer {luma_columns}x{sh}"
         )));
     }
 
-    let half_w = w / 2;
-    let half_h = h / 2;
+    // A chroma sample still covers the last pixel or row of an odd crop.
+    let chroma_width = w.div_ceil(2);
+    let chroma_height = h.div_ceil(2);
     let chroma_cx = cx / 2;
     let chroma_cy = cy / 2;
 
-    // Maximal byte index a plane read touches; checked so crafted strides /
-    // crops can't wrap. Each closure returns the *last* index (inclusive) for
-    // the given access pattern; we require it to be `< bytes.len()`.
     let buf_len = bytes.len();
-    // Y plane (8-bit): bytes_per_px = 1; (10-bit P010): 2.
-    let y_last = |bpp: usize| -> Option<usize> {
-        // (cy + h - 1) * s + (cx + w - 1) * bpp + (bpp - 1)
-        (cy + h - 1)
-            .checked_mul(s)?
-            .checked_add((cx + w - 1).checked_mul(bpp)?)?
-            .checked_add(bpp - 1)
-    };
-    // Semi-planar chroma (NV12 / NV21 / P010 interleaved): base + last UV pair.
-    // `unit` = bytes per (Cb,Cr) sample-pair element (2 for 8-bit NV12/NV21,
-    // 4 for P010); `hi` = highest byte offset within the last unit touched.
-    // Returns `Some(0)` (a no-op index) when there is no chroma to read so the
-    // caller's `>= buf_len` check passes trivially for empty chroma planes.
-    let uv_semi_last = |unit: usize, hi: usize| -> Option<usize> {
-        if half_w == 0 || half_h == 0 {
-            return Some(0);
-        }
-        let uv_base = s.checked_mul(sh)?;
-        uv_base
-            .checked_add((chroma_cy + half_h - 1).checked_mul(s)?)?
-            .checked_add(chroma_cx.checked_mul(unit)?)?
-            .checked_add((half_w - 1).checked_mul(unit)?)?
-            .checked_add(hi)
-    };
-
-    let chroma_len = half_w * half_h;
-    let (mut y_plane, mut cb_plane, mut cr_plane) = match recycled {
-        Some(mut frame) => {
-            frame.y_plane.resize(w * h, 0);
-            frame.cb_plane.resize(chroma_len, 0);
-            frame.cr_plane.resize(chroma_len, 0);
-            (frame.y_plane, frame.cb_plane, frame.cr_plane)
-        }
-        None => (vec![0; w * h], vec![0; chroma_len], vec![0; chroma_len]),
-    };
-
-    // Helper to surface a uniform OOB error.
     let oob = |what: &str| {
         BackendError::Decode(format!(
             "MediaCodec: {what} read would exceed output buffer (len={buf_len})"
         ))
     };
+    let y_end = (cy + h - 1)
+        .checked_mul(s)
+        .and_then(|row| row.checked_add((cx + w) * luma_sample_bytes))
+        .ok_or_else(|| oob("luma"))?;
+    let chroma_end = |chroma_stride: usize, sample_bytes: usize| -> Option<usize> {
+        let column_end = (chroma_cx + chroma_width).checked_mul(sample_bytes)?;
+        if column_end > chroma_stride {
+            return None;
+        }
+        (chroma_cy + chroma_height - 1)
+            .checked_mul(chroma_stride)?
+            .checked_add(column_end)
+    };
+    let uv_base = s.checked_mul(sh).ok_or_else(|| oob("luma"))?;
+    let semi_planar_end = |sample_bytes: usize| uv_base.checked_add(chroma_end(s, sample_bytes)?);
+    let luma_len = w.checked_mul(h).ok_or_else(|| oob("luma"))?;
+    let chroma_len = chroma_width
+        .checked_mul(chroma_height)
+        .ok_or_else(|| oob("chroma"))?;
+    let (mut y_plane, mut cb_plane, mut cr_plane) = match recycled {
+        Some(mut frame) => {
+            frame.y_plane.resize(luma_len, 0);
+            frame.cb_plane.resize(chroma_len, 0);
+            frame.cr_plane.resize(chroma_len, 0);
+            (frame.y_plane, frame.cb_plane, frame.cr_plane)
+        }
+        None => (vec![0; luma_len], vec![0; chroma_len], vec![0; chroma_len]),
+    };
 
     match color_format {
         COLOR_FORMAT_YUV420_PLANAR | COLOR_FORMAT_YUV420_PACKED_PLANAR => {
-            // I420: Y plane, then U, then V (Cb, Cr separate).
-            // Stride applies to Y; chroma stride = stride / 2.
-            let chroma_stride = s / 2;
-            let u_base = s.checked_mul(sh).ok_or_else(|| oob("planar Y"))?;
-            let v_base = u_base
-                .checked_add(
-                    chroma_stride
-                        .checked_mul(sh / 2)
-                        .ok_or_else(|| oob("planar U"))?,
-                )
+            // I420 has separate U and V planes at half the luma resolution.
+            let chroma_stride = s.div_ceil(2);
+            let v_base = chroma_stride
+                .checked_mul(sh.div_ceil(2))
+                .and_then(|plane_bytes| uv_base.checked_add(plane_bytes))
                 .ok_or_else(|| oob("planar U"))?;
-            // Bounds: Y last byte, and V plane last byte (>= U plane). When
-            // there is no chroma (half_w/half_h == 0) only the Y bound matters.
-            let y_max = y_last(1).ok_or_else(|| oob("planar Y"))?;
-            let v_max = if half_w == 0 || half_h == 0 {
-                0
-            } else {
-                v_base
-                    .checked_add(
-                        (chroma_cy + half_h - 1)
-                            .checked_mul(chroma_stride)
-                            .ok_or_else(|| oob("planar V"))?,
-                    )
-                    .and_then(|x| x.checked_add(chroma_cx + half_w - 1))
-                    .ok_or_else(|| oob("planar V"))?
-            };
-            if y_max >= buf_len || v_max >= buf_len {
+            let v_end = chroma_end(chroma_stride, 1)
+                .and_then(|end| v_base.checked_add(end))
+                .ok_or_else(|| oob("planar V"))?;
+            if y_end > buf_len || v_end > buf_len {
                 return Err(oob("planar"));
             }
             widen_plane(bytes, cy * s + cx, s, &mut y_plane, w);
-            if half_w != 0 && half_h != 0 {
-                let start = chroma_cy * chroma_stride + chroma_cx;
-                widen_plane(bytes, u_base + start, chroma_stride, &mut cb_plane, half_w);
-                widen_plane(bytes, v_base + start, chroma_stride, &mut cr_plane, half_w);
-            }
+            let start = chroma_cy * chroma_stride + chroma_cx;
+            widen_plane(
+                bytes,
+                uv_base + start,
+                chroma_stride,
+                &mut cb_plane,
+                chroma_width,
+            );
+            widen_plane(
+                bytes,
+                v_base + start,
+                chroma_stride,
+                &mut cr_plane,
+                chroma_width,
+            );
         }
         COLOR_FORMAT_YUV420_SEMI_PLANAR
         | COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR
         | COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR
         | COLOR_FORMAT_SEC_NV21_LINEAR => {
-            let y_max = y_last(1).ok_or_else(|| oob("8-bit Y"))?;
-            let uv_max = uv_semi_last(2, 1).ok_or_else(|| oob("8-bit interleaved chroma"))?;
-            if y_max >= buf_len || uv_max >= buf_len {
+            let uv_end = semi_planar_end(2).ok_or_else(|| oob("8-bit interleaved chroma"))?;
+            if y_end > buf_len || uv_end > buf_len {
                 return Err(oob("8-bit semiplanar"));
             }
             widen_plane(bytes, cy * s + cx, s, &mut y_plane, w);
-            if half_w != 0 && half_h != 0 {
-                let (first, second) = if matches!(
-                    color_format,
-                    COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR | COLOR_FORMAT_SEC_NV21_LINEAR
-                ) {
-                    (&mut cr_plane, &mut cb_plane)
-                } else {
-                    (&mut cb_plane, &mut cr_plane)
-                };
-                let start = s * sh + chroma_cy * s + chroma_cx * 2;
-                for (row, (first, second)) in first
-                    .chunks_exact_mut(half_w)
-                    .zip(second.chunks_exact_mut(half_w))
-                    .enumerate()
+            let (first, second) = if matches!(
+                color_format,
+                COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR | COLOR_FORMAT_SEC_NV21_LINEAR
+            ) {
+                (&mut cr_plane, &mut cb_plane)
+            } else {
+                (&mut cb_plane, &mut cr_plane)
+            };
+            let start = uv_base + chroma_cy * s + chroma_cx * 2;
+            for (row, (first, second)) in first
+                .chunks_exact_mut(chroma_width)
+                .zip(second.chunks_exact_mut(chroma_width))
+                .enumerate()
+            {
+                let offset = start + row * s;
+                let interleaved = &bytes[offset..offset + chroma_width * 2];
+                for ((first, second), [a, b]) in first
+                    .iter_mut()
+                    .zip(second)
+                    .zip(interleaved.as_chunks::<2>().0)
                 {
-                    let offset = start + row * s;
-                    let interleaved = &bytes[offset..offset + half_w * 2];
-                    for ((first, second), [a, b]) in first
-                        .iter_mut()
-                        .zip(second)
-                        .zip(interleaved.as_chunks::<2>().0)
-                    {
-                        *first = u16::from(*a);
-                        *second = u16::from(*b);
-                    }
+                    *first = u16::from(*a);
+                    *second = u16::from(*b);
                 }
             }
         }
@@ -1006,9 +1038,8 @@ fn unpack_planes(
             // ZERO low bits — producing garbled output instead of the
             // intended 10-bit sample. `>> 6` is the correct extraction,
             // matching the Windows MF / D3D11VA / VT P010 paths.
-            let y_max = y_last(2).ok_or_else(|| oob("P010 Y"))?;
-            let uv_max = uv_semi_last(4, 3).ok_or_else(|| oob("P010 UV"))?;
-            if y_max >= buf_len || uv_max >= buf_len {
+            let uv_end = semi_planar_end(4).ok_or_else(|| oob("P010 UV"))?;
+            if y_end > buf_len || uv_end > buf_len {
                 return Err(oob("P010"));
             }
             for (row, destination) in y_plane.chunks_exact_mut(w).enumerate() {
@@ -1020,21 +1051,19 @@ fn unpack_planes(
                     *sample = u16::from_le_bytes(*input) >> 6;
                 }
             }
-            if half_w != 0 && half_h != 0 {
-                let start = s * sh + chroma_cy * s + chroma_cx * 4;
-                for (row, (cb, cr)) in cb_plane
-                    .chunks_exact_mut(half_w)
-                    .zip(cr_plane.chunks_exact_mut(half_w))
-                    .enumerate()
+            let start = uv_base + chroma_cy * s + chroma_cx * 4;
+            for (row, (cb, cr)) in cb_plane
+                .chunks_exact_mut(chroma_width)
+                .zip(cr_plane.chunks_exact_mut(chroma_width))
+                .enumerate()
+            {
+                let offset = start + row * s;
+                let input = &bytes[offset..offset + chroma_width * 4];
+                for ((cb, cr), &[cb_lo, cb_hi, cr_lo, cr_hi]) in
+                    cb.iter_mut().zip(cr).zip(input.as_chunks::<4>().0)
                 {
-                    let offset = start + row * s;
-                    let input = &bytes[offset..offset + half_w * 4];
-                    for ((cb, cr), &[cb_lo, cb_hi, cr_lo, cr_hi]) in
-                        cb.iter_mut().zip(cr).zip(input.as_chunks::<4>().0)
-                    {
-                        *cb = u16::from_le_bytes([cb_lo, cb_hi]) >> 6;
-                        *cr = u16::from_le_bytes([cr_lo, cr_hi]) >> 6;
-                    }
+                    *cb = u16::from_le_bytes([cb_lo, cb_hi]) >> 6;
+                    *cr = u16::from_le_bytes([cr_lo, cr_hi]) >> 6;
                 }
             }
         }
@@ -1094,4 +1123,57 @@ fn unpack_cropped_planar_and_interleaved_rows() {
     assert_eq!(frame.y, [318, 319, 320, 321, 326, 327, 328, 329]);
     assert_eq!(frame.cb, [342, 344]);
     assert_eq!(frame.cr, [343, 345]);
+}
+
+#[cfg(test)]
+#[test]
+fn unpack_odd_visible_dimensions_preserves_edge_chroma() {
+    let bytes: Vec<u8> = (0..72).collect();
+    for (format, cb, cr) in [
+        (
+            COLOR_FORMAT_YUV420_PLANAR,
+            [53, 54, 57, 58],
+            [65, 66, 69, 70],
+        ),
+        (
+            COLOR_FORMAT_YUV420_SEMI_PLANAR,
+            [58, 60, 66, 68],
+            [59, 61, 67, 69],
+        ),
+        (
+            COLOR_FORMAT_QCOM_YVU420_SEMI_PLANAR,
+            [59, 61, 67, 69],
+            [58, 60, 66, 68],
+        ),
+    ] {
+        let frame = unpack_planes(&bytes, format, 8, 6, 3, 3, 2, 2, 8, None).unwrap();
+        assert_eq!(frame.y, [18, 19, 20, 26, 27, 28, 34, 35, 36]);
+        assert_eq!(frame.cb, cb, "Cb for format {format:#x}");
+        assert_eq!(frame.cr, cr, "Cr for format {format:#x}");
+    }
+
+    let bytes: Vec<u8> = (300u16..372)
+        .flat_map(|value| (value << 6).to_le_bytes())
+        .collect();
+    let frame = unpack_planes(&bytes, COLOR_FORMAT_YUV_P010, 16, 6, 3, 3, 2, 2, 10, None).unwrap();
+    assert_eq!(frame.y, [318, 319, 320, 326, 327, 328, 334, 335, 336]);
+    assert_eq!(frame.cb, [358, 360, 366, 368]);
+    assert_eq!(frame.cr, [359, 361, 367, 369]);
+
+    let bytes: Vec<u8> = (0..17).collect();
+    let frame = unpack_planes(
+        &bytes,
+        COLOR_FORMAT_YUV420_PLANAR,
+        3,
+        3,
+        3,
+        3,
+        0,
+        0,
+        8,
+        None,
+    )
+    .unwrap();
+    assert_eq!(frame.cb, [9, 10, 11, 12]);
+    assert_eq!(frame.cr, [13, 14, 15, 16]);
 }

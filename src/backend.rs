@@ -356,7 +356,7 @@ impl<'a> TileDecoder<'a> {
         feature = "backend-mediacodec",
         feature = "fast-transpose",
         feature = "parallel",
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         target_os = "android"
     ))]
     pub(crate) fn with_recycled_frames(
@@ -1052,6 +1052,57 @@ mod tests {
 
     #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
     #[test]
+    fn mediacodec_keeps_chroma_at_odd_visible_edges() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/apple-hdr/hdr-sample.heic"),
+            stop,
+        )
+        .unwrap();
+        let grid = container.primary_item().unwrap();
+        let tile_id = container
+            .get_item_references(grid.id, crate::heif::FourCC::DIMG)
+            .into_iter()
+            .next()
+            .unwrap();
+        let tile = container.get_item(tile_id).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        assert!(width.is_multiple_of(2) && height.is_multiple_of(2));
+        let payload = container.get_item_data(tile_id).unwrap();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let full = NativeTileBatch::new()
+            .decode_hevc(&params, &payload, stop)
+            .unwrap();
+        let clipped = NativeTileBatch::new()
+            .decode_hevc(
+                &HvccParams {
+                    width: width - 1,
+                    height: height - 1,
+                    ..params
+                },
+                &payload,
+                stop,
+            )
+            .unwrap();
+        assert_eq!((clipped.width, clipped.height), (width - 1, height - 1));
+        assert_eq!(clipped.y_plane.len(), ((width - 1) * (height - 1)) as usize);
+        assert_eq!(clipped.plane(1), full.plane(1));
+        assert_eq!(clipped.plane(2), full.plane(2));
+        for (row, full_row) in clipped
+            .y_plane
+            .chunks_exact((width - 1) as usize)
+            .zip(full.y_plane.chunks_exact(width as usize))
+        {
+            assert_eq!(row, &full_row[..(width - 1) as usize]);
+        }
+    }
+
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    #[test]
     fn mediacodec_tile_stream_recovers_after_consumer_stops() {
         let stop = &enough::Unstoppable;
         let container = crate::heif::parse(
@@ -1133,6 +1184,8 @@ mod tests {
         drop(backend);
         let mut next_backend = NativeTileBatch::for_grid();
         check_stream(&mut next_backend, 1);
+        // Reuse a drained stream with any input notifications still pending.
+        check_stream(&mut next_backend, 2);
 
         #[cfg(panic = "unwind")]
         {
@@ -1186,12 +1239,30 @@ mod tests {
     }
 
     #[test]
-    fn recommended_includes_rust_when_compiled() {
-        let order = recommended_backends();
-        #[cfg(feature = "backend-rust")]
-        assert!(order.contains(&Backend::Rust));
-        #[cfg(not(feature = "backend-rust"))]
-        assert!(order.is_empty());
+    fn recommended_backends_match_enabled_platform_order() {
+        let expected = [
+            #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
+            Backend::MediaFoundation,
+            #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+            Backend::D3d11va,
+            #[cfg(all(
+                feature = "backend-videotoolbox",
+                any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "visionos"
+                )
+            ))]
+            Backend::VideoToolbox,
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            Backend::MediaCodec,
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            Backend::Vaapi,
+            #[cfg(feature = "backend-rust")]
+            Backend::Rust,
+        ];
+        assert_eq!(recommended_backends(), expected);
     }
 
     /// `extract_sps_metadata` falls through to defaults when given a config

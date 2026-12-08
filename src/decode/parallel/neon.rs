@@ -13,17 +13,43 @@ pub(super) fn convert_pairs<const SHIFT: bool>(
     color: (bool, u8),
     output: &mut [u8],
 ) {
-    convert_pairs_neon::<SHIFT>(token, frame, top, width, color, output);
+    let row_bytes = width * 4;
+    let pairs = output.chunks_exact_mut(row_bytes * 2).map(|pair| {
+        let (first, second) = pair.split_at_mut(row_bytes);
+        [first, second]
+    });
+    convert_pairs_neon::<SHIFT, _>(token, frame, top, width, color, pairs);
+}
+
+/// Write directly into the tile's segments of the final output rows.
+#[cfg(all(target_os = "android", feature = "fast-transpose"))]
+pub(in crate::decode) fn convert_disjoint_pairs(
+    token: NeonToken,
+    frame: &DecodedFrame,
+    color: (bool, u8),
+    rows: &mut [&mut [u8]],
+) {
+    let width = rows[0].len() / 4;
+    let pairs = rows
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .map(|[first, second]| [&mut **first, &mut **second]);
+    if frame.bit_depth == 8 {
+        convert_pairs_neon::<false, _>(token, frame, frame.crop_top, width, color, pairs);
+    } else {
+        convert_pairs_neon::<true, _>(token, frame, frame.crop_top, width, color, pairs);
+    }
 }
 
 #[arcane(import_intrinsics)]
-fn convert_pairs_neon<const SHIFT: bool>(
+fn convert_pairs_neon<'a, const SHIFT: bool, I: Iterator<Item = [&'a mut [u8]; 2]>>(
     _token: NeonToken,
     frame: &DecodedFrame,
     top: u32,
     width: usize,
     (full_range, matrix): (bool, u8),
-    output: &mut [u8],
+    pairs: I,
 ) {
     let (cr_r, cb_g, cr_g, cb_b, y_bias, y_scale, rnd, shr) = get_coefficients(full_range, matrix);
     let cr_r = vdupq_n_s32(cr_r);
@@ -40,8 +66,7 @@ fn convert_pairs_neon<const SHIFT: bool>(
     let left = frame.crop_left as usize;
     let y_stride = frame.y_stride();
     let c_stride = frame.c_stride();
-    let row_bytes = width * 4;
-    for (pair, dst) in output.chunks_exact_mut(row_bytes * 2).enumerate() {
+    for (pair, mut targets) in pairs.enumerate() {
         let y = top as usize + pair * 2;
         let first_y = y * y_stride + left;
         let last_y = first_y + y_stride;
@@ -52,8 +77,6 @@ fn convert_pairs_neon<const SHIFT: bool>(
         ];
         let cb = &frame.cb_plane[chroma..chroma + width / 2];
         let cr = &frame.cr_plane[chroma..chroma + width / 2];
-        let (dst_top, dst_bottom) = dst.split_at_mut(row_bytes);
-        let mut targets = [dst_top, dst_bottom];
         for (column, (cb, cr)) in cb
             .as_chunks::<4>()
             .0
@@ -111,11 +134,12 @@ fn packed_neon_pairs_match_row_conversion() {
     use super::convert_420_rgba_rows;
     use archmage::SimdToken;
 
-    let token = NeonToken::summon().expect("Apple Silicon has NEON");
+    let token = NeonToken::summon().expect("NEON is required on this target");
     const WIDTH: usize = 40;
     const HEIGHT: usize = 4;
-    let mut expected = [0; WIDTH * HEIGHT * 4];
-    let mut actual = [0; WIDTH * HEIGHT * 4];
+    const ROW_BYTES: usize = WIDTH * 4;
+    let mut expected = [0; ROW_BYTES * HEIGHT];
+    let mut actual = [0; ROW_BYTES * HEIGHT];
     for depth in [8, 10, 12] {
         let mut frame = DecodedFrame::with_params(48, 8, depth, 1).unwrap();
         frame.crop_left = 2;
@@ -139,7 +163,11 @@ fn packed_neon_pairs_match_row_conversion() {
                     2,
                     color,
                     false,
-                    expected.chunks_exact_mut(WIDTH * 4),
+                    expected
+                        .as_chunks_mut::<ROW_BYTES>()
+                        .0
+                        .iter_mut()
+                        .map(|row| row.as_mut_slice()),
                 );
                 if depth == 8 {
                     convert_pairs::<false>(token, &frame, 2, WIDTH, color, &mut actual);
@@ -147,6 +175,19 @@ fn packed_neon_pairs_match_row_conversion() {
                     convert_pairs::<true>(token, &frame, 2, WIDTH, color, &mut actual);
                 }
                 assert!(actual == expected, "{depth} bit, {color:?}");
+                #[cfg(all(target_os = "android", feature = "fast-transpose"))]
+                {
+                    let mut padded = [[0xa5; ROW_BYTES + 8]; HEIGHT];
+                    let mut rows = padded.each_mut().map(|row| &mut row[4..ROW_BYTES + 4]);
+                    frame.crop_top = 2;
+                    convert_disjoint_pairs(token, &frame, color, &mut rows);
+                    frame.crop_top = 0;
+                    for (row, expected) in padded.iter().zip(expected.as_chunks::<ROW_BYTES>().0) {
+                        assert_eq!(&row[4..ROW_BYTES + 4], expected, "{depth} bit, {color:?}");
+                        assert_eq!(row[..4], [0xa5; 4]);
+                        assert_eq!(row[ROW_BYTES + 4..], [0xa5; 4]);
+                    }
+                }
             }
         }
     }

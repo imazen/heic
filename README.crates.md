@@ -124,7 +124,7 @@ let output = DecoderConfig::new()
 | `backend-rust` | no | Pure-Rust HEVC decoder. Always available; runs on every target. |
 | `backend-mediafoundation` | no | Windows Media Foundation HEVC MFT (requires HEVC Video Extensions). |
 | `backend-videotoolbox` | no | Apple VideoToolbox HEVC decoder (macOS / iOS / tvOS / visionOS). |
-| `backend-mediacodec` | no | Android NDK `AMediaCodec` HEVC decoder (API 21+). |
+| `backend-mediacodec` | no | Android NDK `AMediaCodec` HEVC decoder (API 21+, with API 28+ required on x86-64). |
 | `backend-vaapi` | no | Linux libva HEVC decoder (runtime FFI implemented; needs a GPU + VA-API driver at runtime). |
 | `backend-d3d11va` | no | Windows D3D11 DXVA HEVC decoder (runtime FFI implemented; needs an HEVC-capable GPU at runtime). |
 | `std` | yes | Standard library support and runtime SIMD feature detection on supported targets. Disable default features for `no_std + alloc`. |

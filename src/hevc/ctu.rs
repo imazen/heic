@@ -12,9 +12,6 @@ use core::sync::atomic::AtomicU32;
 #[cfg(feature = "std")]
 use core::sync::atomic::Ordering;
 
-/// Set to true to enable verbose debug tracing to stderr
-const DEBUG_TRACE: bool = false;
-
 /// Set to true to enable WPP-specific debug tracing
 #[allow(dead_code)]
 const WPP_TRACE: bool = false;
@@ -42,7 +39,7 @@ macro_rules! debug_trace {
 }
 
 use super::cabac::{CabacDecoder, ContextModel, INIT_VALUES, context};
-use super::debug;
+use super::debug::{self, DEBUG_TRACE};
 use super::inter::{
     self, CollocatedFrame, MergePuParams, MotionVector, MvContext, PbMotion, PbMotionCoding,
     RefPicLists,
@@ -778,8 +775,9 @@ impl<'a> SliceContext<'a> {
         frame: &mut DecodedFrame,
         stop: &dyn enough::Stop,
     ) -> Result<()> {
-        // Initialize CABAC tracker for debugging
-        debug::init_tracker();
+        if DEBUG_TRACE {
+            debug::init_tracker();
+        }
 
         let ctb_size = self.sps.ctb_size();
         let pic_width_in_ctbs = self.sps.pic_width_in_ctbs();
@@ -992,9 +990,10 @@ impl<'a> SliceContext<'a> {
             let x_ctb = self.ctb_x * ctb_size;
             let y_ctb = self.ctb_y * ctb_size;
 
-            // Track CTU position for debugging
             let (byte_pos, _, _) = self.cabac.get_position();
-            debug::track_ctu_start(ctu_count, byte_pos);
+            if DEBUG_TRACE {
+                debug::track_ctu_start(ctu_count, byte_pos);
+            }
 
             // CTU-CK trace for per-CTU comparison with dec265
             #[cfg(feature = "std")]

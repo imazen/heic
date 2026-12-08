@@ -10,6 +10,9 @@ use zenpixels::{Orientation, PixelFormat, PixelView, PixelViewMut};
 #[cfg(target_arch = "wasm32")]
 use archmage::{SimdToken, Wasm128Token};
 
+#[cfg(all(target_arch = "aarch64", target_os = "android"))]
+use archmage::{NeonToken, SimdToken};
+
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
@@ -22,13 +25,18 @@ use archmage::{SimdToken, X64V3Token};
 ))]
 mod x86;
 
-use super::parallel::for_each_rust_tile;
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "aarch64", target_os = "android"),
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
 ))]
-use super::parallel::{convert_420_rgba_rows, for_each_rust_tile_with};
-use super::parallel::{convert_420_to_rgba, grid_tile_workers};
+use super::parallel::convert_420_rgba_rows;
+use super::parallel::{
+    convert_420_to_rgba, for_each_rust_tile, for_each_rust_tile_with, grid_tile_workers,
+};
 use crate::heif::{ColorInfo, HevcDecoderConfig, Transform};
 use crate::hevc::{bitstream, params};
 use crate::{Backend, DecodeOutput, HeicError, Limits, PixelLayout, Result};
@@ -48,7 +56,7 @@ fn supports_native_backend(backend: Option<&Backend>) -> bool {
         #[cfg(all(target_os = "windows", feature = "backend-d3d11va"))]
         Some(Backend::D3d11va) => true,
         #[cfg(all(
-            target_arch = "x86_64",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
             target_os = "android",
             feature = "backend-mediacodec"
         ))]
@@ -78,11 +86,94 @@ fn has_packed_transpose() -> bool {
     true
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    return matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270)
+        && X64V3Token::summon().is_some();
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    return matches!(
+        orientation,
+        Orientation::Identity | Orientation::Rotate90 | Orientation::Rotate270
+    ) && NeonToken::summon().is_some();
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "android"),
+    )))]
+    {
+        let _ = orientation;
+        false
+    }
+}
+
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "aarch64", target_os = "android"),
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
 ))]
 type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
+
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "aarch64", target_os = "android"),
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
+enum RowPlacement {
+    Identity,
+    #[cfg(target_arch = "x86_64")]
+    Rotated(X64V3Token),
+}
+
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "aarch64", target_os = "android"),
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
+impl RowPlacement {
+    fn for_grid(orientation: Orientation, workers: usize) -> Option<(Self, usize)> {
+        // Wasm benefits from disjoint output rows only at high worker counts.
+        let identity_workers = if cfg!(target_arch = "wasm32") {
+            24
+        } else if cfg!(target_os = "linux") {
+            7
+        } else if cfg!(target_os = "android") {
+            1
+        } else {
+            8
+        };
+        match orientation {
+            Orientation::Identity if workers >= identity_workers => {
+                #[cfg(target_arch = "wasm32")]
+                Wasm128Token::summon()?;
+                Some((Self::Identity, identity_workers))
+            }
+            #[cfg(target_arch = "x86_64")]
+            Orientation::Rotate90 | Orientation::Rotate270 => {
+                // Whole-tile placement avoids strip overhead at intermediate Linux counts.
+                let rotation_workers = if workers == 1 {
+                    1
+                } else if cfg!(target_os = "linux") {
+                    24
+                } else {
+                    8
+                };
+                if workers < rotation_workers {
+                    return None;
+                }
+                Some((Self::Rotated(X64V3Token::summon()?), rotation_workers))
+            }
+            _ => None,
+        }
+    }
+}
 
 pub(super) struct Grid {
     width: u32,
@@ -152,14 +243,27 @@ impl Grid {
             .saturating_sub(bytes);
         let workers = grid_tile_workers((self.tile_width, self.tile_height), scratch, max_threads)
             .min(tiles.len());
-        if workers < 2 {
+        let use_native = supports_native_backend(backends.first());
+        if workers == 0 || workers == 1 && (use_native || !supports_serial_grid(self.orientation)) {
             return Ok(None);
         }
-
-        let use_native = supports_native_backend(backends.first());
+        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+        if workers == 1
+            && scratch
+                < crate::DecoderConfig::estimate_memory(
+                    self.tile_width,
+                    self.tile_height,
+                    PixelLayout::Rgba8,
+                )
+        {
+            return Ok(None);
+        }
+        let use_rotation_strips = self.orientation != Orientation::Identity
+            && ((cfg!(target_arch = "wasm32") && workers >= 16)
+                || (cfg!(all(target_arch = "aarch64", target_os = "android")) && !use_native));
         #[cfg(any(
             all(
-                target_arch = "x86_64",
+                any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
                 feature = "backend-mediacodec"
             ),
@@ -193,6 +297,52 @@ impl Grid {
             return Ok(None);
         }
 
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(target_arch = "aarch64", target_os = "android"),
+            all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            )
+        ))]
+        let row_placement = if use_native {
+            None
+        } else {
+            RowPlacement::for_grid(self.orientation, workers).and_then(|(placement, minimum)| {
+                let horizontal_tiles = match placement {
+                    RowPlacement::Identity => self.columns,
+                    #[cfg(target_arch = "x86_64")]
+                    RowPlacement::Rotated(_) => self.rows,
+                };
+                let row_count = u64::from(out_height) * u64::from(horizontal_tiles);
+                let row_bytes = row_count.saturating_mul(core::mem::size_of::<&mut [u8]>() as u64);
+                let tile_bytes = (tiles.len() as u64)
+                    .saturating_mul(core::mem::size_of::<TileRows<'_>>() as u64);
+                let row_scratch = scratch.saturating_sub(row_bytes.saturating_add(tile_bytes));
+                let row_workers = grid_tile_workers(
+                    (self.tile_width, self.tile_height),
+                    row_scratch,
+                    max_threads,
+                )
+                .min(tiles.len());
+                let fits = workers != 1
+                    || row_scratch
+                        >= crate::DecoderConfig::estimate_memory(
+                            self.tile_width,
+                            self.tile_height,
+                            PixelLayout::Rgba8,
+                        );
+                (fits && row_workers >= minimum).then_some((placement, row_workers))
+            })
+        };
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        if workers == 1 && row_placement.is_none() {
+            return Ok(None);
+        }
+
         let len = usize::try_from(bytes)
             .map_err(|_| at!(HeicError::LimitExceeded("packed grid size overflows usize")))?;
         let mut output =
@@ -214,76 +364,78 @@ impl Grid {
                     || rendition.is_some()
                     || (tile.full_range, tile.matrix_coeffs) == (full_range, matrix))
         };
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows")
-        ))]
-        if !use_native && workers >= 8 {
-            // Reserve the row views alongside the output and active tile buffers.
-            let rotation = if cfg!(target_os = "windows")
-                && matches!(
-                    self.orientation,
-                    Orientation::Rotate90 | Orientation::Rotate270
-                ) {
-                X64V3Token::summon()
-            } else {
-                None
-            };
-            let horizontal_tiles = if rotation.is_some() {
-                self.rows
-            } else {
-                self.columns
-            };
-            let row_count = u64::from(out_height) * u64::from(horizontal_tiles);
-            let row_bytes = row_count.saturating_mul(core::mem::size_of::<&mut [u8]>() as u64);
-            let tile_bytes =
-                (tiles.len() as u64).saturating_mul(core::mem::size_of::<TileRows<'_>>() as u64);
-            let row_scratch = scratch.saturating_sub(row_bytes.saturating_add(tile_bytes));
-            let row_workers = grid_tile_workers(
-                (self.tile_width, self.tile_height),
-                row_scratch,
-                max_threads,
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(target_arch = "aarch64", target_os = "android"),
+            all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
             )
-            .min(tiles.len());
-
-            if row_workers >= 8 && (self.orientation == Orientation::Identity || rotation.is_some())
-            {
-                let tile_rows = self.split_tile_rows(&mut output, stride, tiles.len(), stop)?;
-                let complete = if let Some(token) = rotation {
-                    for_each_rust_tile_with(
-                        tiles,
-                        config,
-                        row_workers,
-                        stop,
-                        Vec::new,
-                        |scratch, index, tile| {
-                            let mut rows = tile_rows[index]
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            let width = rows.len();
-                            let height = rows[0].len() / 4;
-                            if !valid_tile(index, tile, width as u32, height as u32) {
-                                return Ok(false);
-                            }
-                            x86::convert_rotated_tile(
-                                token,
-                                tile,
-                                self.orientation,
-                                (full_range, matrix),
-                                &mut rows,
-                                scratch,
-                            )?;
-                            Ok(true)
-                        },
-                    )?
-                } else {
-                    for_each_rust_tile(tiles, config, row_workers, stop, |index, tile| {
+        ))]
+        if let Some((placement, row_workers)) = row_placement {
+            let tile_rows = self.split_tile_rows(&mut output, stride, tiles.len(), stop)?;
+            let complete = match placement {
+                #[cfg(target_arch = "x86_64")]
+                RowPlacement::Rotated(token) => for_each_rust_tile_with::<_, false>(
+                    tiles,
+                    config,
+                    row_workers,
+                    stop,
+                    Vec::new,
+                    |scratch, index, tile| {
+                        let mut rows = tile_rows[index]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let width = rows.len();
+                        let height = rows[0].len() / 4;
+                        if !valid_tile(index, tile, width as u32, height as u32) {
+                            return Ok(false);
+                        }
+                        x86::convert_rotated_tile(
+                            token,
+                            tile,
+                            self.orientation,
+                            (full_range, matrix),
+                            &mut rows,
+                            scratch,
+                        )?;
+                        Ok(true)
+                    },
+                )?,
+                RowPlacement::Identity => {
+                    for_each_rust_tile::<true>(tiles, config, row_workers, stop, |index, tile| {
                         let mut rows = tile_rows[index]
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
                         let width = (rows[0].len() / 4) as u32;
                         if !valid_tile(index, tile, width, rows.len() as u32) {
                             return Ok(false);
+                        }
+                        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+                        if width.is_multiple_of(8)
+                            && rows.len().is_multiple_of(2)
+                            && let Some(token) = X64V3Token::summon()
+                        {
+                            x86::convert_identity_tile(
+                                token,
+                                tile,
+                                (full_range, matrix),
+                                &mut rows,
+                            );
+                            return Ok(true);
+                        }
+                        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+                        if width.is_multiple_of(8)
+                            && rows.len().is_multiple_of(2)
+                            && let Some(token) = NeonToken::summon()
+                        {
+                            super::parallel::neon::convert_disjoint_pairs(
+                                token,
+                                tile,
+                                (full_range, matrix),
+                                &mut rows,
+                            );
+                            return Ok(true);
                         }
                         convert_420_rgba_rows(
                             tile,
@@ -294,15 +446,15 @@ impl Grid {
                         );
                         Ok(true)
                     })?
-                };
-                drop(tile_rows);
-                return Ok(complete.then_some(DecodeOutput {
-                    data: output,
-                    width: out_width,
-                    height: out_height,
-                    layout: PixelLayout::Rgba8,
-                }));
-            }
+                }
+            };
+            drop(tile_rows);
+            return Ok(complete.then_some(DecodeOutput {
+                data: output,
+                width: out_width,
+                height: out_height,
+                layout: PixelLayout::Rgba8,
+            }));
         }
         let mut remainder = output.as_mut_slice();
         let mut bands = Vec::with_capacity(band_count as usize);
@@ -351,7 +503,15 @@ impl Grid {
                 return Ok(true);
             }
 
-            let len = width as usize * height as usize * 4;
+            // Keep the packed intermediate small when several workers rotate
+            // tiles. Each strip occupies its own columns in the band.
+            const ROTATION_STRIP_ROWS: u32 = 32;
+            let strip_rows = if use_rotation_strips {
+                height.min(ROTATION_STRIP_ROWS)
+            } else {
+                height
+            };
+            let len = width as usize * strip_rows as usize * 4;
             let mut fresh;
             let packed = if let Some(buffer) = scratch {
                 if buffer.len() < len {
@@ -366,49 +526,57 @@ impl Grid {
                     .map_err(|()| at!(HeicError::OutOfMemory))?;
                 &mut fresh
             };
-            convert_420_to_rgba(
-                tile,
-                tile.crop_top,
-                width as usize,
-                (full_range, matrix),
-                false,
-                packed,
-            );
-
-            let (band, dest_x, dest_width, dest_height) = match self.orientation {
-                Orientation::Rotate90 => (col, self.height - y - height, height, width),
-                Orientation::Rotate270 => (band_index(col), y, height, width),
-                _ => (row, x, width, height),
-            };
-            let mut band = bands[band as usize]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
             let format = &PixelFormat::RGBA8_SRGB;
-            let source = PixelView::new(packed, width, height, width as usize * 4, format)
+            for strip in (0..height).step_by(strip_rows as usize) {
+                let rows = (height - strip).min(strip_rows);
+                let rgba = &mut packed[..width as usize * rows as usize * 4];
+                convert_420_to_rgba(
+                    tile,
+                    tile.crop_top + strip,
+                    width as usize,
+                    (full_range, matrix),
+                    false,
+                    rgba,
+                );
+
+                let (band, dest_x, dest_width, dest_height) = match self.orientation {
+                    Orientation::Rotate90 => (col, self.height - y - strip - rows, rows, width),
+                    Orientation::Rotate270 => (band_index(col), y + strip, rows, width),
+                    _ => (row, x, width, rows),
+                };
+                let mut band = bands[band as usize]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let source = PixelView::new(rgba, width, rows, width as usize * 4, format)
+                    .map_err(|_| {
+                        at!(HeicError::InvalidData(
+                            "Invalid packed grid tile dimensions"
+                        ))
+                    })?;
+                let mut dest = PixelViewMut::new(
+                    &mut band[dest_x as usize * 4..],
+                    dest_width,
+                    dest_height,
+                    stride,
+                    format,
+                )
                 .map_err(|_| {
                     at!(HeicError::InvalidData(
-                        "Invalid packed grid tile dimensions"
+                        "Invalid packed grid output dimensions"
                     ))
                 })?;
-            let mut dest = PixelViewMut::new(
-                &mut band[dest_x as usize * 4..],
-                dest_width,
-                dest_height,
-                stride,
-                format,
-            )
-            .map_err(|_| {
-                at!(HeicError::InvalidData(
-                    "Invalid packed grid output dimensions"
-                ))
-            })?;
-            zenpixels_convert::orient::apply_orientation_into(&source, self.orientation, &mut dest)
+                zenpixels_convert::orient::apply_orientation_into(
+                    &source,
+                    self.orientation,
+                    &mut dest,
+                )
                 .map_err(|_| at!(HeicError::InvalidData("Packed grid tile placement failed")))?;
+            }
             Ok(true)
         };
         #[cfg(any(
             all(
-                target_arch = "x86_64",
+                any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
                 feature = "backend-mediacodec"
             ),
@@ -431,7 +599,7 @@ impl Grid {
         };
         #[cfg(not(any(
             all(
-                target_arch = "x86_64",
+                any(target_arch = "x86_64", target_arch = "aarch64"),
                 target_os = "android",
                 feature = "backend-mediacodec"
             ),
@@ -441,27 +609,23 @@ impl Grid {
             )
         )))]
         let native = None;
+        let reuse_packed_tile =
+            use_rotation_strips || cfg!(all(target_arch = "x86_64", target_os = "windows"));
         let complete = if let Some(complete) = native {
             complete
+        } else if reuse_packed_tile {
+            for_each_rust_tile_with::<_, false>(
+                tiles,
+                config,
+                workers,
+                stop,
+                Vec::new,
+                |scratch, index, tile| place_tile(Some(scratch), index, tile),
+            )?
         } else {
-            // Windows x86-64 benefits from rebuilding packed scratch only as needed.
-            #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-            {
-                for_each_rust_tile_with(
-                    tiles,
-                    config,
-                    workers,
-                    stop,
-                    Vec::new,
-                    |scratch, index, tile| place_tile(Some(scratch), index, tile),
-                )?
-            }
-            #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
-            {
-                for_each_rust_tile(tiles, config, workers, stop, |index, tile| {
-                    place_tile(None, index, tile)
-                })?
-            }
+            for_each_rust_tile::<false>(tiles, config, workers, stop, |index, tile| {
+                place_tile(None, index, tile)
+            })?
         };
         drop(bands);
         Ok(complete.then_some(DecodeOutput {
@@ -476,7 +640,7 @@ impl Grid {
     /// On MediaCodec, a finished tile can supply its planes to the next readback.
     #[cfg(any(
         all(
-            target_arch = "x86_64",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
             target_os = "android",
             feature = "backend-mediacodec"
         ),
@@ -536,9 +700,13 @@ impl Grid {
         })
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+    #[cfg(any(
+        target_arch = "wasm32",
+        all(target_arch = "aarch64", target_os = "android"),
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )
     ))]
     fn split_tile_rows<'a>(
         &self,
@@ -647,17 +815,21 @@ fn packed_grid_matches_full_frame_in_each_orientation() {
         any(target_os = "linux", target_os = "windows")
     ))]
     for (columns, rows) in [(4, 2), (1, 8), (8, 1)] {
-        assert_packed_grid_matches_full_frame(columns, rows);
+        assert_packed_grid_matches_full_frame(columns, rows, 8);
     }
     #[cfg(not(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "windows")
     )))]
-    assert_packed_grid_matches_full_frame(2, 2);
+    assert_packed_grid_matches_full_frame(2, 2, 4);
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    assert_packed_grid_matches_full_frame(4, 4, 8);
+    #[cfg(target_arch = "wasm32")]
+    assert_packed_grid_matches_full_frame(6, 4, 24);
 }
 
 #[cfg(all(test, feature = "backend-rust"))]
-fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32) {
+fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize) {
     use crate::heif::{self, FourCC};
     use crate::hevc::{self, transforms::DecodedFrameTransformExt};
     use enough::Unstoppable;
@@ -673,12 +845,11 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32) {
     let first = container.get_item(ids[0]).unwrap();
     let config = first.hevc_config.as_ref().unwrap();
     let (tile_width, tile_height) = first.dimensions.unwrap();
-    let workers = (columns * rows) as usize;
     let (width, height) = (columns * tile_width - 6, rows * tile_height - 10);
     let tiles: Vec<_> = ids
         .iter()
         .cycle()
-        .take(workers)
+        .take((columns * rows) as usize)
         .map(|&id| container.get_item_data(id).unwrap())
         .collect();
     let mut raster =
@@ -711,6 +882,16 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32) {
         Orientation::Rotate90,
         Orientation::Rotate270,
     ] {
+        #[cfg(target_arch = "wasm32")]
+        if orientation == Orientation::Identity && workers == 24 {
+            assert_eq!(
+                matches!(
+                    RowPlacement::for_grid(orientation, workers),
+                    Some((RowPlacement::Identity, 24))
+                ),
+                Wasm128Token::summon().is_some()
+            );
+        }
         let grid = Grid::new(
             (width, height),
             (tile_width, tile_height),
@@ -747,6 +928,32 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32) {
         };
         assert_eq!((output.width, output.height), (w, h));
         assert!(output.data == expected, "{orientation:?}");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+        assert!(supports_serial_grid(orientation));
+        if supports_serial_grid(orientation) {
+            let decode = |limits| {
+                grid.try_decode(
+                    config,
+                    &tiles,
+                    rendition,
+                    &[Backend::Rust],
+                    limits,
+                    Some(1),
+                    &Unstoppable,
+                )
+                .unwrap()
+            };
+            let serial = decode(&super::DEFAULT_LIMITS).expect("one worker can place packed tiles");
+            assert_eq!((serial.width, serial.height), (w, h));
+            assert!(serial.data == expected, "{orientation:?}, one worker");
+
+            let output_only_limit = Limits {
+                max_memory_bytes: Some(u64::from(w) * u64::from(h) * 4),
+                ..Limits::default()
+            };
+            assert!(decode(&output_only_limit).is_none());
+        }
     }
 }
 
@@ -759,7 +966,7 @@ fn primary_rgba_request_uses_packed_grid() {
 #[cfg(all(
     test,
     all(
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         target_os = "android",
         feature = "backend-mediacodec"
     )
@@ -794,7 +1001,7 @@ fn d3d11va_primary_rgba_request_uses_packed_grid() {
             any(feature = "backend-mediafoundation", feature = "backend-d3d11va")
         ),
         all(
-            target_arch = "x86_64",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
             target_os = "android",
             feature = "backend-mediacodec"
         )

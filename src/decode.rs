@@ -268,10 +268,13 @@ pub(crate) fn decode_primary_pulse(
                     #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
                     packed_orientation: if layout == Some(PixelLayout::Rgba8)
                         && alpha_id.is_none()
-                        && max_threads != Some(1)
                         && packed_grid::supports_backend(backends.first())
                     {
                         packed_grid::orientation(&primary_item.transforms, apply_orientation)
+                            .filter(|&orientation| {
+                                max_threads != Some(1)
+                                    || packed_grid::supports_serial_grid(orientation)
+                            })
                     } else {
                         None
                     },

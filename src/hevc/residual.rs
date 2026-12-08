@@ -643,7 +643,7 @@ pub fn decode_residual(
             buffer.set(x, y, level);
 
             // Track large coefficients (indicates CABAC desync).
-            if level.abs() > 500 {
+            if debug::DEBUG_TRACE && level.abs() > 500 {
                 let (_byte_pos, _, _) = cabac.get_position();
                 debug::track_large_coeff(_byte_pos);
             }

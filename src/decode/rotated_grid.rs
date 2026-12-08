@@ -82,7 +82,7 @@ impl Grid {
         let mut decoder = TileDecoder::new(backends, data.len() > 1);
         self.assemble(config.bit_depth_luma_minus8 + 8, |place| {
             if decoder.uses_rust() {
-                return for_each_rust_tile(data, config, workers, stop, place);
+                return for_each_rust_tile::<false>(data, config, workers, stop, place);
             }
             let mut complete = true;
             decoder.for_each_tile(config, data, tile_size, scratch, stop, |index, tile| {
@@ -295,7 +295,7 @@ fn rotating_grid_tiles_matches_rotating_the_assembled_frame() {
             let actual = pool
                 .install(|| {
                     grid.assemble(depth, |place| {
-                        for_each_rust_tile(&tiles, config, workers, &Unstoppable, place)
+                        for_each_rust_tile::<false>(&tiles, config, workers, &Unstoppable, place)
                     })
                 })
                 .unwrap()

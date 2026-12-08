@@ -61,7 +61,7 @@ pub fn decode(data: &[u8]) -> Result<DecodedFrame> {
 pub(crate) fn decode_with_stop(data: &[u8], stop: &dyn enough::Stop) -> Result<DecodedFrame> {
     // Parse NAL units
     let nal_units = bitstream::parse_nal_units(data)?;
-    decode_nal_units(&nal_units, stop)
+    decode_nal_units(&nal_units, stop, None)
 }
 
 /// Decode HEVC from HEIC container (config + image data)
@@ -84,6 +84,16 @@ pub fn decode_with_config_stop(
     image_data: &[u8],
     stop: &dyn enough::Stop,
 ) -> Result<DecodedFrame> {
+    decode_with_config_reusing(config, image_data, stop, None)
+}
+
+/// Reuse an owned still-image frame only when it matches the next coded geometry.
+pub(crate) fn decode_with_config_reusing(
+    config: &HevcDecoderConfig,
+    image_data: &[u8],
+    stop: &dyn enough::Stop,
+    recycled: Option<DecodedFrame>,
+) -> Result<DecodedFrame> {
     stop.check()
         .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
     let mut nal_units = Vec::new();
@@ -100,7 +110,7 @@ pub fn decode_with_config_stop(
     let mut slice_nals = bitstream::parse_length_prefixed_ext(image_data, length_size)?;
     nal_units.append(&mut slice_nals);
 
-    decode_nal_units(&nal_units, stop)
+    decode_nal_units(&nal_units, stop, recycled)
 }
 
 /// Get image info from HEIC config
@@ -125,6 +135,7 @@ pub fn get_info_from_config(config: &HevcDecoderConfig) -> Result<ImageInfo> {
 fn decode_nal_units(
     nal_units: &[bitstream::NalUnit<'_>],
     stop: &dyn enough::Stop,
+    recycled: Option<DecodedFrame>,
 ) -> Result<DecodedFrame> {
     // Find and parse parameter sets
     let mut _vps = None;
@@ -166,13 +177,31 @@ fn decode_nal_units(
     }
 
     // Create frame buffer with actual bit depth and chroma format from SPS
-    let mut frame = DecodedFrame::with_params(
-        sps.pic_width_in_luma_samples,
-        sps.pic_height_in_luma_samples,
-        sps.bit_depth_y(),
-        sps.chroma_format_idc,
-    )
-    .map_err(|e| at!(HevcError::from(e)))?;
+    let bit_depth = sps.bit_depth_y();
+    let chroma_format = sps.chroma_format_idc;
+    let recycled = recycled.filter(|frame| {
+        (
+            frame.width,
+            frame.height,
+            frame.bit_depth,
+            frame.chroma_format,
+        ) == (w, h, bit_depth, chroma_format)
+    });
+    let mut frame = match recycled {
+        Some(mut frame) => {
+            frame.y_plane.fill(picture::UNINIT_SAMPLE);
+            frame.cb_plane.fill(picture::UNINIT_SAMPLE);
+            frame.cr_plane.fill(picture::UNINIT_SAMPLE);
+            frame.deblock_flags.fill(0);
+            frame.qp_map.fill(0);
+            frame.set_crop(0, 0, 0, 0);
+            frame.alpha_plane = None;
+            frame.alpha_bit_depth = None;
+            frame
+        }
+        None => DecodedFrame::with_params(w, h, bit_depth, chroma_format)
+            .map_err(|e| at!(HevcError::from(e)))?,
+    };
     frame.full_range = sps.video_full_range_flag;
     frame.matrix_coeffs = sps.matrix_coeffs;
     frame.color_primaries = sps.color_primaries;
@@ -945,6 +974,31 @@ fn decode_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_tile_has_fresh_pixels_and_still_rejects_missing_slice() {
+        let stop = &enough::Unstoppable;
+        let container =
+            crate::heif::parse(include_bytes!("../../testdata/features/grid.heic"), stop).unwrap();
+        let primary = container.primary_item().unwrap();
+        let ids = container.get_item_references(primary.id, crate::heif::FourCC::DIMG);
+        let first = container.get_item(ids[0]).unwrap();
+        let config = first.hevc_config.as_ref().unwrap();
+        let first = container.get_item_data(ids[0]).unwrap();
+        let second = container.get_item_data(ids[1]).unwrap();
+        let previous = decode_with_config_stop(config, &first, stop).unwrap();
+        let luma = previous.y_plane.as_ptr();
+        let expected = decode_with_config_stop(config, &second, stop).unwrap();
+        let next = decode_with_config_reusing(config, &second, stop, Some(previous)).unwrap();
+        assert_eq!(next.y_plane.as_ptr(), luma);
+        assert!(next.y_plane == expected.y_plane);
+        assert!(next.cb_plane == expected.cb_plane);
+        assert!(next.cr_plane == expected.cr_plane);
+
+        let err = decode_with_config_reusing(config, &[], stop, Some(next)).unwrap_err();
+        assert!(matches!(err.error(), HevcError::InvalidBitstream(message)
+            if *message == "incomplete decode: undecoded luma samples remain (truncated bitstream)"));
+    }
 
     fn origin_file(err: &At<HevcError>) -> alloc::string::String {
         let loc = err
