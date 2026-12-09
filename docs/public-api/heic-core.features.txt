@@ -17,8 +17,8 @@
 
 ## items (2 lines)
 
-pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::raster::PlanarView<'_>, error::HevcError>
-pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::raster::PlanarView<'_>, error::HevcError>
+pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::planar::PlanarView<'_>, error::HevcError>
+pub fn frame::DecodedFrame::planes(&self) -> core::result::Result<zenpixels::planar::PlanarView<'_>, error::HevcError>
 
 ## trait impls (2 types)
 
