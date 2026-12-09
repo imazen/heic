@@ -2269,12 +2269,21 @@ fn reconstruct_hdr_base(
         info.source_color.mastering_display = Some(MasteringDisplay::new(
             [r, g, b],
             white,
-            203.0 * ultrahdr_core::full_reconstruction_boost(params),
+            203.0 * full_reconstruction_boost(params),
             0.0,
         ));
     }
     hdr = hdr.with_origin(origin).with_hdr(hdr_metadata(&info));
     Ok((hdr, info))
+}
+
+/// Canonical linear boost multiplier for full alternate-rendition HDR reconstruction.
+///
+/// Computes `exp2` in `f64` and rounds once to `f32` (clamped at `>= 1.0`), avoiding
+/// double-rounding drift from `2f32.powf(stops as f32)`.
+fn full_reconstruction_boost(params: &zenpixels::GainMapMetadata) -> f32 {
+    let boost = params.alternate_hdr_headroom().to_f64().exp2() as f32;
+    if boost > 1.0 { boost } else { 1.0 }
 }
 
 /// Declare the full-range RGB samples after native YUV matrix/range conversion.
