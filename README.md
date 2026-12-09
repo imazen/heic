@@ -49,6 +49,9 @@ VA-API, and D3D11VA backends each isolate FFI in a separate crate so the parent
 crate can forbid unsafe code. See
 [Backends](#backends) for the allowlist/fallthrough API.
 
+Delegating HEVC decoding to the operating system may or may not reduce
+patent concerns for a given use or distribution.
+
 ## Status
 
 The bundled corpus exercises grids, derived images, HDR gain maps, metadata, and malformed inputs. The HEVC conformance suite also exercises inter-picture streams.
