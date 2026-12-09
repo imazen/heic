@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "ultrahdr-core"
 version = "0.6.0"
-source = "git+https://github.com/imazen/ultrahdr?rev=6a59149c97aeb53343496fffa9811a18def3d637#6a59149c97aeb53343496fffa9811a18def3d637"
+source = "git+https://github.com/imazen/ultrahdr?rev=e2d892a099a0ba43c9274924ddf403e335d62a18#e2d892a099a0ba43c9274924ddf403e335d62a18"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -880,7 +880,7 @@ dependencies = [
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=0d2cdd1e2f222749215a0435166d3d2ee1125cb1#0d2cdd1e2f222749215a0435166d3d2ee1125cb1"
+source = "git+https://github.com/imazen/zencodec?rev=008dc990a5e8fe20e425755c0fb26a2db0d1d944#008dc990a5e8fe20e425755c0fb26a2db0d1d944"
 dependencies = [
  "bytemuck",
  "enough",
@@ -902,7 +902,7 @@ dependencies = [
 [[package]]
 name = "zenmeta"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=0d2cdd1e2f222749215a0435166d3d2ee1125cb1#0d2cdd1e2f222749215a0435166d3d2ee1125cb1"
+source = "git+https://github.com/imazen/zencodec?rev=008dc990a5e8fe20e425755c0fb26a2db0d1d944#008dc990a5e8fe20e425755c0fb26a2db0d1d944"
 dependencies = [
  "zencodec",
  "zenpixels",
@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.6.0"
-source = "git+https://github.com/imazen/zenpixels?rev=52d4042aa341d08cd59bdefe504f350493092282#52d4042aa341d08cd59bdefe504f350493092282"
+source = "git+https://github.com/imazen/zenpixels?rev=12a0f5bb1a8f924c467194f42a6543da6f5e52dc#12a0f5bb1a8f924c467194f42a6543da6f5e52dc"
 dependencies = [
  "bytemuck",
  "imgref",
@@ -922,7 +922,7 @@ dependencies = [
 [[package]]
 name = "zenpixels-convert"
 version = "0.6.0"
-source = "git+https://github.com/imazen/zenpixels?rev=52d4042aa341d08cd59bdefe504f350493092282#52d4042aa341d08cd59bdefe504f350493092282"
+source = "git+https://github.com/imazen/zenpixels?rev=12a0f5bb1a8f924c467194f42a6543da6f5e52dc#12a0f5bb1a8f924c467194f42a6543da6f5e52dc"
 dependencies = [
  "archmage",
  "bytemuck",

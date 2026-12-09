@@ -2123,10 +2123,7 @@ fn gain_map_pixels(
     };
     let spec = PixelFormat::new_const(
         layout,
-        zenpixels::ColorSpace::Untagged {
-            total_channels: channels,
-            alpha: zenpixels::AlphaMode::None,
-        },
+        zenpixels::ColorSpace::untagged(channels, zenpixels::AlphaMode::None),
     );
     PixelBuf::from_bytes(data, width, height, spec)
         .map_err_at(|_| HeicError::InvalidData("invalid gain-map pixel buffer"))
@@ -2150,13 +2147,13 @@ fn gain_map_alternate_space(
         }
     } else {
         info.alternate_cicp.and_then(|cicp| {
-            Some(ColorSpace::Rgb {
-                primaries: Primaries::from_cicp(cicp.color_primaries)?,
-                transfer: Transfer::from_cicp(cicp.transfer_characteristics)?,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-            })
+            Some(ColorSpace::rgb(
+                Primaries::from_cicp(cicp.color_primaries)?,
+                Transfer::from_cicp(cicp.transfer_characteristics)?,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ))
         })
     };
     if info.params.application_space() == zenpixels::GainMapColorSpace::Alternate
@@ -2207,10 +2204,7 @@ fn reconstruct_hdr_base(
             zenpixels::GridRegistration::Proportional
         };
         let groups = [zenpixels::PlaneGroupView::new(
-            zenpixels::GroupRole::GainMap {
-                metadata: params.clone(),
-                alternate_color: alternate,
-            },
+            zenpixels::GroupRole::gain_map(params.clone(), alternate),
             registration,
             gm_view,
         )];
