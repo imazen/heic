@@ -25,6 +25,11 @@ targets = [
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "deny"
+ignore = [
+    # paste 1.0.15 is unmaintained-but-stable; only used as a
+    # proc-macro helper transitively via rav1d-safe 0.6.0 until 0.7 publishes.
+    "RUSTSEC-2024-0436",
+]
 
 [licenses]
 # Allowlist of permissive + business-safe licenses for transitive
@@ -85,8 +90,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # rev; zenanalyze is zensim's own transitive git dependency (zenpredict).
 # Remove both together with the git pins once zensim publishes a matching release.
 allow-git = [
-    "https://github.com/imazen/zencodec",
     "https://github.com/imazen/zensimx",
     "https://github.com/imazen/zenanalyze",
-    "https://github.com/imazen/rav1d-safe",
 ]

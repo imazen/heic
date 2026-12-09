@@ -126,11 +126,11 @@ rayon = { version = "1.12.0", optional = true }
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple", "gainmap"], optional = true }
 zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
-zenpixels-convert = { version = "0.6.0", optional = true, default-features = false }
+zenpixels-convert = { version = ">=0.6.1, <0.7.0", optional = true, default-features = false }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }
-rav1d-safe = { version = "0.7.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1d-safe = { version = "0.6.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 zenflate = { version = "0.6.0", optional = true, default-features = false }
 linear-srgb = { version = "0.7.1", optional = true, default-features = false }
 image = { version = "0.25.10", default-features = false, optional = true }
@@ -140,7 +140,7 @@ codec-corpus = "1.1.0"
 sha2 = "0.11.1"
 
 how-far-along = "0.1.0"
-zenpixels-convert = { version = "0.6.0", features = ["icc-db"] }
+zenpixels-convert = { version = ">=0.6.1, <0.7.0", features = ["icc-db"] }
 linear-srgb = "0.7.1"
 zenbench = "0.1.10"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
@@ -148,12 +148,12 @@ fast-ssim2 = { version = "0.8.2", features = ["imgref"] }
 imgref = "1.12.3"
 # Keep the pinned A-profile metric and classification API. The PNG/resize
 # reporting wrappers use an older pixel and codec dependency cohort.
-zensim = { version = "0.3.0", git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af1ac8db2ba8537bb5c1a87108f16d", features = ["classification"] }
+zensim = { git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af1ac8db2ba8537bb5c1a87108f16d", features = ["classification"] }
 # heic-wasm-rs: reference decoder for comparison tests
 # Uncomment + RUSTFLAGS='--cfg heic_reference' cargo test to enable
 # heic-wasm-rs = { path = "../../heic/heic-wasm-rs" }
 png = "0.18.1"
-# Shared conformance harness, pinned alongside zencodec below.
+# Shared conformance harness.
 zencodec-testkit = ">=0.2.0, <0.4.0"
 
 [lints.rust]
@@ -225,14 +225,6 @@ harness = false
 # harness = false
 
 
-
-# Use the refactored zencodec family until its registry release.
-[patch.crates-io]
-# rav1d-safe 0.7 replaces the original paste macro with pastey.
-rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
 
 [[example]]
 name = "gm20_probe"

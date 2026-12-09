@@ -77,12 +77,6 @@ test = false
 doc = false
 bench = false
 
-# Standalone roots must repeat the parent family pins.
-[patch.crates-io]
-rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-
 [[bin]]
 name = "fuzz_inventory"
 path = "fuzz_targets/fuzz_inventory.rs"

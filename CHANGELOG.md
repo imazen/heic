@@ -6,6 +6,9 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
+- Drop `ultrahdr-core` in favor of `zenpixels 0.6`, `zenpixels-convert 0.6.1`, `linear-srgb 0.7.1`, `zencodec 0.2`, and `zenmeta 0.1` from crates.io, removing all production `[patch.crates-io]` git pins.
 - Accept application-provided HEVC decoders with the optional `backend-external`
   feature. Check grid capability before scheduling tiles so unavailable decoders
   can fall back to the parallel Rust path.
@@ -33,8 +36,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
   12-bit regression fixtures cover both default and explicitly signaled shifts.
 - Keep intra prediction from reading an earlier slice's top reference
   samples at independent, row-aligned slice boundaries in untiled pictures.
-- Use the `pastey`-based rav1d-safe revision for the optional AV1 decoder.
-  The optional `image` integration remains a decoding hook adapter.
+- The optional `image` integration remains a decoding hook adapter.
 
 - Enable `std` by default so standard builds detect SIMD features at runtime.
   Select an HEVC backend explicitly. For `no_std + alloc`, disable default

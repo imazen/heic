@@ -22,7 +22,3 @@ zenpixels = { version = "0.6.0", default-features = false }
 [[test]]
 name = "native_pulse"
 path = "../../tests/pulse_progress.rs"
-
-[patch.crates-io]
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
