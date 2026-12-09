@@ -1,14 +1,58 @@
 //! Reconstruction of the legacy Apple auxiliary gain image.
 
 use how_far::Pulse;
-use ultrahdr_core::color::srgb_eotf;
-use ultrahdr_core::gainmap::calculate_weight;
+use linear_srgb::default::srgb_to_linear;
 use whereat::{ResultAtExt, at};
 use zenpixels::{DiffuseWhite, GainMapMetadata, PixelBuf, PixelFormat, SampleLayout, Transfer};
+use zenpixels_convert::gainmap::{display_boost_to_headroom_stops, signed_weight};
 use zenpixels_convert::{ConvertPolicy, RowPlan};
 
 use crate::HdrGainMap;
 use crate::error::{HeicError, Result, check_stop};
+
+/// Maximum precomputed Shepard's IDW table entries (`scale_x * scale_y`).
+const MAX_SHEPARDS_TABLE_ENTRIES: u32 = 4096;
+
+/// Bounds guarding `f32` gain-map arithmetic against `±inf` / `NaN`.
+const MAX_HEADROOM_MAGNITUDE: f64 = 30.0;
+const MAX_LOG_GAIN_MAGNITUDE: f64 = 30.0;
+const MAX_OFFSET_MAGNITUDE: f64 = 16.0;
+const MIN_GAMMA: f64 = 0.01;
+const MAX_GAMMA: f64 = 100.0;
+
+fn validate_gainmap_magnitude(metadata: &GainMapMetadata) -> Result<()> {
+    let base_h = metadata.base_hdr_headroom().to_f64();
+    let alt_h = metadata.alternate_hdr_headroom().to_f64();
+    if !base_h.is_finite()
+        || !alt_h.is_finite()
+        || base_h.abs() > MAX_HEADROOM_MAGNITUDE
+        || alt_h.abs() > MAX_HEADROOM_MAGNITUDE
+    {
+        return Err(at!(HeicError::InvalidData("invalid Apple HDR headroom")));
+    }
+    for i in 0..3 {
+        let ch = metadata.channel(i);
+        let min = ch.min_gain_stops().to_f64();
+        let max = ch.max_gain_stops().to_f64();
+        let gamma = ch.gamma().to_f64();
+        let base_off = ch.base_offset().to_f64();
+        let alt_off = ch.alternate_offset().to_f64();
+        if !min.is_finite()
+            || !max.is_finite()
+            || !gamma.is_finite()
+            || !base_off.is_finite()
+            || !alt_off.is_finite()
+            || min.abs() > MAX_LOG_GAIN_MAGNITUDE
+            || max.abs() > MAX_LOG_GAIN_MAGNITUDE
+            || base_off.abs() > MAX_OFFSET_MAGNITUDE
+            || alt_off.abs() > MAX_OFFSET_MAGNITUDE
+            || !(MIN_GAMMA..=MAX_GAMMA).contains(&gamma)
+        {
+            return Err(at!(HeicError::InvalidData("invalid Apple HDR headroom")));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn reconstruct(
     base: &PixelBuf,
@@ -18,8 +62,7 @@ pub(super) fn reconstruct(
     wants_f16: bool,
     pulse: &dyn Pulse,
 ) -> Result<PixelBuf> {
-    ultrahdr_core::validate_gainmap_magnitude(params)
-        .map_err_at(|_| HeicError::InvalidData("invalid Apple HDR headroom"))?;
+    validate_gainmap_magnitude(params)?;
     if gain.channels != 1
         || gain.width == 0
         || gain.height == 0
@@ -58,10 +101,14 @@ pub(super) fn reconstruct(
         .map_err_at(|_| HeicError::OutOfMemory)?;
     let mut row = try_vec![[0.0f32; 4]; width as usize].map_err(|_| at!(HeicError::OutOfMemory))?;
 
-    let eotf: [f32; 256] = core::array::from_fn(|code| srgb_eotf(code as f32 / 255.0));
+    let eotf: [f32; 256] = core::array::from_fn(|code| srgb_to_linear(code as f32 / 255.0));
     let headroom = params.alternate_hdr_headroom().to_f64().max(0.0).exp2();
     let weight = if headroom > 1.0 {
-        display_boost.map_or(1.0, |boost| calculate_weight(boost, params))
+        display_boost.map_or(1.0, |boost| {
+            signed_weight(params, display_boost_to_headroom_stops(boost))
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0)
+        })
     } else {
         0.0
     };
@@ -129,7 +176,7 @@ impl<'a> GainSampler<'a> {
         let phases = if width.is_multiple_of(gain.width)
             && height.is_multiple_of(gain.height)
             && let Some(count) = sx.checked_mul(sy)
-            && (1..=ultrahdr_core::limits::MAX_SHEPARDS_TABLE_ENTRIES).contains(&count)
+            && (1..=MAX_SHEPARDS_TABLE_ENTRIES).contains(&count)
         {
             let mut weights =
                 try_vec![[[0.0; 4]; 4]; count as usize].map_err(|_| at!(HeicError::OutOfMemory))?;

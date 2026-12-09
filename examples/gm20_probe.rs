@@ -7,12 +7,10 @@
 //! Usage: gm20_probe <file.heic>
 
 use heic::{DecoderConfig, PixelLayout};
-use ultrahdr_core::gainmap::apply::apply_gainmap;
-use ultrahdr_core::{
-    ColorPrimaries, GainMap, HdrOutputFormat, PixelFormat, TransferFunction, Unstoppable,
-    from_apple_headroom, parse_exif_for_apple_hdr, pixel_buffer_from_vec,
-};
 use zencodec::decode::{Decode, DecodeJob, DecoderConfig as _};
+use zenmeta::apple::{from_apple_headroom, parse_exif_for_apple_hdr};
+use zenpixels::{ColorSpace, GainMapView, PixelBuf, PixelFormat, Primaries, SampleLayout};
+use zenpixels_convert::gainmap::{GainMapApplyConfig, apply_gain_map_view_with};
 
 fn f32_diff_summary(label: &str, a: &[u8], b: &[u8]) {
     if a.len() != b.len() {
@@ -65,7 +63,7 @@ fn main() {
     let params = from_apple_headroom(&info).expect("headroom params");
     let stops = params.alternate_hdr_headroom().to_f64();
     let boost_v2 = 2.0f32.powf(stops as f32);
-    let boost_adapter_route = ultrahdr_core::full_reconstruction_boost(&params);
+    let boost_adapter_route = (stops.exp2() as f32).max(1.0);
     println!("stops (f64 log2): {stops:?}  bits={:016x}", stops.to_bits());
     println!(
         "boost  powf(2, stops as f32) = {boost_v2:?} bits={:08x}",
@@ -77,39 +75,30 @@ fn main() {
         boost_v2.to_bits() == boost_adapter_route.to_bits()
     );
 
-    let gm = GainMap {
-        width: gm_dec.width,
-        height: gm_dec.height,
-        channels: 1,
-        data: gm_dec.data,
-    };
-    let make_sdr = || {
-        pixel_buffer_from_vec(
-            prim.data.clone(),
-            w,
-            h,
-            PixelFormat::RGB8,
-            ColorPrimaries::DisplayP3, // v2 resolved Apple unspecified+ICC -> P3
-            TransferFunction::Srgb,
-        )
-        .expect("sdr buffer")
-    };
-    let raw_v2 = apply_gainmap(
-        &make_sdr(),
-        &gm,
-        &params,
-        boost_v2,
-        HdrOutputFormat::LinearFloat,
-        Unstoppable,
+    let gm_spec = PixelFormat::new_const(
+        SampleLayout::GRAY8,
+        ColorSpace::untagged(1, zenpixels::AlphaMode::None),
+    );
+    let gm_buf = PixelBuf::from_bytes(gm_dec.data, gm_dec.width, gm_dec.height, gm_spec)
+        .expect("gain-map buffer");
+    let sdr_spec = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::SRGB.with_primaries(Primaries::DisplayP3),
+    )
+    .expect("sdr spec");
+    let sdr_buf = PixelBuf::from_bytes(prim.data, w, h, sdr_spec).expect("sdr buffer");
+    let dual = GainMapView::new(sdr_buf.as_view(), gm_buf.as_view(), params.clone(), None)
+        .expect("gain-map view");
+    let raw_v2 = apply_gain_map_view_with(
+        &dual,
+        &GainMapApplyConfig::from_display_boost_linear(boost_v2),
+        None,
     )
     .expect("raw apply (v2 boost)");
-    let raw_adapter_boost = apply_gainmap(
-        &make_sdr(),
-        &gm,
-        &params,
-        boost_adapter_route.max(1.0),
-        HdrOutputFormat::LinearFloat,
-        Unstoppable,
+    let raw_adapter_boost = apply_gain_map_view_with(
+        &dual,
+        &GainMapApplyConfig::from_display_boost_linear(boost_adapter_route.max(1.0)),
+        None,
     )
     .expect("raw apply (adapter boost)");
 

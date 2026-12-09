@@ -8,6 +8,9 @@
 # Targets we actively support — clippy + tests run against each in CI.
 all-features = false
 features = ["backend-rust", "std"]
+# Audit the production dependency graph; dev-only git deps (zensim) are
+# stripped on publish.
+exclude-dev = true
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -81,19 +84,5 @@ skip = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The temporary [patch.crates-io] pin of ultrahdr-core to the imazen/ultrahdr
-# rev carrying the Apple MakerNote headroom parser (see Cargo.toml). Remove
-# together with the patch when the next ultrahdr-core release publishes.
-# zensim (dev-dep, backend-diff scoring harness) is pinned to an unreleased git
-# rev; zenanalyze is zensim's own transitive git dependency (zenpredict).
-# Remove both together with the git pins once zensim publishes a matching release.
-allow-git = [
-    "https://github.com/imazen/zenpixels",
-    "https://github.com/imazen/garb",
-    "https://github.com/imazen/linear-srgb",
-    "https://github.com/imazen/zencodec",
-    "https://github.com/imazen/ultrahdr",
-    "https://github.com/imazen/zensimx",
-    "https://github.com/imazen/zenanalyze",
-    "https://github.com/imazen/rav1d-safe",
-]
+# Production graph has no git dependencies.
+allow-git = []

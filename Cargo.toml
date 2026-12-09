@@ -27,7 +27,7 @@ authors = ["Imazen LLC"]
 
 [workspace.dependencies]
 heic-core = { version = "0.2.1", path = "heic-core" }
-enough = "0.4.4"
+enough = "0.4.5"
 how-far = "0.1.0"
 whereat = "0.1.5"
 
@@ -82,7 +82,7 @@ backend-vaapi = ["std", "dep:heic-backend-vaapi"]
 backend-d3d11va = ["std", "dep:heic-backend-d3d11va"]
 
 # ── Cross-cutting flags ──────────────────────────────────────────────────
-std = ["archmage/std", "heic-core/std", "ultrahdr-core?/std", "zenpixels-convert?/std"]
+std = ["archmage/std", "heic-core/std", "linear-srgb?/std", "zenpixels-convert?/std"]
 fast-transpose = ["dep:zenpixels", "dep:zenpixels-convert", "zenpixels-convert/fast-transpose"]
 fallible-alloc = ["heic-core/fallible-alloc"]
 parallel = ["std", "dep:rayon"]
@@ -99,7 +99,7 @@ zencodec = [
     "dep:rgb",
     "dep:imgref",
     "dep:zenmeta",
-    "dep:ultrahdr-core",
+    "dep:linear-srgb",
 ]
 inventory = ["zencodec"]
 av1 = ["std", "dep:rav1d-safe"]
@@ -114,25 +114,25 @@ heic-backend-videotoolbox = { version = "0.2.1", path = "heic-backend-videotoolb
 heic-backend-mediacodec = { version = "0.2.1", path = "heic-backend-mediacodec", optional = true }
 heic-backend-vaapi = { version = "0.2.1", path = "heic-backend-vaapi", optional = true }
 heic-backend-d3d11va = { version = "0.2.1", path = "heic-backend-d3d11va", optional = true }
-enough = "0.4.4"
-how-far = "0.1.0"
-whereat = { version = "0.1.5"}
+enough = { workspace = true }
+how-far = { workspace = true }
+whereat = { workspace = true }
 archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
 magetypes = { version = "0.9.33", default-features = false }
 safe_unaligned_simd = "0.2.5"
-memchr = { version = "2.8.3", default-features = false }
+memchr = { version = "2.8.4", default-features = false }
 rayon = { version = "1.12.0", optional = true }
 # Version-only edges let a downstream workspace select one coordinated family.
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple", "gainmap"], optional = true }
 zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
-zenpixels-convert = { version = "0.6.0", optional = true, default-features = false }
+zenpixels-convert = { version = ">=0.6.1, <0.7.0", optional = true, default-features = false }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }
-rav1d-safe = { version = "0.7.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
-zenflate = { version = "0.4.0", optional = true, default-features = false }
-ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, features = ["f16"] }
+rav1d-safe = { version = "0.6.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+zenflate = { version = "0.6.0", optional = true, default-features = false }
+linear-srgb = { version = "0.7.1", optional = true, default-features = false }
 image = { version = "0.25.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -140,20 +140,20 @@ codec-corpus = "1.1.0"
 sha2 = "0.11.1"
 
 how-far-along = "0.1.0"
-zenpixels-convert = { version = "0.6.0", features = ["icc-db"] }
-linear-srgb = "0.6.13"
-zenbench = "0.1.10"
+zenpixels-convert = { version = ">=0.6.1, <0.7.0", features = ["icc-db"] }
+linear-srgb = "0.7.1"
+zenbench = "0.1.12"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
 fast-ssim2 = { version = "0.8.2", features = ["imgref"] }
 imgref = "1.12.3"
 # Keep the pinned A-profile metric and classification API. The PNG/resize
 # reporting wrappers use an older pixel and codec dependency cohort.
-zensim = { version = "0.3.0", git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af1ac8db2ba8537bb5c1a87108f16d", features = ["classification"] }
+zensim = { git = "https://github.com/imazen/zensimx", rev = "493c91cdd7af1ac8db2ba8537bb5c1a87108f16d", features = ["classification"] }
 # heic-wasm-rs: reference decoder for comparison tests
 # Uncomment + RUSTFLAGS='--cfg heic_reference' cargo test to enable
 # heic-wasm-rs = { path = "../../heic/heic-wasm-rs" }
 png = "0.18.1"
-# Shared conformance harness, pinned alongside zencodec below.
+# Shared conformance harness.
 zencodec-testkit = ">=0.2.0, <0.4.0"
 
 [lints.rust]
@@ -225,17 +225,6 @@ harness = false
 # harness = false
 
 
-
-# Use the refactored zencodec family until its registry release.
-[patch.crates-io]
-# rav1d-safe 0.7 replaces the original paste macro with pastey.
-rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "e2d892a099a0ba43c9274924ddf403e335d62a18" }
 
 [[example]]
 name = "gm20_probe"
