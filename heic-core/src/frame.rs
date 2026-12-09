@@ -1266,7 +1266,7 @@ impl DecodedFrame {
             let format = format
                 .try_with_packing(BitPacking::Lsb { bits })
                 .map_err(|_| HevcError::PlaneLayout)?;
-            PlaneView::from_samples(samples, width, height, width as usize, format)
+            PlaneView::from_samples(samples, width, height, format)
                 .map_err(|_| HevcError::PlaneLayout)
         };
         let (width, height) = (self.width, self.height);
@@ -1541,10 +1541,8 @@ mod tests {
                     BitPacking::U10_LSB
                 };
                 assert_eq!(p.format().packing(), expected_packing);
-                assert_eq!(
-                    (p.width(), p.height(), p.stride_bytes()),
-                    (w, h, w as usize * 2)
-                );
+                let (_, stride) = p.as_strided().expect("frame plane is contiguous");
+                assert_eq!((p.width(), p.height(), stride), (w, h, w as usize * 2));
                 for (y, row) in buf.chunks_exact(w as usize).enumerate() {
                     assert!(core::ptr::eq(p.row_as::<u16>(y as u32).unwrap(), row));
                 }

@@ -142,6 +142,9 @@ jobs:
       - name: Test (backend-rust + zencodec)
         run: cargo test --lib --features "backend-rust,zencodec"
 
+      - name: Test (heic-core planar views)
+        run: cargo test -p heic-core --lib --features zenpixels
+
       - name: Test (backend-rust + parallel + zencodec)
         run: cargo test --lib --features "backend-rust,parallel,zencodec"
 
