@@ -29,6 +29,33 @@ fn read(name: &str) -> Vec<u8> {
     std::fs::read(&p).unwrap_or_else(|e| panic!("missing committed fixture {p:?}: {e}"))
 }
 
+#[cfg(all(feature = "parallel", feature = "backend-rust"))]
+#[test]
+fn full_frame_grid_batches_preserve_every_sample() {
+    let data = include_bytes!("../testdata/libheif-examples/example.heic");
+    let decoder = DecoderConfig::new().with_backend(heic::Backend::Rust);
+    let serial = decoder
+        .decode_request(data)
+        .with_max_threads(1)
+        .decode_yuv()
+        .unwrap();
+    let batched = decoder
+        .decode_request(data)
+        .with_max_threads(2)
+        .decode_yuv()
+        .unwrap();
+
+    assert_eq!(
+        (batched.cropped_width(), batched.cropped_height()),
+        (1280, 854)
+    );
+    assert_eq!(batched.y_plane, serial.y_plane);
+    assert_eq!(batched.cb_plane, serial.cb_plane);
+    assert_eq!(batched.cr_plane, serial.cr_plane);
+    assert_eq!(batched.full_range, serial.full_range);
+    assert_eq!(batched.matrix_coeffs, serial.matrix_coeffs);
+}
+
 fn decode_rgb(name: &str) -> DecodeRgb {
     let data = read(name);
     let out = DecoderConfig::new()

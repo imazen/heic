@@ -10,6 +10,15 @@ use super::picture::{
     DecodedFrame,
 };
 use super::slice::PredMode;
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_vendor = "apple", target_os = "android")
+    ),
+    target_arch = "wasm32",
+    all(target_arch = "x86_64", target_os = "android")
+))]
+use archmage::SimdToken;
 
 #[cfg(feature = "std")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -358,6 +367,34 @@ pub fn apply_deblocking_filter(
     cb_qp_offset: i32,
     cr_qp_offset: i32,
     inter_ctx: Option<&InterDeblockCtx<'_>>,
+    _workers: usize,
+) {
+    #[cfg(all(
+        feature = "parallel",
+        any(not(target_family = "wasm"), heic_wasi_threads)
+    ))]
+    let luma_done = inter_ctx.is_none()
+        && _workers >= 2
+        && !deblock_trace_active()
+        && apply_parallel_luma(frame, beta_offset, tc_offset, _workers);
+    #[cfg(not(all(
+        feature = "parallel",
+        any(not(target_family = "wasm"), heic_wasi_threads)
+    )))]
+    let luma_done = false;
+    if !luma_done {
+        apply_luma_deblocking(frame, beta_offset, tc_offset, inter_ctx);
+    }
+    if frame.chroma_format > 0 {
+        apply_chroma_deblocking(frame, tc_offset, cb_qp_offset, cr_qp_offset, &inter_ctx);
+    }
+}
+
+fn apply_luma_deblocking(
+    frame: &mut DecodedFrame,
+    beta_offset: i32,
+    tc_offset: i32,
+    inter_ctx: Option<&InterDeblockCtx<'_>>,
 ) {
     let width = frame.width;
     let height = frame.height;
@@ -391,7 +428,17 @@ pub fn apply_deblocking_filter(
 
                     let bs = compute_bs(x, y, true, is_tb_edge, &inter_ctx);
                     if bs > 0 {
-                        filter_edge_luma(frame, x, y, true, qp_p, qp_q, beta_offset, tc_offset, bs);
+                        filter_edge_luma::<true>(
+                            frame,
+                            x,
+                            y,
+                            true,
+                            qp_p,
+                            qp_q,
+                            beta_offset,
+                            tc_offset,
+                            bs,
+                        );
                     }
                 }
             }
@@ -423,7 +470,7 @@ pub fn apply_deblocking_filter(
 
                     let bs = compute_bs(x, y, false, is_tb_edge, &inter_ctx);
                     if bs > 0 {
-                        filter_edge_luma(
+                        filter_edge_luma::<true>(
                             frame,
                             x,
                             y,
@@ -441,11 +488,95 @@ pub fn apply_deblocking_filter(
         }
         y += 8;
     }
+}
 
-    // Chroma deblocking (only at bS=2 boundaries)
-    if frame.chroma_format > 0 {
-        apply_chroma_deblocking(frame, tc_offset, cb_qp_offset, cr_qp_offset, &inter_ctx);
+#[cfg(all(
+    feature = "parallel",
+    any(not(target_family = "wasm"), heic_wasi_threads)
+))]
+fn apply_parallel_luma(
+    frame: &mut DecodedFrame,
+    beta_offset: i32,
+    tc_offset: i32,
+    workers: usize,
+) -> bool {
+    use rayon::prelude::*;
+
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let stride = frame.deblock_stride as usize;
+    let Some(area) = width.checked_mul(height) else {
+        return false;
+    };
+    let Some(map_len) = stride.checked_mul(height / 4) else {
+        return false;
+    };
+    let band_rows = height.div_ceil(workers).next_multiple_of(8).max(32);
+    if area < 512 * 1024
+        || band_rows >= height
+        || !width.is_multiple_of(8)
+        || !height.is_multiple_of(8)
+        || stride < width / 4
+        || frame.y_plane.len() != area
+        || frame.deblock_flags.len() < map_len
+        || frame.qp_map.len() < map_len
+    {
+        return false;
     }
+
+    let flags = &frame.deblock_flags;
+    let qp = &frame.qp_map;
+    let depth = frame.bit_depth;
+    let band_samples = band_rows * width;
+    // Each luma edge reads four samples on either side. Edges in a pass
+    // are eight samples apart, so their footprints can be updated in parallel.
+    let apply_band = |(i, plane): (usize, &mut [u16]), vertical: bool| {
+        // The horizontal filter reaches four rows on each side of an edge.
+        // Starting those bands at row 4 keeps each footprint in one band.
+        let origin = i * band_rows + if vertical { 0 } else { 4 };
+        let mask = if vertical {
+            DEBLOCK_FLAG_VERT | DEBLOCK_PB_EDGE_VERT
+        } else {
+            DEBLOCK_FLAG_HORIZ | DEBLOCK_PB_EDGE_HORIZ
+        };
+        let (first_y, step_y, first_x, step_x, p_offset) = if vertical {
+            (origin, 4, 8, 8, 1)
+        } else {
+            (origin + 4, 8, 0, 4, stride)
+        };
+        for y in (first_y..(origin + band_rows).min(height)).step_by(step_y) {
+            let row = y / 4 * stride;
+            for x in (first_x..width).step_by(step_x) {
+                let index = row + x / 4;
+                if flags[index] & mask != 0 {
+                    filter_luma_samples::<true>(
+                        plane,
+                        width,
+                        depth,
+                        origin as u32,
+                        x as u32,
+                        y as u32,
+                        vertical,
+                        i32::from(qp[index - p_offset]),
+                        i32::from(qp[index]),
+                        beta_offset,
+                        tc_offset,
+                        2,
+                    );
+                }
+            }
+        }
+    };
+    frame
+        .y_plane
+        .par_chunks_mut(band_samples)
+        .enumerate()
+        .for_each(|band| apply_band(band, true));
+    frame.y_plane[4 * width..]
+        .par_chunks_mut(band_samples)
+        .enumerate()
+        .for_each(|band| apply_band(band, false));
+    true
 }
 
 /// Filter a single luma edge (4 samples along the edge)
@@ -455,7 +586,7 @@ pub fn apply_deblocking_filter(
 ///
 /// Uses direct plane access with stride-based indexing to avoid per-sample bounds checks.
 #[allow(clippy::too_many_arguments)]
-fn filter_edge_luma(
+fn filter_edge_luma<const SIMD: bool>(
     frame: &mut DecodedFrame,
     x: u32,
     y: u32,
@@ -466,7 +597,39 @@ fn filter_edge_luma(
     tc_offset: i32,
     bs: i32,
 ) {
-    let bit_depth = frame.bit_depth as i32;
+    let width = frame.y_stride();
+    filter_luma_samples::<SIMD>(
+        &mut frame.y_plane,
+        width,
+        frame.bit_depth,
+        0,
+        x,
+        y,
+        vertical,
+        qp_p,
+        qp_q,
+        beta_offset,
+        tc_offset,
+        bs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_luma_samples<const SIMD: bool>(
+    plane: &mut [u16],
+    stride: usize,
+    bit_depth: u8,
+    origin_y: u32,
+    x: u32,
+    y: u32,
+    vertical: bool,
+    qp_p: i32,
+    qp_q: i32,
+    beta_offset: i32,
+    tc_offset: i32,
+    bs: i32,
+) {
+    let bit_depth = i32::from(bit_depth);
     let max_val = (1i32 << bit_depth) - 1;
 
     // Compute thresholds
@@ -480,8 +643,7 @@ fn filter_edge_luma(
         return;
     }
 
-    let stride = frame.y_stride();
-    let plane = &mut frame.y_plane;
+    let local_y = (y - origin_y) as usize;
 
     // Compute stride-based addressing:
     // - step_along: stride between adjacent samples along the edge (k direction)
@@ -489,10 +651,10 @@ fn filter_edge_luma(
     // - base_q: offset of q[0][0] in plane
     let (step_along, step_across, base_q) = if vertical {
         // Vertical edge: k steps in y (stride), p/q steps in x (1)
-        (stride, 1usize, y as usize * stride + x as usize)
+        (stride, 1usize, local_y * stride + x as usize)
     } else {
         // Horizontal edge: k steps in x (1), p/q steps in y (stride)
-        (1usize, stride, y as usize * stride + x as usize)
+        (1usize, stride, local_y * stride + x as usize)
     };
     // base_p = one step before the boundary on the p side
     let base_p = base_q - step_across;
@@ -505,6 +667,94 @@ fn filter_edge_luma(
     }
     let last_q = base_q + 3 * step_along + 3 * step_across;
     if last_q >= plane.len() {
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_vendor = "apple", target_os = "android")
+    ))]
+    if SIMD
+        && bit_depth <= 10
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::NeonToken::summon()
+        && super::deblock_neon::filter_luma_neon(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
+        return;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "android"))]
+    if SIMD
+        && bit_depth <= 10
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::X64V2Token::summon()
+        && super::deblock_x86::filter_luma(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
+        return;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if SIMD
+        && bit_depth <= 10
+        && x as usize + 4 <= stride
+        && {
+            #[cfg(feature = "std")]
+            {
+                !deblock_trace_active()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        }
+        && let Some(token) = archmage::Wasm128Token::summon()
+        && super::deblock_wasm::filter_luma(
+            token,
+            plane,
+            base_q - 4 * step_across,
+            stride,
+            vertical,
+            beta as i16,
+            tc as i16,
+            max_val as i16,
+        )
+    {
         return;
     }
 
@@ -874,5 +1124,245 @@ fn apply_chroma_deblocking(
             x += x_step_horiz;
         }
         y += y_step_horiz;
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(target_family = "wasm"), heic_wasi_threads)
+))]
+#[test]
+fn parallel_luma_bands_match_ordered_edges() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    for depth in [8, 10, 16] {
+        let mut frame = DecodedFrame::with_params(1024, 536, depth, 0).unwrap();
+        let width = frame.width as usize;
+        for (index, sample) in frame.y_plane.iter_mut().enumerate() {
+            let (x, y) = (index % width, index / width);
+            let value = 100 + (x / 8 * 3 + y / 8 * 5 + x % 3 + y % 3) % 79;
+            *sample = (value as u16) << (depth - 8);
+        }
+        for (index, (flags, qp)) in frame
+            .deblock_flags
+            .iter_mut()
+            .zip(&mut frame.qp_map)
+            .enumerate()
+        {
+            *flags = match index % 5 {
+                0 => 0,
+                1 => DEBLOCK_FLAG_VERT,
+                2 => DEBLOCK_FLAG_HORIZ,
+                3 => DEBLOCK_PB_EDGE_VERT | DEBLOCK_PB_EDGE_HORIZ,
+                _ => DEBLOCK_FLAG_VERT | DEBLOCK_FLAG_HORIZ,
+            };
+            *qp = 35 + (index % 15) as i8;
+        }
+        let mut ordered = frame.clone();
+        apply_luma_deblocking(&mut ordered, 2, -2, None);
+        assert!(ordered.y_plane != frame.y_plane);
+        for workers in [2, 3, 4, 7, 8] {
+            let mut actual = frame.clone();
+            assert!(pool.install(|| apply_parallel_luma(&mut actual, 2, -2, workers)));
+            assert!(
+                actual.y_plane == ordered.y_plane,
+                "depth={depth}, workers={workers}"
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    any(target_vendor = "apple", target_os = "android")
+))]
+#[test]
+fn neon_luma_edges_match_scalar() {
+    let token = archmage::NeonToken::summon().expect("AArch64 NEON");
+    const WIDTH: usize = 21;
+    const HEIGHT: usize = 17;
+    const EDGE: usize = 8;
+
+    for bit_depth in 8..=10 {
+        let scale = 1 << (bit_depth - 8);
+        for vertical in [false, true] {
+            let mut changed_edges = [0; 2];
+            let mut reference =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            let mut candidate =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            for smooth in [false, true] {
+                for seed in 0..100usize {
+                    let middle = (seed * 47 + 19) % 240;
+                    for (index, sample) in reference.y_plane.iter_mut().enumerate() {
+                        let (x, y) = (index % WIDTH, index / WIDTH);
+                        let across = if vertical { x } else { y };
+                        let along = if vertical { y } else { x };
+                        let variation = if smooth { 3 } else { 7 + seed % 16 };
+                        let noise = (across * 73 + along * 31 + seed * 43) % variation;
+                        let boundary_step = usize::from(across >= EDGE) * (seed % 33);
+                        *sample = ((middle + noise + boundary_step).min(255) * scale) as u16;
+                    }
+                    candidate.y_plane.copy_from_slice(&reference.y_plane);
+                    let max = (1_i16 << bit_depth) - 1;
+                    let qp: i32 = 37 + (seed % 15) as i32;
+                    let beta = BETA_PRIME[qp as usize] as i16 * scale as i16;
+                    let tc = TC_PRIME[(qp + 2) as usize] as i16 * scale as i16;
+                    let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+                    assert!(super::deblock_neon::filter_luma_neon(
+                        token,
+                        &mut candidate.y_plane,
+                        base,
+                        WIDTH,
+                        vertical,
+                        beta,
+                        tc,
+                        max,
+                    ));
+                    if candidate.y_plane != reference.y_plane {
+                        changed_edges[usize::from(smooth)] += 1;
+                    }
+                    filter_edge_luma::<false>(
+                        &mut reference,
+                        EDGE as u32,
+                        EDGE as u32,
+                        vertical,
+                        qp,
+                        qp,
+                        0,
+                        0,
+                        2,
+                    );
+                    assert_eq!(
+                        candidate.y_plane, reference.y_plane,
+                        "depth {bit_depth}, vertical {vertical}, smooth {smooth}, seed {seed}"
+                    );
+                }
+            }
+            assert!(changed_edges.into_iter().all(|count| count > 0));
+            let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+            candidate.y_plane[base] = u16::MAX;
+            let previous = candidate.y_plane.clone();
+            assert!(!super::deblock_neon::filter_luma_neon(
+                token,
+                &mut candidate.y_plane,
+                base,
+                WIDTH,
+                vertical,
+                64,
+                24,
+                (1_i16 << bit_depth) - 1,
+            ));
+            assert_eq!(
+                candidate.y_plane, previous,
+                "out-of-range sample leaves the fallback intact"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "android"))]
+#[test]
+fn x86_luma_edges_match_scalar() {
+    let token =
+        archmage::X64V2Token::summon().expect("SSE4.1 deblocking requires an x86-64-v2 CPU");
+    paired_luma_edges_match_scalar(|plane, base, stride, vertical, beta, tc, max| {
+        super::deblock_x86::filter_luma(token, plane, base, stride, vertical, beta, tc, max)
+    });
+}
+
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
+#[test]
+fn wasm_luma_edges_match_scalar() {
+    let token = archmage::Wasm128Token::summon().expect("Wasm SIMD128 deblocking");
+    paired_luma_edges_match_scalar(|plane, base, stride, vertical, beta, tc, max| {
+        super::deblock_wasm::filter_luma(token, plane, base, stride, vertical, beta, tc, max)
+    });
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_arch = "x86_64", target_os = "android"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+fn paired_luma_edges_match_scalar(
+    filter: impl Fn(&mut [u16], usize, usize, bool, i16, i16, i16) -> bool,
+) {
+    const WIDTH: usize = 21;
+    const HEIGHT: usize = 17;
+    const EDGE: usize = 8;
+
+    for bit_depth in 8..=10 {
+        let scale = 1 << (bit_depth - 8);
+        for vertical in [false, true] {
+            let base = EDGE * WIDTH + EDGE - if vertical { 4 } else { 4 * WIDTH };
+            let max = (1_i16 << bit_depth) - 1;
+            let mut reference =
+                DecodedFrame::with_params(WIDTH as u32, HEIGHT as u32, bit_depth, 0).unwrap();
+            let mut candidate = reference.clone();
+            let mut changed = 0;
+            for seed in 0..180 {
+                let middle = (seed * 47 + 19) % 240;
+                for (index, sample) in reference.y_plane.iter_mut().enumerate() {
+                    let (x, y) = (index % WIDTH, index / WIDTH);
+                    let (along, across) = if vertical { (y, x) } else { (x, y) };
+                    let noise = (across * 73 + along * 31 + seed * 43) % (3 + seed % 18);
+                    let step = usize::from(across >= EDGE) * (seed % 33);
+                    *sample =
+                        ((middle + noise + step).min(255) * scale + (index + seed) % scale) as u16;
+                }
+                candidate.y_plane.copy_from_slice(&reference.y_plane);
+                let qp = 31 + (seed % 21) as i32;
+                filter_edge_luma::<false>(
+                    &mut reference,
+                    EDGE as u32,
+                    EDGE as u32,
+                    vertical,
+                    qp,
+                    qp,
+                    0,
+                    0,
+                    2,
+                );
+                changed += usize::from(candidate.y_plane != reference.y_plane);
+                let beta = BETA_PRIME[qp as usize] as i16 * scale as i16;
+                let tc = TC_PRIME[(qp + 2) as usize] as i16 * scale as i16;
+                assert!(filter(
+                    &mut candidate.y_plane,
+                    base,
+                    WIDTH,
+                    vertical,
+                    beta,
+                    tc,
+                    max,
+                ));
+                assert_eq!(
+                    candidate.y_plane, reference.y_plane,
+                    "depth {bit_depth}, vertical {vertical}, seed {seed}"
+                );
+            }
+            assert!(changed > 0);
+            candidate.y_plane[base] = u16::MAX;
+            let previous = candidate.y_plane.clone();
+            assert!(!filter(
+                &mut candidate.y_plane,
+                base,
+                WIDTH,
+                vertical,
+                64,
+                24,
+                max,
+            ));
+            assert_eq!(
+                candidate.y_plane, previous,
+                "leave invalid samples for scalar filtering"
+            );
+        }
     }
 }

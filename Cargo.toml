@@ -18,7 +18,7 @@ resolver = "3"
 # Bumped together for every workspace release — `scripts/release.sh`
 # expects a single source of truth here so a workspace publish only
 # needs ONE version bump. See RELEASING.md for the full flow.
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-only OR LicenseRef-Imazen-Commercial"
@@ -26,7 +26,7 @@ repository = "https://github.com/imazen/heic"
 authors = ["Imazen LLC"]
 
 [workspace.dependencies]
-heic-core = { version = "0.2.0", path = "heic-core" }
+heic-core = { version = "0.2.1", path = "heic-core" }
 enough = "0.4.4"
 how-far = "0.1.0"
 whereat = "0.1.5"
@@ -43,8 +43,8 @@ readme = "README.crates.md"
 keywords = ["heic", "heif", "hevc", "image", "decoder"]
 categories = ["multimedia::images", "parser-implementations"]
 include = [
+    "/build.rs",
     "/src/**",
-    "/examples/**",
     "/README.crates.md",
     "/CHANGELOG.md",
     "/LICENSE*",
@@ -73,13 +73,8 @@ _dev = ["archmage/testable_dispatch"]
 # entry that reports available wins, with `BackendError::Unavailable` /
 # `BackendError::Decode` falling through to the next.
 #
-# As of this commit only `backend-rust` is wired into the parent
-# dispatcher (and only `backend-mediafoundation` has a real FFI body).
-# Selecting a native backend feature compiles the corresponding subcrate
-# but the decode pipeline doesn't yet route through it — that plumbing
-# lands in a follow-up PR. Until then, native-feature builds will
-# fall through to `backend-rust` at decode time.
 backend-rust = []
+backend-external = ["std"]
 backend-mediafoundation = ["std", "dep:heic-backend-mediafoundation"]
 backend-videotoolbox = ["std", "dep:heic-backend-videotoolbox"]
 backend-mediacodec = ["std", "dep:heic-backend-mediacodec"]
@@ -109,15 +104,16 @@ zencodec = [
 inventory = ["zencodec"]
 av1 = ["std", "dep:rav1d-safe"]
 unci = ["dep:zenflate"]
+# Adapter for the image crate's extension and format hooks.
 image = ["std", "dep:image"]
 
 [dependencies]
 heic-core = { workspace = true }
-heic-backend-mediafoundation = { version = "0.2.0", path = "heic-backend-mediafoundation", optional = true }
-heic-backend-videotoolbox = { version = "0.2.0", path = "heic-backend-videotoolbox", optional = true }
-heic-backend-mediacodec = { version = "0.2.0", path = "heic-backend-mediacodec", optional = true }
-heic-backend-vaapi = { version = "0.2.0", path = "heic-backend-vaapi", optional = true }
-heic-backend-d3d11va = { version = "0.2.0", path = "heic-backend-d3d11va", optional = true }
+heic-backend-mediafoundation = { version = "0.2.1", path = "heic-backend-mediafoundation", optional = true }
+heic-backend-videotoolbox = { version = "0.2.1", path = "heic-backend-videotoolbox", optional = true }
+heic-backend-mediacodec = { version = "0.2.1", path = "heic-backend-mediacodec", optional = true }
+heic-backend-vaapi = { version = "0.2.1", path = "heic-backend-vaapi", optional = true }
+heic-backend-d3d11va = { version = "0.2.1", path = "heic-backend-d3d11va", optional = true }
 enough = "0.4.4"
 how-far = "0.1.0"
 whereat = { version = "0.1.5"}
@@ -129,12 +125,12 @@ rayon = { version = "1.12.0", optional = true }
 # Version-only edges let a downstream workspace select one coordinated family.
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
 zenmeta = { version = "0.1.0", default-features = false, features = ["apple", "gainmap"], optional = true }
-zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, optional = true }
-zenpixels-convert = { version = "0.5.0", optional = true, default-features = false }
+zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
+zenpixels-convert = { version = "0.6.0", optional = true, default-features = false }
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"], optional = true }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 imgref = { version = "1.12.3", optional = true }
-rav1d-safe = { version = "0.6.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1d-safe = { version = "0.7.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 zenflate = { version = "0.4.0", optional = true, default-features = false }
 ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, features = ["f16"] }
 image = { version = "0.25.10", default-features = false, optional = true }
@@ -144,7 +140,7 @@ codec-corpus = "1.1.0"
 sha2 = "0.11.1"
 
 how-far-along = "0.1.0"
-zenpixels-convert = { version = "0.5.0", features = ["icc-db"] }
+zenpixels-convert = { version = "0.6.0", features = ["icc-db"] }
 linear-srgb = "0.6.13"
 zenbench = "0.1.10"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
@@ -232,13 +228,14 @@ harness = false
 
 # Use the refactored zencodec family until its registry release.
 [patch.crates-io]
-# zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
+# rav1d-safe 0.7 replaces the original paste macro with pastey.
+rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "e2d892a099a0ba43c9274924ddf403e335d62a18" }
 
 [[example]]
 name = "gm20_probe"

@@ -9,6 +9,8 @@ description = "Apple VideoToolbox HEVC decoder backend for the heic crate (macOS
 keywords = ["heic", "heif", "hevc", "videotoolbox", "apple"]
 categories = ["multimedia::images", "os::macos-apis"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 

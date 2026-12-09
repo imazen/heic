@@ -9,6 +9,8 @@ description = "Windows Media Foundation HEVC decoder backend for the heic crate"
 keywords = ["heic", "heif", "hevc", "mediafoundation", "windows"]
 categories = ["multimedia::images", "os::windows-apis"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 

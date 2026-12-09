@@ -277,12 +277,13 @@ pub fn derive_merge_candidates(
     let b1_avail = ctx.is_inter(b1_pos.0, b1_pos.1)
         && !ctx.same_merge_region(xp, yp, b1_pos.0, b1_pos.1)
         && !is_second_pu_horizontal(pu.part_idx, pu.part_mode);
-    if b1_avail && count < max {
-        let b1_motion = ctx.get_motion(b1_pos.0, b1_pos.1);
-        if !a1_avail || !motion_eq(&cand[0], &b1_motion) {
-            cand[count] = b1_motion;
-            count += 1;
-        }
+    let b1_motion = b1_avail.then(|| ctx.get_motion(b1_pos.0, b1_pos.1));
+    if let Some(b1_motion) = b1_motion
+        && count < max
+        && (!a1_avail || !motion_eq(&cand[0], &b1_motion))
+    {
+        cand[count] = b1_motion;
+        count += 1;
     }
 
     // B0: above-right corner
@@ -290,7 +291,7 @@ pub fn derive_merge_candidates(
         ctx.is_inter(b0_pos.0, b0_pos.1) && !ctx.same_merge_region(xp, yp, b0_pos.0, b0_pos.1);
     if b0_avail && count < max {
         let b0_motion = ctx.get_motion(b0_pos.0, b0_pos.1);
-        if !b1_avail || !motion_eq(&cand[count - 1], &b0_motion) {
+        if !b1_motion.is_some_and(|b1| motion_eq(&b1, &b0_motion)) {
             cand[count] = b0_motion;
             count += 1;
         }
@@ -316,7 +317,7 @@ pub fn derive_merge_candidates(
         if b2_avail {
             let b2_motion = ctx.get_motion(b2_pos.0, b2_pos.1);
             let dup = (a1_avail && motion_eq(&cand[0], &b2_motion))
-                || (b1_avail && count > 1 && motion_eq(&cand[1], &b2_motion));
+                || b1_motion.is_some_and(|b1| motion_eq(&b1, &b2_motion));
             if !dup {
                 cand[count] = b2_motion;
                 count += 1;
@@ -861,5 +862,67 @@ fn derive_combined_bipred_inplace(
         if *count >= max || (l0i * orig_count + l1i) >= max_comb {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hevc::slice::{PartMode, PredMode};
+
+    #[test]
+    fn merge_omits_above_left_duplicate_when_left_candidate_is_excluded() {
+        let above = PbMotion {
+            pred_flag: [true, false],
+            ref_idx: [0, -1],
+            mv: [MotionVector { x: 5, y: 0 }, MotionVector::ZERO],
+        };
+        let mut motion = [PbMotion::UNAVAILABLE; 16];
+        let mut modes = [PredMode::Intra; 16];
+        // B2 and B1 occupy adjacent cells above the right-hand PU.
+        for index in [1, 2] {
+            motion[index] = above;
+            modes[index] = PredMode::Inter;
+        }
+        // A1 lies inside the left half of the same CU and must stay excluded.
+        motion[9] = PbMotion {
+            mv: [MotionVector { x: -3, y: 2 }, MotionVector::ZERO],
+            ..above
+        };
+        modes[9] = PredMode::Inter;
+        let refs = RefPicLists {
+            num_ref_idx_active: [1, 0],
+            ..RefPicLists::default()
+        };
+        let ctx = MvContext {
+            mv_info: &motion,
+            pred_mode: &modes,
+            pu_stride: 4,
+            min_pu_size: 4,
+            pic_width: 16,
+            pic_height: 16,
+            curr_poc: 1,
+            ref_pic_lists: &refs,
+            is_b_slice: false,
+            log2_parallel_merge_level: 2,
+            collocated: None,
+            ctb_size: 16,
+            no_backward_pred_flag: true,
+            collocated_from_l0_flag: true,
+        };
+        let candidates = derive_merge_candidates(
+            &ctx,
+            &MergePuParams {
+                xp: 8,
+                yp: 4,
+                w: 4,
+                h: 8,
+                part_idx: 1,
+                part_mode: PartMode::PartNx2N,
+                max_num_merge_cand: 5,
+            },
+        );
+        assert_eq!(candidates[0].mv[0], above.mv[0]);
+        assert_eq!(candidates[1].mv[0], MotionVector::ZERO);
     }
 }

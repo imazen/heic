@@ -55,14 +55,13 @@ reinterpreting the harness verdict.
 Strided limited-range BT.709 8-bit 4:4:4 conversion, native/scalar means:
 17² 529/533 ns (tie), 64² 4.1/8.5 us, 256² 65.8/78.5 us,
 1024² 636.3/695.8 us, 4096² 8.7/9.4 ms. The four larger paired intervals
-favor NEON. CV exceeds 20% in several smaller cells; see the full log.
+favor NEON. CV exceeds 20% in several smaller cells.
 Allocation happens outside timing for color cells; whole decode includes it.
 Every color output byte matches, including the 17-wide vector-tail case.
 These are existing-kernel results after the residual correctness fix, not
 before/after residual speed measurements.
 
-Fixtures are preserved outside git under
-`/Users/lilith/work/codec-artifacts/heic-arm-audit/`:
+Fixture checksums.
 
 - example.heic: SHA256 `7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2`
 - C002.heic: SHA256 `2b836102e528f7b465b295724b6928c5725a5ac3fe326c6bb54e5e8a18fc180f`
@@ -74,12 +73,8 @@ Strict bench clippy passed. Full measurement took 172.4 seconds.
 
 ## Native sampling
 
-The example fixture completed 200 RGBA8 decodes. Sampled costs and assembly
-provenance are in [profile.pointer.md](profile.pointer.md). The profile identifies
-residual/CABAC work and repeated coefficient-buffer copies; it does not establish
-a universal ceiling on HEIC optimization. The older CLAUDE.md claims that ARM
-4:4:4 stays scalar and that speedup is capped at 2% have been corrected against
-current dispatch and the measured limits.
+The example fixture completed 200 RGBA8 decodes. The profile identified
+residual decoding, CABAC, and coefficient-buffer copies.
 
 ## Caller-owned residual buffer
 

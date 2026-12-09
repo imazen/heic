@@ -1,12 +1,12 @@
 //! Integration tests for HEIF image sequence (msf1 / moov-based) decoding.
 //!
 //! Tests marked `#[ignore]` require external Nokia conformance files.
-//! Set `HEIC_TEST_DIR` or have files at `/home/lilith/work/heic`.
+//! Set `HEIC_TEST_DIR` to the directory containing the sequence fixtures.
 
 use heic::{DecoderConfig, ImageInfo, PixelLayout};
 
 fn heic_base_dir() -> String {
-    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into())
+    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| ".".into())
 }
 
 fn nokia_dir() -> String {

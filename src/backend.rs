@@ -47,6 +47,10 @@ use crate::heif::HevcDecoderConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
+    /// An application-provided HEVC decoder, configured with
+    /// [`crate::DecoderConfig::with_external_backend`].
+    #[cfg(feature = "backend-external")]
+    External,
     /// The pure-Rust HEVC decoder bundled with this crate.
     #[cfg(feature = "backend-rust")]
     Rust,
@@ -98,6 +102,8 @@ impl Backend {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "backend-external")]
+            Self::External => "external",
             #[cfg(feature = "backend-rust")]
             Self::Rust => "rust",
             #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
@@ -135,54 +141,46 @@ impl Backend {
 /// ```
 #[must_use]
 pub fn recommended_backends() -> Vec<Backend> {
-    let mut out: Vec<Backend> = Vec::new();
-    // Native backends first (when feature + target_os both match), then
-    // backend-rust as a last-resort fallback.
-    #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
-    {
-        out.push(Backend::MediaFoundation);
-    }
-    #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
-    {
-        out.push(Backend::D3d11va);
-    }
-    #[cfg(all(
-        feature = "backend-videotoolbox",
-        any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos",
-            target_os = "visionos"
-        )
-    ))]
-    {
-        out.push(Backend::VideoToolbox);
-    }
-    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
-    {
-        out.push(Backend::MediaCodec);
-    }
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    {
-        out.push(Backend::Vaapi);
-    }
-    #[cfg(feature = "backend-rust")]
-    {
-        out.push(Backend::Rust);
-    }
-    out
+    Vec::from([
+        // Native backends first (when feature + target_os both match), then
+        // backend-rust as a last-resort fallback.
+        #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
+        Backend::MediaFoundation,
+        #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+        Backend::D3d11va,
+        #[cfg(all(
+            feature = "backend-videotoolbox",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        ))]
+        Backend::VideoToolbox,
+        #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+        Backend::MediaCodec,
+        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        Backend::Vaapi,
+        #[cfg(feature = "backend-rust")]
+        Backend::Rust,
+    ])
 }
 
 impl Backend {
     fn needs_parsed_pps(self) -> bool {
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-        if self == Self::Vaapi {
-            return true;
+        {
+            self == Self::Vaapi
         }
         #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
-        if self == Self::D3d11va {
-            return true;
+        {
+            self == Self::D3d11va
         }
+        #[cfg(not(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-d3d11va", target_os = "windows")
+        )))]
         false
     }
 
@@ -198,6 +196,8 @@ impl Backend {
         match self {
             #[cfg(feature = "backend-rust")]
             Self::Rust => Box::new(RustBackend),
+            #[cfg(feature = "backend-external")]
+            Self::External => unreachable!("external backends are supplied by DecoderConfig"),
             #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
             Self::MediaFoundation => {
                 Box::new(heic_backend_mediafoundation::MediaFoundationBackend::new())
@@ -286,7 +286,7 @@ impl HevcBackend for RustBackend {
 /// constructing a trait object — avoids the Box allocation on the hot
 /// per-tile path in the common case.
 pub(crate) fn decode_one_tile(
-    backends: &[Backend],
+    backends: BackendSet<'_>,
     config: &HevcDecoderConfig,
     image_data: &[u8],
     width: u32,
@@ -296,28 +296,218 @@ pub(crate) fn decode_one_tile(
     TileDecoder::new(backends, false).decode(config, image_data, width, height, stop)
 }
 
+#[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+use heic_backend_mediacodec::MediaCodecBackend as NativeTileBatch;
+#[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+use heic_backend_vaapi::VaApiBackend as NativeTileBatch;
+
+#[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+use heic_backend_d3d11va::D3d11VaBackend as NativeTileBatch;
+
+/// An application-provided HEVC decoder. The host can use a browser,
+/// operating system, or another implementation for the HEVC access unit.
+/// HEIF parsing, tile placement and color conversion stay in this crate.
+#[cfg(feature = "backend-external")]
+pub trait ExternalHevcBackend: core::fmt::Debug + core::panic::RefUnwindSafe + Send + Sync {
+    /// Check whether this HEVC configuration can be used for a grid. An
+    /// unavailable configuration can select the next backend before tile
+    /// scheduling. Keep the check bounded and observe `stop` while waiting.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and limit errors end the request.
+    /// `BackendError::Unavailable` has the same effect as returning `Ok(false)`.
+    /// A decode error leaves the backend eligible for individual tile attempts.
+    fn supports_config(
+        &self,
+        _config: &HevcDecoderConfig,
+        _params: &HvccParams<'_>,
+        _stop: &dyn Stop,
+    ) -> core::result::Result<bool, BackendError> {
+        Ok(true)
+    }
+
+    /// Decode one length-prefixed HEVC access unit using the supplied hvcC.
+    /// Return the original component samples with their source bit depth,
+    /// chroma sampling and visible geometry. HEIF alpha is decoded separately.
+    ///
+    /// # Errors
+    ///
+    /// Decoding and availability errors let the dispatcher try the next backend.
+    /// Cancellation and resource-limit errors end the request.
+    fn decode_hevc(
+        &self,
+        config: &HevcDecoderConfig,
+        params: &HvccParams<'_>,
+        data: &[u8],
+        stop: &dyn Stop,
+    ) -> core::result::Result<DecodedFrame, BackendError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackendSet<'a> {
+    pub(crate) order: &'a [Backend],
+    #[cfg(feature = "backend-external")]
+    pub(crate) external: Option<&'a dyn ExternalHevcBackend>,
+}
+
+impl core::ops::Deref for BackendSet<'_> {
+    type Target = [Backend];
+
+    fn deref(&self) -> &Self::Target {
+        self.order
+    }
+}
+
+impl<'a> BackendSet<'a> {
+    pub(crate) const fn new(order: &'a [Backend]) -> Self {
+        Self {
+            order,
+            #[cfg(feature = "backend-external")]
+            external: None,
+        }
+    }
+
+    pub(crate) fn for_grid(
+        mut self,
+        config: &HevcDecoderConfig,
+        (width, height): (u32, u32),
+        stop: &dyn Stop,
+    ) -> Result<Self> {
+        #[cfg(feature = "backend-external")]
+        {
+            if self.order.first() == Some(&Backend::External) && self.order.len() > 1 {
+                if let Some(host) = self.external {
+                    crate::error::check_stop(stop)?;
+                    let units: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+                    let metadata = extract_sps_metadata(config);
+                    let params = native_tile_params(config, &units, &metadata, width, height);
+                    let support = host.supports_config(config, &params, stop);
+                    crate::error::check_stop(stop)?;
+                    match support {
+                        Ok(false) | Err(BackendError::Unavailable(_)) => {
+                            self.order = &self.order[1..];
+                        }
+                        Err(BackendError::Cancelled) => {
+                            return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                        }
+                        Err(BackendError::LimitsExceeded(message)) => {
+                            return Err(at!(HeicError::LimitExceeded(message)));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.order = &self.order[1..];
+                }
+            }
+        }
+        #[cfg(not(feature = "backend-external"))]
+        let _ = (&mut self, config, width, height, stop);
+        Ok(self)
+    }
+}
+
+#[cfg(feature = "backend-external")]
+fn validate_external_frame(
+    frame: &DecodedFrame,
+    params: &HvccParams<'_>,
+) -> core::result::Result<(), BackendError> {
+    let visible_width = frame
+        .width
+        .checked_sub(frame.crop_left)
+        .and_then(|width| width.checked_sub(frame.crop_right));
+    let visible_height = frame
+        .height
+        .checked_sub(frame.crop_top)
+        .and_then(|height| height.checked_sub(frame.crop_bottom));
+    let width = u64::from(frame.width);
+    let height = u64::from(frame.height);
+    let chroma = match frame.chroma_format {
+        0 => 0,
+        1 => width.div_ceil(2) * height.div_ceil(2),
+        2 => width.div_ceil(2) * height,
+        3 => width * height,
+        _ => {
+            return Err(BackendError::Decode(
+                "invalid external chroma format".into(),
+            ));
+        }
+    };
+    if !visible_width
+        .is_some_and(|width| width != 0 && (params.width == 0 || width == params.width))
+        || !visible_height
+            .is_some_and(|height| height != 0 && (params.height == 0 || height == params.height))
+        || frame.bit_depth != params.bit_depth_luma
+        || frame.chroma_format != params.chroma_format_idc
+        || frame.y_plane.len() as u64 != width * height
+        || frame.cb_plane.len() as u64 != chroma
+        || frame.cr_plane.len() as u64 != chroma
+        || frame.alpha_plane.is_some()
+    {
+        return Err(BackendError::Decode(
+            "external HEVC frame does not match the configuration".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Retain native decode sessions across the tiles of one grid.
 pub(crate) struct TileDecoder<'a> {
-    backends: &'a [Backend],
+    backends: BackendSet<'a>,
     instances: Vec<Option<Box<dyn HevcBackend>>>,
     multi_tile: bool,
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    vaapi_batches: Option<heic_backend_vaapi::VaApiBackend>,
-    #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-    vaapi_batch_rejected: bool,
+    #[cfg(any(
+        all(feature = "backend-vaapi", target_os = "linux"),
+        all(feature = "backend-mediacodec", target_os = "android"),
+        all(feature = "backend-d3d11va", target_os = "windows")
+    ))]
+    native_batch: Option<NativeTileBatch>,
+    #[cfg(any(
+        all(feature = "backend-vaapi", target_os = "linux"),
+        all(feature = "backend-mediacodec", target_os = "android"),
+        all(feature = "backend-d3d11va", target_os = "windows")
+    ))]
+    native_batch_rejected: bool,
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    recycled_frames: Option<std::sync::mpsc::Receiver<DecodedFrame>>,
 }
 
 impl<'a> TileDecoder<'a> {
-    pub(crate) fn new(backends: &'a [Backend], multi_tile: bool) -> Self {
+    pub(crate) fn new(backends: BackendSet<'a>, multi_tile: bool) -> Self {
         Self {
             backends,
             instances: Vec::new(),
             multi_tile,
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            vaapi_batches: None,
-            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-            vaapi_batch_rejected: false,
+            #[cfg(any(
+                all(feature = "backend-vaapi", target_os = "linux"),
+                all(feature = "backend-mediacodec", target_os = "android"),
+                all(feature = "backend-d3d11va", target_os = "windows")
+            ))]
+            native_batch: None,
+            #[cfg(any(
+                all(feature = "backend-vaapi", target_os = "linux"),
+                all(feature = "backend-mediacodec", target_os = "android"),
+                all(feature = "backend-d3d11va", target_os = "windows")
+            ))]
+            native_batch_rejected: false,
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            recycled_frames: None,
         }
+    }
+
+    #[cfg(all(
+        feature = "backend-mediacodec",
+        feature = "fast-transpose",
+        feature = "parallel",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_os = "android"
+    ))]
+    pub(crate) fn with_recycled_frames(
+        mut self,
+        frames: std::sync::mpsc::Receiver<DecodedFrame>,
+    ) -> Self {
+        self.recycled_frames = Some(frames);
+        self
     }
 
     #[cfg(feature = "parallel")]
@@ -342,58 +532,126 @@ impl<'a> TileDecoder<'a> {
         stop: &dyn Stop,
         mut consume: impl FnMut(usize, DecodedFrame) -> Result<()>,
     ) -> Result<()> {
-        #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+        #[cfg(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
+        ))]
         let mut next = 0;
-        #[cfg(not(all(feature = "backend-vaapi", target_os = "linux")))]
+        #[cfg(not(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
+        )))]
         let next = 0;
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
-        if self.backends.first() == Some(&Backend::Vaapi)
-            && !self.vaapi_batch_rejected
+        let (batch_backend, new_batch) = (Backend::Vaapi, NativeTileBatch::new);
+        #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+        let (batch_backend, new_batch) = (Backend::MediaCodec, NativeTileBatch::for_grid);
+        #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+        let (batch_backend, new_batch) = (Backend::D3d11va, NativeTileBatch::new);
+        #[cfg(any(
+            all(feature = "backend-vaapi", target_os = "linux"),
+            all(feature = "backend-mediacodec", target_os = "android"),
+            all(feature = "backend-d3d11va", target_os = "windows")
+        ))]
+        if self.backends.first() == Some(&batch_backend)
+            && !self.native_batch_rejected
             && tiles.len() > 1
         {
-            use heic_backend_vaapi::VaApiBackend;
-
             let nal_refs: Vec<&[u8]> = config.nal_units.iter().map(|n| n.as_slice()).collect();
             let metadata = extract_sps_metadata(config);
-            let mut params = native_tile_params(config, &nal_refs, &metadata, width, height);
+            let params = native_tile_params(config, &nal_refs, &metadata, width, height);
             // Reserve headroom for both mapped surfaces and host planes.
-            let surface_bytes = u64::from(params.coded_width)
-                .div_ceil(64)
-                .saturating_mul(u64::from(params.coded_height).div_ceil(64))
-                .saturating_mul(64 * 64 * 16);
+            let surface_bytes = native_surface_bytes(params.coded_width, params.coded_height);
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            let queue_limit = NativeTileBatch::MAX_IN_FLIGHT_TILES as u64;
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            let queue_limit = NativeTileBatch::MAX_TILE_BATCH as u64;
+            #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+            let queue_limit = 2;
             let batch_size = scratch_budget
                 .checked_div(surface_bytes)
                 .unwrap_or(0)
-                .min(VaApiBackend::MAX_TILE_BATCH as u64) as usize;
+                .min(queue_limit) as usize;
             if batch_size > 1 {
+                #[cfg(any(
+                    all(feature = "backend-vaapi", target_os = "linux"),
+                    all(feature = "backend-d3d11va", target_os = "windows")
+                ))]
                 let pps = extract_pps(config);
-                params.pps = pps.as_ref();
-                let backend = self.vaapi_batches.get_or_insert_with(VaApiBackend::new);
-                let mut payloads = [&[][..]; VaApiBackend::MAX_TILE_BATCH];
-                for tiles in tiles.chunks(batch_size) {
-                    for (payload, tile) in payloads.iter_mut().zip(tiles) {
-                        *payload = tile.as_ref();
+                #[cfg(any(
+                    all(feature = "backend-vaapi", target_os = "linux"),
+                    all(feature = "backend-d3d11va", target_os = "windows")
+                ))]
+                let params = HvccParams {
+                    pps: pps.as_ref(),
+                    ..params
+                };
+                let backend = self.native_batch.get_or_insert_with(new_batch);
+                let mut consumer_error = None;
+                let consume_frame = |frame| match consume(next, frame) {
+                    Ok(()) => {
+                        next += 1;
+                        Ok(())
                     }
-                    match backend.decode_tiles(&params, &payloads[..tiles.len()], stop) {
-                        Ok(frames) => {
-                            for frame in frames {
-                                consume(next, frame)?;
-                                next += 1;
-                            }
+                    Err(error) => {
+                        consumer_error = Some(error);
+                        Err(BackendError::Decode("tile consumer stopped".into()))
+                    }
+                };
+                #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+                let result = backend.decode_tile_stream_reusing(
+                    &params,
+                    tiles.iter().map(Cow::as_ref),
+                    batch_size,
+                    stop,
+                    || {
+                        self.recycled_frames
+                            .as_ref()
+                            .and_then(|frames| frames.try_recv().ok())
+                    },
+                    consume_frame,
+                );
+                #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+                let result = (|| {
+                    let mut consume_frame = consume_frame;
+                    let mut payloads = [&[][..]; NativeTileBatch::MAX_TILE_BATCH];
+                    for tiles in tiles.chunks(batch_size) {
+                        for (payload, tile) in payloads.iter_mut().zip(tiles) {
+                            *payload = tile.as_ref();
                         }
-                        Err(BackendError::Cancelled) => {
-                            crate::error::check_stop(stop)?;
-                            return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                        for frame in
+                            backend.decode_tiles(&params, &payloads[..tiles.len()], stop)?
+                        {
+                            consume_frame(frame)?;
                         }
-                        Err(BackendError::LimitsExceeded(message)) => {
-                            return Err(at!(HeicError::LimitExceeded(message)));
-                        }
-                        Err(_) => {
-                            // Retry the unconsumed tiles through the usual allowlist.
-                            self.vaapi_batches = None;
-                            self.vaapi_batch_rejected = true;
-                            break;
-                        }
+                    }
+                    Ok(())
+                })();
+                #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+                let result = backend.decode_tile_stream(
+                    &params,
+                    tiles.iter().map(Cow::as_ref),
+                    stop,
+                    consume_frame,
+                );
+                if let Some(error) = consumer_error {
+                    return Err(error);
+                }
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(BackendError::Cancelled) => {
+                        crate::error::check_stop(stop)?;
+                        return Err(at!(HeicError::Cancelled(enough::StopReason::Cancelled)));
+                    }
+                    Err(BackendError::LimitsExceeded(message)) => {
+                        return Err(at!(HeicError::LimitExceeded(message)));
+                    }
+                    Err(_) => {
+                        // Retry the unconsumed tiles through the usual allowlist.
+                        self.native_batch = None;
+                        self.native_batch_rejected = true;
                     }
                 }
             }
@@ -415,6 +673,18 @@ impl<'a> TileDecoder<'a> {
         height: u32,
         stop: &dyn Stop,
     ) -> Result<DecodedFrame> {
+        self.decode_with_wavefront(config, image_data, width, height, stop, None)
+    }
+
+    pub(crate) fn decode_with_wavefront(
+        &mut self,
+        config: &HevcDecoderConfig,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        stop: &dyn Stop,
+        _wavefront: Option<crate::hevc::WavefrontBudget>,
+    ) -> Result<DecodedFrame> {
         let backends = self.backends;
         if backends.is_empty() {
             return Err(at!(HeicError::NoBackendSelected));
@@ -428,7 +698,7 @@ impl<'a> TileDecoder<'a> {
             // boundary, appending this frame (`.at()`) so the trace reads
             // decoder-origin → here → caller (#25).
             let _ = (width, height);
-            return crate::hevc::decode_with_config_stop(config, image_data, stop)
+            return crate::hevc::decode_configured(config, image_data, stop, None, _wavefront)
                 .map_err(crate::error::hevc_at)
                 .at();
         }
@@ -457,30 +727,56 @@ impl<'a> TileDecoder<'a> {
             #[cfg(feature = "backend-rust")]
             if b == Backend::Rust {
                 // Fast path even when Rust is mid-allowlist — bypass trait.
-                return crate::hevc::decode_with_config_stop(config, image_data, stop)
+                return crate::hevc::decode_configured(config, image_data, stop, None, _wavefront)
                     .map_err(crate::error::hevc_at)
                     .at();
             }
-            let should_probe = instance.is_none() && b.needs_availability_probe();
-            let inst = instance.get_or_insert_with(|| b.instance(self.multi_tile));
-            if should_probe && !inst.is_available() {
-                *instance = None;
-                last_err = Some(truncate_backend_msg(&format!(
-                    "{}: backend reported unavailable",
-                    b.name()
-                )));
-                continue;
-            }
-            params.pps = if b.needs_parsed_pps() {
-                pps.get_or_init(|| extract_pps(config)).as_ref()
+            #[cfg(feature = "backend-external")]
+            let external_result = if b == Backend::External {
+                let result = if let Some(host) = backends.external {
+                    crate::error::check_stop(stop)?;
+                    let result = host.decode_hevc(config, &params, image_data, stop);
+                    crate::error::check_stop(stop)?;
+                    result.and_then(|frame| {
+                        validate_external_frame(&frame, &params)?;
+                        Ok(frame)
+                    })
+                } else {
+                    Err(BackendError::Unavailable(
+                        "no external HEVC decoder was configured",
+                    ))
+                };
+                Some(result)
             } else {
                 None
             };
-            let result = inst.decode_hevc(&params, image_data, stop);
-            if result.is_err() {
-                // A failed native submission can invalidate its session.
-                *instance = None;
-            }
+            #[cfg(not(feature = "backend-external"))]
+            let external_result = None;
+            let result = if let Some(result) = external_result {
+                result
+            } else {
+                let should_probe = instance.is_none() && b.needs_availability_probe();
+                let inst = instance.get_or_insert_with(|| b.instance(self.multi_tile));
+                if should_probe && !inst.is_available() {
+                    *instance = None;
+                    last_err = Some(truncate_backend_msg(&format!(
+                        "{}: backend reported unavailable",
+                        b.name()
+                    )));
+                    continue;
+                }
+                params.pps = if b.needs_parsed_pps() {
+                    pps.get_or_init(|| extract_pps(config)).as_ref()
+                } else {
+                    None
+                };
+                let result = inst.decode_hevc(&params, image_data, stop);
+                if result.is_err() {
+                    // A failed native submission can invalidate its session.
+                    *instance = None;
+                }
+                result
+            };
             match result {
                 Ok(frame) => return Ok(frame),
                 Err(BackendError::LimitsExceeded(m)) => {
@@ -512,6 +808,42 @@ impl<'a> TileDecoder<'a> {
             rejected_bitstream,
         }))
     }
+}
+
+#[cfg(any(
+    all(feature = "backend-vaapi", target_os = "linux"),
+    all(feature = "backend-mediacodec", target_os = "android"),
+    all(feature = "backend-d3d11va", target_os = "windows")
+))]
+fn native_surface_bytes(coded_width: u32, coded_height: u32) -> u64 {
+    u64::from(coded_width)
+        .div_ceil(64)
+        .saturating_mul(u64::from(coded_height).div_ceil(64))
+        .saturating_mul(64 * 64 * 16)
+}
+
+/// Number of emulator codec sessions that can each queue two tiles.
+#[cfg(all(
+    feature = "backend-mediacodec",
+    feature = "fast-transpose",
+    feature = "parallel",
+    target_os = "android",
+    target_arch = "x86_64"
+))]
+pub(crate) fn mediacodec_grid_session_capacity(
+    config: &HevcDecoderConfig,
+    (width, height): (u32, u32),
+    scratch_budget: u64,
+) -> u64 {
+    let metadata = extract_sps_metadata(config);
+    let nal_refs: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+    let params = native_tile_params(config, &nal_refs, &metadata, width, height);
+    if !NativeTileBatch::supports_parallel_grid(&params) {
+        return 0;
+    }
+    let per_session =
+        native_surface_bytes(params.coded_width, params.coded_height).saturating_mul(2);
+    scratch_budget.checked_div(per_session).unwrap_or(0)
 }
 
 fn native_tile_params<'a>(
@@ -551,7 +883,7 @@ fn native_tile_params<'a>(
 
 /// Decode an item carrying in-band Annex B parameter sets without an hvcC record.
 pub(crate) fn decode_without_config(
-    backends: &[Backend],
+    backends: BackendSet<'_>,
     image_data: &[u8],
     stop: &dyn Stop,
 ) -> Result<DecodedFrame> {
@@ -859,6 +1191,283 @@ fn populate_parsed_sps(sps: &crate::hevc::params::Sps) -> heic_core::sps::Parsed
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+    #[test]
+    fn d3d11va_tile_stream_preserves_order_and_recovers_after_consumer_stops() {
+        if std::env::var_os("HEIC_D3D11VA_HW").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("HEIC_D3D11VA_DEBUG").is_none());
+        let stop = &enough::Unstoppable;
+        let data = include_bytes!("../testdata/apple-hdr/hdr-sample.heic");
+        let container = crate::heif::parse(data, stop).unwrap();
+        let grid = container.primary_item().unwrap();
+        let ids = container.get_item_references(grid.id, crate::heif::FourCC::DIMG);
+        let tile = container.get_item(ids[0]).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        let payloads: Vec<_> = ids
+            .iter()
+            .map(|&id| container.get_item_data(id).unwrap())
+            .collect();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let pps = extract_pps(config);
+        let params = HvccParams {
+            pps: pps.as_ref(),
+            ..native_tile_params(config, &nals, &metadata, width, height)
+        };
+
+        let mut serial = NativeTileBatch::new();
+        let expected: Vec<_> = payloads
+            .iter()
+            .map(|payload| serial.decode_hevc(&params, payload, stop).unwrap())
+            .collect();
+        assert!(
+            expected
+                .iter()
+                .skip(1)
+                .any(|f| f.plane(0) != expected[0].plane(0))
+        );
+
+        let mut stream = NativeTileBatch::new();
+        let mut received = 0;
+        let error = stream
+            .decode_tile_stream(&params, payloads.iter().map(Cow::as_ref), stop, |_| {
+                received += 1;
+                Err(BackendError::Cancelled)
+            })
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Cancelled));
+        assert_eq!(received, 1);
+
+        // Change the first tile after cancelling with a copy still queued.
+        let count = payloads.len() + 3;
+        let mut received = 0;
+        stream
+            .decode_tile_stream(
+                &params,
+                payloads.iter().map(Cow::as_ref).cycle().skip(1).take(count),
+                stop,
+                |frame| {
+                    let expected = &expected[(1 + received) % expected.len()];
+                    assert_eq!((frame.width, frame.height), (width, height));
+                    assert_eq!(frame.bit_depth, expected.bit_depth);
+                    for component in 0..3 {
+                        assert_eq!(frame.plane(component), expected.plane(component));
+                    }
+                    received += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(received, count);
+    }
+
+    #[cfg(all(
+        feature = "backend-mediacodec",
+        target_os = "android",
+        target_arch = "x86_64"
+    ))]
+    #[test]
+    fn mediacodec_reuses_stills_with_a_changed_visible_width() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/libheif-examples/example.heic"),
+            stop,
+        )
+        .unwrap();
+        let item = container.primary_item().unwrap();
+        let config = item.hevc_config.as_ref().unwrap();
+        let (width, height) = item.dimensions.unwrap();
+        let payload = container.get_item_data(item.id).unwrap();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let mut backend = NativeTileBatch::new();
+        let first = backend.decode_hevc(&params, &payload, stop).unwrap();
+        let repeated = backend.decode_hevc(&params, &payload, stop).unwrap();
+        for component in 0..3 {
+            assert_eq!(repeated.plane(component), first.plane(component));
+        }
+
+        let clipped = backend
+            .decode_hevc(
+                &HvccParams {
+                    width: width - 1,
+                    ..params
+                },
+                &payload,
+                stop,
+            )
+            .unwrap();
+        assert_eq!((clipped.width, clipped.height), (width - 1, height));
+        assert_eq!(clipped.y_plane.len(), ((width - 1) * height) as usize);
+        assert_eq!(clipped.plane(1), first.plane(1));
+        assert_eq!(clipped.plane(2), first.plane(2));
+        for (row, first_row) in clipped
+            .y_plane
+            .chunks_exact((width - 1) as usize)
+            .zip(first.y_plane.chunks_exact(width as usize))
+        {
+            assert_eq!(row, &first_row[..(width - 1) as usize]);
+        }
+    }
+
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    #[test]
+    fn mediacodec_keeps_chroma_at_odd_visible_edges() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/apple-hdr/hdr-sample.heic"),
+            stop,
+        )
+        .unwrap();
+        let grid = container.primary_item().unwrap();
+        let tile_id = container
+            .get_item_references(grid.id, crate::heif::FourCC::DIMG)
+            .into_iter()
+            .next()
+            .unwrap();
+        let tile = container.get_item(tile_id).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        assert!(width.is_multiple_of(2) && height.is_multiple_of(2));
+        let payload = container.get_item_data(tile_id).unwrap();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let full = NativeTileBatch::new()
+            .decode_hevc(&params, &payload, stop)
+            .unwrap();
+        let clipped = NativeTileBatch::new()
+            .decode_hevc(
+                &HvccParams {
+                    width: width - 1,
+                    height: height - 1,
+                    ..params
+                },
+                &payload,
+                stop,
+            )
+            .unwrap();
+        assert_eq!((clipped.width, clipped.height), (width - 1, height - 1));
+        assert_eq!(clipped.y_plane.len(), ((width - 1) * (height - 1)) as usize);
+        assert_eq!(clipped.plane(1), full.plane(1));
+        assert_eq!(clipped.plane(2), full.plane(2));
+        for (row, full_row) in clipped
+            .y_plane
+            .chunks_exact((width - 1) as usize)
+            .zip(full.y_plane.chunks_exact(width as usize))
+        {
+            assert_eq!(row, &full_row[..(width - 1) as usize]);
+        }
+    }
+
+    #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+    #[test]
+    fn mediacodec_tile_stream_recovers_after_consumer_stops() {
+        let stop = &enough::Unstoppable;
+        let container = crate::heif::parse(
+            include_bytes!("../testdata/apple-hdr/hdr-sample.heic"),
+            stop,
+        )
+        .unwrap();
+        let grid = container.primary_item().unwrap();
+        let ids = container.get_item_references(grid.id, crate::heif::FourCC::DIMG);
+        let tile = container.get_item(ids[0]).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let (width, height) = tile.dimensions.unwrap();
+        let payloads: Vec<_> = ids
+            .iter()
+            .map(|&id| container.get_item_data(id).unwrap())
+            .collect();
+        let nals: Vec<_> = config.nal_units.iter().map(Vec::as_slice).collect();
+        let metadata = extract_sps_metadata(config);
+        let params = native_tile_params(config, &nals, &metadata, width, height);
+
+        let frames: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                NativeTileBatch::new()
+                    .decode_hevc(&params, payload, stop)
+                    .expect("fresh MediaCodec session decodes the tile")
+            })
+            .collect();
+        // Submit more tiles than fit in the queue so the codec has to refill.
+        let count = NativeTileBatch::MAX_IN_FLIGHT_TILES + payloads.len();
+        let stream = || payloads.iter().map(Cow::as_ref).cycle().take(count);
+        let mut backend = NativeTileBatch::for_grid();
+        let mut received = 0;
+        let error = backend
+            .decode_tile_stream(
+                &params,
+                stream(),
+                NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                stop,
+                |_| {
+                    received += 1;
+                    Err(BackendError::Cancelled)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Cancelled));
+        assert_eq!(received, 1);
+
+        let check_stream = |backend: &mut NativeTileBatch, first| {
+            let mut received = 0;
+            backend
+                .decode_tile_stream(
+                    &params,
+                    payloads
+                        .iter()
+                        .map(Cow::as_ref)
+                        .cycle()
+                        .skip(first)
+                        .take(count),
+                    NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                    stop,
+                    |frame| {
+                        let expected = &frames[(first + received) % frames.len()];
+                        assert_eq!(
+                            (frame.width, frame.height),
+                            (expected.width, expected.height)
+                        );
+                        for component in 0..3 {
+                            assert_eq!(frame.plane(component), expected.plane(component));
+                        }
+                        received += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(received, count);
+        };
+        check_stream(&mut backend, 0);
+        drop(backend);
+        let mut next_backend = NativeTileBatch::for_grid();
+        check_stream(&mut next_backend, 1);
+        // Reuse a drained stream with any input notifications still pending.
+        check_stream(&mut next_backend, 2);
+
+        #[cfg(panic = "unwind")]
+        {
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = next_backend.decode_tile_stream(
+                    &params,
+                    stream(),
+                    NativeTileBatch::MAX_IN_FLIGHT_TILES,
+                    stop,
+                    |_| panic!("test consumer unwinds before the queue drains"),
+                );
+            }));
+            assert!(stopped.is_err());
+            check_stream(&mut next_backend, 0);
+        }
+    }
+
     #[cfg(feature = "backend-rust")]
     #[test]
     fn in_band_parameter_sets_respect_backend_selection() {
@@ -874,10 +1483,11 @@ mod tests {
             heic_core::nal::hvcc_to_annexb(&item_data, config.length_size_minus_one + 1).unwrap(),
         );
 
-        let err = decode_without_config(&[], &annex_b, stop).unwrap_err();
+        let err = decode_without_config(BackendSet::new(&[]), &annex_b, stop).unwrap_err();
         assert!(matches!(err.error(), HeicError::NoBackendSelected));
 
-        let actual = decode_without_config(&[Backend::Rust], &annex_b, stop).unwrap();
+        let actual =
+            decode_without_config(BackendSet::new(&[Backend::Rust]), &annex_b, stop).unwrap();
         let expected = crate::hevc::decode_with_config(config, &item_data).unwrap();
         assert_eq!(
             (actual.width, actual.height),
@@ -895,12 +1505,30 @@ mod tests {
     }
 
     #[test]
-    fn recommended_includes_rust_when_compiled() {
-        let order = recommended_backends();
-        #[cfg(feature = "backend-rust")]
-        assert!(order.contains(&Backend::Rust));
-        #[cfg(not(feature = "backend-rust"))]
-        assert!(order.is_empty());
+    fn recommended_backends_match_enabled_platform_order() {
+        let expected = [
+            #[cfg(all(feature = "backend-mediafoundation", target_os = "windows"))]
+            Backend::MediaFoundation,
+            #[cfg(all(feature = "backend-d3d11va", target_os = "windows"))]
+            Backend::D3d11va,
+            #[cfg(all(
+                feature = "backend-videotoolbox",
+                any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "visionos"
+                )
+            ))]
+            Backend::VideoToolbox,
+            #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
+            Backend::MediaCodec,
+            #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
+            Backend::Vaapi,
+            #[cfg(feature = "backend-rust")]
+            Backend::Rust,
+        ];
+        assert_eq!(recommended_backends(), expected);
     }
 
     /// `extract_sps_metadata` falls through to defaults when given a config

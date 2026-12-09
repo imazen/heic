@@ -65,6 +65,31 @@ fn high_bit_rgb_uses_native_chroma_and_coded_crop_phase() {
             base.properties.push(nclx(1, 1, 1, full_range));
             let data = heif(std::slice::from_ref(&base), &[]);
             let frame = DecoderConfig::new().decode_to_frame(&data).unwrap();
+            #[cfg(all(
+                feature = "backend-videotoolbox",
+                any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "visionos"
+                )
+            ))]
+            {
+                let native = DecoderConfig::new()
+                    .with_backend(heic::Backend::VideoToolbox)
+                    .decode_to_frame(&data);
+                if bits == 10 {
+                    let native = native.expect("VideoToolbox must decode the Main10 fixture");
+                    assert_eq!(native.y_plane, frame.y_plane);
+                    assert_eq!(native.cb_plane, frame.cb_plane);
+                    assert_eq!(native.cr_plane, frame.cr_plane);
+                } else {
+                    assert!(
+                        native.is_err(),
+                        "12-bit decode requires a full-depth backend"
+                    );
+                }
+            }
             assert_eq!(
                 (frame.bit_depth, frame.chroma_format, frame.full_range),
                 (bits, 1, full_range)
@@ -182,12 +207,12 @@ impl DecodeRowSink for PaddedSink {
         assert!(strip.height <= 3);
         let bytes = &mut self.data
             [strip.y as usize * self.stride..(strip.y + strip.height) as usize * self.stride];
-        Ok(PixelViewMut::new_with_format_cow(
+        Ok(PixelViewMut::new(
             bytes,
             strip.width,
             strip.height,
             self.stride,
-            zenpixels::FormatCow::from_owned(format.clone()),
+            format.clone(),
         )
         .unwrap())
     }
@@ -586,7 +611,8 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
         stored.info().source_color.icc_profile.as_deref(),
         Some(icc.as_slice())
     );
-    let origin = stored.pixels().origin().unwrap();
+    let stored_pixels = stored.pixels();
+    let origin = stored_pixels.origin().unwrap();
     assert_eq!(origin.cicp(), Some(Cicp::new(1, 1, 1, false)));
     assert_eq!(origin.icc().map(AsRef::as_ref), Some(icc.as_slice()));
     // Adding ICC changes color authority while the same nclx drives
@@ -640,7 +666,7 @@ fn raw_nclx_icc_and_all_hdr_metadata_survive_bake_and_identity_conversion() {
     }
     let pq = tmap_case(false, false, false, true, true);
     let pq = decode(&pq, OrientationHint::Preserve, GainMapRender::BaseOnly);
-    let same = zenpixels_convert::ImagePlan::convert_with_peak(
+    let same = zenpixels_convert::PixelPlan::convert_with_peak(
         &pq.pixels(),
         pq.pixel_format(),
         &Default::default(),

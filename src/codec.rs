@@ -180,6 +180,17 @@ impl HeicDecoderConfig {
         self
     }
 
+    /// Prefer an application-provided HEVC backend for decode and streaming.
+    #[cfg(feature = "backend-external")]
+    #[must_use]
+    pub fn with_external_backend(
+        mut self,
+        backend: impl crate::ExternalHevcBackend + 'static,
+    ) -> Self {
+        self.inner = self.inner.with_external_backend(backend);
+        self
+    }
+
     /// Enable or disable gain map extraction.
     #[must_use]
     pub fn with_extract_gain_map(mut self, extract: bool) -> Self {
@@ -845,7 +856,7 @@ impl RowSinkAdapter<'_> {
                 &self.descriptor,
             )
             .map_err_at(|_| HeicError::InvalidData("invalid decoded strip"))?
-            .with_hdr(self.hdr)
+            .with_hdr(self.hdr.clone())
             .with_origin(&self.origin);
             self.inner
                 .push_rows(zencodec::decode::BatchMeta::final_rows(y), pixels)
@@ -1066,7 +1077,7 @@ impl HeicDecoder<'_> {
             })?;
 
             progress.run(|pulse| {
-                let backends = self.config.inner.backends();
+                let backends = self.config.inner.backend_set();
                 let fallback_info = crate::ImageInfo {
                     width,
                     height,
@@ -1229,7 +1240,7 @@ impl HeicDecoder<'_> {
 struct GridState {
     tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     tile_config: crate::heif::HevcDecoderConfig,
-    backends: alloc::vec::Vec<crate::Backend>,
+    backend_config: crate::DecoderConfig,
     rows: u32,
     cols: u32,
     tile_width: u32,
@@ -1284,7 +1295,7 @@ impl HeicStreamDecoder {
                 &container,
                 &decoder.preferred,
                 decoder.limits.as_ref(),
-                decoder.config.inner.backends(),
+                &decoder.config.inner,
                 stop_ref,
             )? {
                 let info = apply_policy(
@@ -1337,7 +1348,7 @@ impl HeicStreamDecoder {
         container: &crate::heif::HeifContainer<'_>,
         preferred: &[PixelFormat],
         limits: Option<&crate::Limits>,
-        backends: &[crate::Backend],
+        backend_config: &crate::DecoderConfig,
         stop: &dyn enough::Stop,
     ) -> Result<Option<GridState>, At<HeicError>> {
         use crate::heif::{ColorInfo, FourCC, ItemType};
@@ -1449,10 +1460,14 @@ impl HeicStreamDecoder {
         })?;
         let layout = descriptor_to_layout(&negotiated);
 
+        let backends =
+            backend_config
+                .backend_set()
+                .for_grid(&tile_config, (tile_width, tile_height), stop)?;
         Ok(Some(GridState {
             tile_data,
             tile_config,
-            backends: backends.to_vec(),
+            backend_config: backend_config.clone().with_backends(backends.order),
             rows,
             cols,
             tile_width,
@@ -1510,7 +1525,7 @@ impl HeicStreamDecoder {
                 break;
             }
             let mut tile_frame = crate::backend::decode_one_tile(
-                &grid.backends,
+                grid.backend_config.backend_set(),
                 &grid.tile_config,
                 &grid.tile_data[tile_idx],
                 grid.tile_width,
@@ -2108,10 +2123,7 @@ fn gain_map_pixels(
     };
     let spec = PixelFormat::new_const(
         layout,
-        zenpixels::ColorSpace::Untagged {
-            total_channels: channels,
-            alpha: zenpixels::AlphaMode::None,
-        },
+        zenpixels::ColorSpace::untagged(channels, zenpixels::AlphaMode::None),
     );
     PixelBuf::from_bytes(data, width, height, spec)
         .map_err_at(|_| HeicError::InvalidData("invalid gain-map pixel buffer"))
@@ -2135,13 +2147,13 @@ fn gain_map_alternate_space(
         }
     } else {
         info.alternate_cicp.and_then(|cicp| {
-            Some(ColorSpace::Rgb {
-                primaries: Primaries::from_cicp(cicp.color_primaries)?,
-                transfer: Transfer::from_cicp(cicp.transfer_characteristics)?,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-            })
+            Some(ColorSpace::rgb(
+                Primaries::from_cicp(cicp.color_primaries)?,
+                Transfer::from_cicp(cicp.transfer_characteristics)?,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ))
         })
     };
     if info.params.application_space() == zenpixels::GainMapColorSpace::Alternate
@@ -2184,14 +2196,20 @@ fn reconstruct_hdr_base(
     let mut hdr = if gain.origin == crate::GainMapOrigin::HeifTmap {
         let pixels = gain_map_pixels(gain.data, gain.width, gain.height, gain.channels)?;
         let alternate = gain_map_alternate_space(&gain_info)?;
-        let dual = zenpixels::DualLayerHdrView::new(
-            base.as_view(),
-            pixels.as_view(),
-            *params,
-            alternate.as_ref(),
-            Orientation::Identity,
-        )
-        .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
+        let base_view = base.as_view().with_orientation(Orientation::Identity);
+        let gm_view = pixels.as_view().with_orientation(Orientation::Identity);
+        let registration = if base_view.size() == gm_view.size() {
+            zenpixels::GridRegistration::CoSited
+        } else {
+            zenpixels::GridRegistration::Proportional
+        };
+        let groups = [zenpixels::PlaneGroupView::new(
+            zenpixels::GroupRole::gain_map(params.clone(), alternate),
+            registration,
+            gm_view,
+        )];
+        let dual = zenpixels::ImageView::with_groups(base_view, &groups)
+            .map_err_at(|_| HeicError::InvalidData("invalid ISO gain-map layers"))?;
         let mut config = target.map_or_else(
             GainMapApplyConfig::alternate_rendition,
             GainMapApplyConfig::from_display_boost_linear,
@@ -2323,6 +2341,14 @@ fn state_widened_depth(mut buffer: PixelBuf, color: u8, alpha: u8) -> PixelBuf {
 
 #[cfg(test)]
 mod tests {
+    fn read_example_fixture() -> Vec<u8> {
+        let file = std::env::var("HEIC_TEST_DIR").map_or_else(
+            |_| "testdata/libheif-examples/example.heic".into(),
+            |dir| format!("{dir}/libheif/examples/example.heic"),
+        );
+        std::fs::read(&file).unwrap_or_else(|error| panic!("cannot read {file}: {error}"))
+    }
+
     use rgb::{Rgb, Rgba};
     /// ICC outranks nclx when both exist. Readers measured in image-compat round 14
     /// that use color at all do the same, and AVIF's adapter already does.
@@ -2713,13 +2739,7 @@ mod tests {
     fn single_thread_decode_via_adapter() {
         use zencodec::decode::{Decode, DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
@@ -2743,13 +2763,7 @@ mod tests {
     /// Verify SingleThread native decode via with_max_threads on DecodeRequest.
     #[test]
     fn single_thread_native_decode() {
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = crate::DecoderConfig::new();
         let output = config
@@ -2771,13 +2785,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         // Set max_input_bytes to 100 bytes — much smaller than the file
@@ -2799,13 +2807,7 @@ mod tests {
     fn probe_allows_within_max_input_bytes() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         // Set max_input_bytes large enough to allow the file
@@ -2820,13 +2822,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_max_input_bytes(100);
@@ -2848,13 +2844,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
         use zencodec::errors::CategorizedError;
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let limits = ResourceLimits::none().with_max_input_bytes(100);
@@ -2877,13 +2867,7 @@ mod tests {
     fn probe_returns_lightweight_info() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let job = config.job();
@@ -2915,8 +2899,7 @@ mod tests {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
         // Use iPhone test file which has EXIF metadata
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
+        let path = std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| ".".into());
         let file = format!("{path}/test-images/classic-car-iphone12pro.heic");
         let Ok(data) = std::fs::read(&file) else {
             eprintln!("Skipping test: {file} not found");
@@ -2953,13 +2936,7 @@ mod tests {
     fn probe_and_probe_full_agree_on_dimensions() {
         use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 
-        let path =
-            std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into());
-        let file = format!("{path}/libheif/examples/example.heic");
-        let Ok(data) = std::fs::read(&file) else {
-            eprintln!("Skipping test: {file} not found");
-            return;
-        };
+        let data = read_example_fixture();
 
         let config = HeicDecoderConfig::new();
         let job_light = config.clone().job();

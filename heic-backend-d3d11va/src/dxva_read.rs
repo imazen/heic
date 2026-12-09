@@ -87,6 +87,12 @@ impl Readback {
         })
     }
 
+    pub(crate) fn queue_copy(&self) {
+        // SAFETY: both resources are live, the staging destination is unmapped,
+        // and this immediate context serializes the copy with decoder submissions.
+        unsafe { self.ctx.CopyResource(&self.destination, &self.source) };
+    }
+
     /// Read mapped NV12 or P010 into the visible planar samples.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
@@ -101,11 +107,7 @@ impl Readback {
         bit_depth: u8,
     ) -> Result<OutputPlanes, BackendError> {
         let ctx = &self.ctx;
-        let src_resource = &self.source;
         let dst_resource = &self.destination;
-        // SAFETY: both resources are live; CopyResource is the documented
-        // full-texture copy entry point.
-        unsafe { ctx.CopyResource(dst_resource, src_resource) };
 
         // 3. Map the staging texture for CPU read.
         // SAFETY: zeroed MAPPED_SUBRESOURCE is a valid initial state; the

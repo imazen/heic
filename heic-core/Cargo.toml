@@ -9,6 +9,8 @@ description = "Shared types and traits for the heic decoder backends (HevcBacken
 keywords = ["heic", "heif", "hevc", "image", "decoder"]
 categories = ["multimedia::images"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 std = ["archmage/std"]
@@ -23,7 +25,7 @@ whereat = { workspace = true }
 archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
 magetypes = { version = "0.9.33", default-features = false }
 safe_unaligned_simd = "0.2.5"
-zenpixels = { version = "0.5.0", default-features = false, optional = true }
+zenpixels = { version = "0.6.0", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

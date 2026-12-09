@@ -9,22 +9,16 @@
 //! Pipeline (per `decode_hevc` call):
 //!
 //! 1. `CMVideoFormatDescriptionCreateFromHEVCParameterSets` from the
-//!    VPS / SPS / PPS NAL payloads in `HvccParams.nal_units`. Cached on
-//!    `Inner` across subsequent decodes with matching dimensions /
-//!    bit-depth so the second tile of a grid skips the rebuild.
-//! 2. `VTDecompressionSessionCreate` with a synchronous output callback
-//!    that captures the produced `CVPixelBuffer` into a thread-local
-//!    slot (we drive decode synchronously per the
-//!    `VTDecompressionSession::create` contract — passing
-//!    `kVTDecodeFrame_EnableAsynchronousDecompression = 0` makes the
-//!    callback fire before `DecodeFrame` returns).
-//! 3. Wrap `image_data` (already hvcC length-prefixed slice NALs) in a
-//!    `CMBlockBuffer` via `CMBlockBufferCreateWithMemoryBlock`, then a
-//!    `CMSampleBuffer` via `CMSampleBufferCreate`.
-//! 4. `VTDecompressionSessionDecodeFrame` → callback fires →
-//!    `VTDecompressionSessionWaitForAsynchronousFrames` as a defensive
-//!    fence per the validation pass (some sessions queue work even in
-//!    sync mode).
+//!    VPS / SPS / PPS NAL payloads in `HvccParams.nal_units`. Decodes
+//!    with the same format reuse the session on `Inner`. On Apple Silicon
+//!    macOS, a small pool can also reuse drained still-image sessions across
+//!    requests.
+//! 2. Create a VTDecompressionSession with an output callback that
+//!    receives the per-frame capture state through its source refcon.
+//! 3. Wrap the hvcC length-prefixed input in a CMBlockBuffer and
+//!    a CMSampleBuffer.
+//! 4. Submit a synchronous decode. The return orders the callback's
+//!    writes. Drain any work reported as asynchronous before readback.
 //! 5. Lock the captured `CVPixelBuffer`, copy NV12 / P010 planes into
 //!    `Vec<u16>` planes, build the [`DecodedFrame`].
 
@@ -35,8 +29,10 @@
     target_os = "visionos"
 ))]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::{Mutex, PoisonError};
 use std::vec;
 use std::vec::Vec;
 
@@ -48,8 +44,11 @@ use objc2_core_media::{
     CMVideoFormatDescriptionCreateFromHEVCParameterSets,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferLockFlags, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetPixelFormatType, CVPixelBufferLockFlags,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
@@ -70,28 +69,9 @@ use objc2_video_toolbox::{
 /// thread than the one calling `decode_frame` — the earlier
 /// thread-local approach lost the captured pixel buffer in that case.
 ///
-/// # Memory ordering
-///
-/// The callback may fire on a VT worker thread, so the caller's
-/// read of `frame_output.pixel_buf` after `decode_frame` returns
-/// is — in theory — racing with the callback's write. Apple's VT
-/// documentation establishes the happens-before relationship for
-/// us:
-///
-/// 1. With `VTDecodeFrameFlags::empty()` (no
-///    `kVTDecodeFrame_EnableAsynchronousDecompression`),
-///    `VTDecompressionSessionDecodeFrame` *blocks the caller until
-///    the callback returns* per the docs — the function's return
-///    is the synchronization edge.
-/// 2. `VTDecompressionSessionWaitForAsynchronousFrames` is a hard
-///    fence even for sessions that schedule async work; it doesn't
-///    return until every queued callback has completed.
-///
-/// Together those two guarantees give us a sync edge ordering the
-/// callback's writes vs. the caller's reads — same semantics as
-/// `pthread_barrier_wait` for a 2-thread barrier. We therefore use
-/// plain (non-atomic) loads on the caller side; any acquire fence
-/// the platform requires is already issued by VT's blocking call.
+/// With asynchronous and temporal decode disabled, VideoToolbox
+/// completes the callback before returning from decode_frame. The
+/// caller drains any reported asynchronous work before reading this state.
 struct FrameOutput {
     status: i32,
     pixel_buf: Option<CFRetained<CVPixelBuffer>>,
@@ -101,18 +81,19 @@ struct FrameOutput {
 pub(super) struct Inner {
     /// Cached `VTDecompressionSession` + the format description it was
     /// built from. Rebuilt when the next HvccParams has different
-    /// dimensions / bit depth than the cached one.
+    /// dimensions, pixel format or parameter sets than the cached one.
     cached: Option<Cached>,
 }
 
 struct Cached {
     width: u32,
     height: u32,
-    bit_depth: u8,
+    pixel_format: u32,
     session: CFRetained<VTDecompressionSession>,
     format_desc: CFRetained<CMFormatDescription>,
     length_size: u8,
     parameter_sets: Vec<Vec<u8>>,
+    poolable: bool,
 }
 
 // SAFETY: see VideoToolboxBackend's unsafe impl Send — CF types here are
@@ -120,6 +101,96 @@ struct Cached {
 unsafe impl Send for Cached {}
 // SAFETY: same as Cached above — Inner holds only Send-safe components.
 unsafe impl Send for Inner {}
+
+const MAX_IDLE_SESSIONS: usize = 2;
+// Bound the size of decoded surfaces kept alive by each idle session.
+const MAX_IDLE_CODED_PIXELS: u64 = 1920 * 1088;
+static IDLE_SESSIONS: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
+
+impl Cached {
+    fn matches(&self, config: &HvccParams<'_>, pixel_format: u32) -> bool {
+        self.width == config.width
+            && self.height == config.height
+            && self.pixel_format == pixel_format
+            && self.length_size == config.length_size
+            && self
+                .parameter_sets
+                .iter()
+                .map(Vec::as_slice)
+                .eq(config.nal_units.iter().copied())
+    }
+}
+
+fn retain_idle(cached: Option<Cached>) {
+    let Some(cached) = cached.filter(|cached| cached.poolable) else {
+        return;
+    };
+    let evicted = {
+        let mut idle = IDLE_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = if idle.len() == MAX_IDLE_SESSIONS {
+            idle.pop_front()
+        } else {
+            None
+        };
+        idle.push_back(cached);
+        evicted
+    };
+    drop(evicted);
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        retain_idle(self.cached.take());
+    }
+}
+
+// Idle sessions must not depend on reference pictures, carry a new
+// parameter set, or contain an additional picture. The scan follows
+// the hvcC lengths without touching slice payloads beyond their headers.
+fn is_independent_still(mut data: &[u8], length_size: u8) -> bool {
+    if !(1..=4).contains(&length_size) {
+        return false;
+    }
+    let mut picture_kind = None;
+    for _ in 0..16 {
+        if data.is_empty() {
+            break;
+        }
+        let Some((prefix, rest)) = data.split_at_checked(length_size as usize) else {
+            return false;
+        };
+        let length = prefix
+            .iter()
+            .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+        let Some((nal, rest)) = rest.split_at_checked(length) else {
+            return false;
+        };
+        let [first, second, payload @ ..] = nal else {
+            return false;
+        };
+        if first & 0x81 != 0 || second >> 3 != 0 || second & 7 == 0 {
+            return false;
+        }
+        match (first >> 1) & 0x3f {
+            kind @ (19 | 20) => {
+                let Some(&header) = payload.first() else {
+                    return false;
+                };
+                let starts_picture = header & 0x80 != 0;
+                if picture_kind.map_or(!starts_picture, |previous| {
+                    starts_picture || previous != kind
+                }) {
+                    return false;
+                }
+                picture_kind = Some(kind);
+            }
+            35 | 38..=40 => {} // AUD, filler data, and prefix/suffix SEI.
+            _ => return false,
+        }
+        data = rest;
+    }
+    data.is_empty() && picture_kind.is_some()
+}
 
 impl Inner {
     pub(super) fn decode(
@@ -131,25 +202,95 @@ impl Inner {
         if stop.should_stop() {
             return Err(BackendError::Cancelled);
         }
-        if self.cached.as_ref().is_none_or(|cached| {
-            cached.width != config.width
-                || cached.height != config.height
-                || cached.bit_depth != config.bit_depth_luma
-                || cached.length_size != config.length_size
-                || !cached
-                    .parameter_sets
-                    .iter()
-                    .map(Vec::as_slice)
-                    .eq(config.nal_units.iter().copied())
-        }) {
-            self.cached = Some(build_cached(config)?);
+        if config.chroma_format_idc != 1
+            || !matches!(config.bit_depth_luma, 8 | 10)
+            || config.bit_depth_chroma != config.bit_depth_luma
+        {
+            return Err(BackendError::Decode(format!(
+                "VideoToolbox requires matching 8- or 10-bit 4:2:0 components, got luma depth {}, chroma depth {} and format {}",
+                config.bit_depth_luma, config.bit_depth_chroma, config.chroma_format_idc
+            )));
         }
-        let cached = self.cached.as_ref().expect("cached set above");
-        let result = decode_one_frame(cached, config, image_data);
+        let pixel_format = pixel_format(config);
+        let poolable = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && u64::from(config.coded_width) * u64::from(config.coded_height)
+                <= MAX_IDLE_CODED_PIXELS
+            && is_independent_still(image_data, config.length_size);
+        let mut reused = false;
+        let matching_session = self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.matches(config, pixel_format));
+        if !matching_session {
+            let previous = self.cached.take();
+            if poolable {
+                let mut idle = IDLE_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(index) = idle
+                    .iter()
+                    .position(|cached| cached.matches(config, pixel_format))
+                {
+                    self.cached = idle.remove(index);
+                    reused = true;
+                }
+            }
+            retain_idle(previous);
+            if self.cached.is_none() {
+                self.cached = Some(build_cached(config, pixel_format)?);
+            }
+        }
+        let cached = self.cached.as_mut().expect("cached set above");
+        cached.poolable &= poolable;
+        // A continuing still-image session has already completed its
+        // first submission. Use the synchronous return for later tiles.
+        let continuing_still_session = matching_session && cached.poolable;
+        let mut result = decode_one_frame(cached, config, image_data, continuing_still_session);
+        if reused && result.is_err() {
+            // Drop the failed session before asking VideoToolbox for a new one.
+            self.cached = None;
+            if stop.should_stop() {
+                return Err(BackendError::Cancelled);
+            }
+            let mut fresh = build_cached(config, pixel_format)?;
+            fresh.poolable = poolable;
+            result = decode_one_frame(&fresh, config, image_data, false);
+            self.cached = Some(fresh);
+        }
         if result.is_err() {
             self.cached = None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::is_independent_still;
+
+    #[test]
+    fn idle_session_requires_one_self_contained_idr() {
+        // Two-byte length prefixes, layer 0, temporal_id_plus1 = 1.
+        let prefix_sei = [0, 3, 39 << 1, 1, 0x80];
+        let first_slice = [0, 3, 19 << 1, 1, 0x80];
+        let next_slice = [0, 3, 19 << 1, 1, 0];
+        let inter_slice = [0, 3, 1 << 1, 1, 0x80];
+        let inline_sps = [0, 3, 33 << 1, 1, 0x80];
+        let valid = [prefix_sei, first_slice, next_slice].concat();
+        assert!(is_independent_still(&valid, 2));
+        assert!(!is_independent_still(&valid[..valid.len() - 1], 2));
+        assert!(!is_independent_still(&next_slice, 2));
+        assert!(!is_independent_still(&inter_slice, 2));
+        assert!(!is_independent_still(
+            &[inline_sps, first_slice].concat(),
+            2
+        ));
+        assert!(!is_independent_still(
+            &[first_slice, first_slice].concat(),
+            2
+        ));
+        assert!(!is_independent_still(
+            &[first_slice, inter_slice].concat(),
+            2
+        ));
     }
 }
 
@@ -165,17 +306,18 @@ pub(super) fn is_available() -> bool {
     true
 }
 
-fn build_cached(config: &HvccParams<'_>) -> Result<Cached, BackendError> {
+fn build_cached(config: &HvccParams<'_>, pixel_format: u32) -> Result<Cached, BackendError> {
     let format_desc = build_format_description(config)?;
-    let session = build_session(&format_desc, config)?;
+    let session = build_session(&format_desc, pixel_format)?;
     Ok(Cached {
         width: config.width,
         height: config.height,
-        bit_depth: config.bit_depth_luma,
+        pixel_format,
         session,
         format_desc,
         length_size: config.length_size,
         parameter_sets: config.nal_units.iter().map(|nal| nal.to_vec()).collect(),
+        poolable: true,
     })
 }
 
@@ -237,20 +379,21 @@ fn build_format_description(
     Ok(unsafe { CFRetained::from_raw(format_desc) })
 }
 
+fn pixel_format(config: &HvccParams<'_>) -> u32 {
+    match (config.bit_depth_luma == 10, config.full_range) {
+        (true, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        (true, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        (false, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        (false, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    }
+}
+
 fn build_session(
     format_desc: &CMFormatDescription,
-    config: &HvccParams<'_>,
+    pixel_format: u32,
 ) -> Result<CFRetained<VTDecompressionSession>, BackendError> {
-    // Destination pixel buffer attributes: ask VT for NV12 (8-bit) or
-    // P010 (10-bit) in video range. Honoring the bitstream's
-    // video_full_range_flag at YCbCr→RGB time means we don't ask VT to
-    // transcode here.
-    let pixel_fmt = if config.bit_depth_luma >= 10 {
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-    } else {
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    };
-    let dest_attrs = build_destination_attrs(pixel_fmt)?;
+    // Ask VT for biplanar output in the bitstream's native depth and range.
+    let dest_attrs = build_destination_attrs(pixel_format)?;
 
     let callback_record = VTDecompressionOutputCallbackRecord {
         decompressionOutputCallback: Some(decode_callback),
@@ -396,6 +539,7 @@ fn decode_one_frame(
     cached: &Cached,
     config: &HvccParams<'_>,
     image_data: &[u8],
+    continuing_still_session: bool,
 ) -> Result<DecodedFrame, BackendError> {
     // Build a CMBlockBuffer wrapping the slice NAL bytes. VT will keep
     // a reference to this buffer for the duration of the decode; we keep
@@ -413,11 +557,8 @@ fn decode_one_frame(
         pixel_buf: None,
     };
 
-    // Decode synchronously. Passing 0 for flags (no
-    // EnableAsynchronousDecompression) makes VT call the callback before
-    // returning per the documented contract; the
-    // WaitForAsynchronousFrames below is a defensive fence for the rare
-    // session that queues anyway.
+    // The empty flags request synchronous decode and disable temporal
+    // processing, so VideoToolbox completes the callback before returning.
     let mut info_flags = VTDecodeInfoFlags::empty();
     // SAFETY: session and sample_buffer are valid CFRetained handles;
     // source_frame_refcon points at `frame_output` which lives through
@@ -437,14 +578,21 @@ fn decode_one_frame(
         )));
     }
 
-    // Fence on any queued async work.
-    // SAFETY: standard VT API; session is alive.
-    let wait_status =
-        unsafe { VTDecompressionSession::wait_for_asynchronous_frames(&cached.session) };
-    if wait_status != 0 {
-        return Err(BackendError::Decode(format!(
-            "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {wait_status}"
-        )));
+    // With asynchronous and temporal flags clear, VideoToolbox completes
+    // the callback before decode_frame returns. Honor any asynchronous
+    // work reported by the session before reading the refcon.
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || !continuing_still_session
+        || info_flags.contains(VTDecodeInfoFlags::Asynchronous)
+    {
+        // SAFETY: the session and its per-frame refcon are still live.
+        let status =
+            unsafe { VTDecompressionSession::wait_for_asynchronous_frames(&cached.session) };
+        if status != 0 {
+            return Err(BackendError::Decode(format!(
+                "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {status}"
+            )));
+        }
     }
 
     if frame_output.status != 0 {
@@ -580,17 +728,11 @@ fn read_pixel_buffer(
         CVPixelBufferUnlockBaseAddress,
     };
 
-    // We always request a biplanar 4:2:0 destination (NV12 / P010) from VT in
-    // `build_session`, and the unpack loops below assume 4:2:0 chroma. If the
-    // source bitstream is 4:2:2 or 4:4:4 we'd be tagging a 4:2:0 buffer with
-    // the wrong chroma_format_idc, producing color-shifted / mis-subsampled
-    // pixels. Reject so the parent dispatcher falls through to the pure-Rust
-    // backend, which handles 4:2:2 / 4:4:4 correctly. (Done before locking so
-    // we don't touch buffer memory on the reject path.)
-    if config.chroma_format_idc != 1 {
+    let actual_format = CVPixelBufferGetPixelFormatType(pixel_buf);
+    let expected_format = pixel_format(config);
+    if actual_format != expected_format {
         return Err(BackendError::Decode(format!(
-            "VideoToolbox produces 4:2:0 output; source chroma_format_idc {} unsupported",
-            config.chroma_format_idc
+            "VideoToolbox returned pixel format {actual_format:#010x}, expected {expected_format:#010x}"
         )));
     }
 
@@ -656,9 +798,8 @@ fn read_pixel_buffer(
         ));
     }
 
-    if config.bit_depth_luma >= 10 {
-        // P010: u16 LE with value in the LOW 10 bits (unlike Windows MF's
-        // P010 which is MSB-aligned). Mask to 10 bits.
+    if config.bit_depth_luma == 10 {
+        // Core Video stores each 10-bit code in the high bits of a LE word.
         for row in 0..h {
             // SAFETY: visible row (crop_y + row) is within the pb_h-row Y
             // plane per the bounds check above; y_stride is the per-row byte
@@ -671,7 +812,7 @@ fn read_pixel_buffer(
             for x in 0..w {
                 let off = 2 * (crop_x + x);
                 let v = (u16::from(row_slice[off + 1]) << 8) | u16::from(row_slice[off]);
-                y_plane[row * w + x] = v & 0x3FF;
+                y_plane[row * w + x] = v >> 6;
             }
         }
         for row in 0..half_h {
@@ -686,8 +827,8 @@ fn read_pixel_buffer(
                 let off = 4 * (chroma_cx + x);
                 let cb = (u16::from(row_slice[off + 1]) << 8) | u16::from(row_slice[off]);
                 let cr = (u16::from(row_slice[off + 3]) << 8) | u16::from(row_slice[off + 2]);
-                cb_plane[row * half_w + x] = cb & 0x3FF;
-                cr_plane[row * half_w + x] = cr & 0x3FF;
+                cb_plane[row * half_w + x] = cb >> 6;
+                cr_plane[row * half_w + x] = cr >> 6;
             }
         }
     } else {

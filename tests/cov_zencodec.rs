@@ -135,14 +135,10 @@ impl DecodeRowSink for CollectSink {
         let len = strip.height as usize * stride;
         let end = start + len;
         let region = &mut self.buf[start..end];
-        Ok(PixelViewMut::new_with_format_cow(
-            region,
-            strip.width,
-            strip.height,
-            stride,
-            zenpixels::FormatCow::from_owned(format.clone()),
+        Ok(
+            PixelViewMut::new(region, strip.width, strip.height, stride, format.clone())
+                .expect("strip region sized correctly"),
         )
-        .expect("strip region sized correctly"))
     }
 
     fn finish(&mut self) -> Result<(), zencodec::decode::SinkError> {

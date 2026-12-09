@@ -76,9 +76,9 @@
 //! built-in AVIF detector. There is no conflict.
 
 use crate::{At, DecoderConfig, HeicError, ImageInfo, Limits, PixelLayout, ProbeError};
-use ::image::error::{DecodingError, ImageFormatHint, ParameterError, ParameterErrorKind};
-use ::image::{ColorType, ImageDecoder, ImageError, ImageResult};
+use image::error::{DecodingError, ImageFormatHint, ParameterError, ParameterErrorKind};
 use image::hooks::GenericReader;
+use image::{ColorType, ImageDecoder, ImageError, ImageResult};
 use std::io::Read;
 
 /// Register HEIC/HEIF decoding hooks for the `image` crate.

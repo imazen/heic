@@ -4,9 +4,9 @@
 //! The key operation is `_mm256_madd_epi16`: multiply 16 pairs of i16, sum adjacent
 //! pairs → 8 i32. This perfectly matches the DCT butterfly's multiply-accumulate pattern.
 //!
-//! wasm32: Uses 128-bit SIMD (`v128`) with i32x4 multiply-accumulate for IDST4 and IDCT8.
-//! Since wasm128 lacks `madd_epi16`, the butterfly uses i32x4 arithmetic (widen, multiply,
-//! add/sub) processing 4 columns in parallel per pass. IDCT16/32 delegate to scalar.
+//! wasm32: IDST4 and IDCT8 use `v128` with four columns of i32 arithmetic per pass.
+//! IDCT16 uses packed integer dot products. IDCT32 selects a butterfly from the
+//! occupied coefficient columns.
 
 // The `#[arcane]` macro generates multiple function variants for SIMD dispatch;
 // the allow attribute on individual functions does not propagate to generated code.
@@ -20,7 +20,7 @@ use safe_unaligned_simd::x86_64::{
 };
 
 #[cfg(target_arch = "wasm32")]
-use safe_unaligned_simd::wasm32::{v128_load, v128_store};
+use safe_unaligned_simd::wasm32::{v128_load, v128_load64_zero, v128_store};
 
 /// Pack two i16 coefficients into one i32 for `_mm256_set1_epi32` + `_mm256_madd_epi16`.
 /// `a` goes in the low 16 bits (multiplies the first element of each interleaved pair),
@@ -1295,6 +1295,131 @@ pub(crate) fn idst4_v3(
     _mm_storeu_si128::<[i16; 8]>((&mut output[8..16]).try_into().unwrap(), final_hi);
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn transpose4_v3(lo: __m128i, hi: __m128i) -> (__m128i, __m128i) {
+    let a = _mm_unpacklo_epi16(lo, hi);
+    let b = _mm_unpackhi_epi16(lo, hi);
+    (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn transform4_columns_v3<const DST: bool>(lo: __m128i, hi: __m128i) -> [__m128i; 4] {
+    let evens = _mm_unpacklo_epi16(lo, hi);
+    let odds = _mm_unpackhi_epi16(lo, hi);
+    if DST {
+        [
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(29, 84))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(74, 55))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(55, -29))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(74, -84))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(74, -74))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(0, 74))),
+            ),
+            _mm_add_epi32(
+                _mm_madd_epi16(evens, _mm_set1_epi32(pack(84, 55))),
+                _mm_madd_epi16(odds, _mm_set1_epi32(pack(-74, -29))),
+            ),
+        ]
+    } else {
+        let e0 = _mm_madd_epi16(evens, _mm_set1_epi32(pack(64, 64)));
+        let e1 = _mm_madd_epi16(evens, _mm_set1_epi32(pack(64, -64)));
+        let o0 = _mm_madd_epi16(odds, _mm_set1_epi32(pack(83, 36)));
+        let o1 = _mm_madd_epi16(odds, _mm_set1_epi32(pack(36, -83)));
+        [
+            _mm_add_epi32(e0, o0),
+            _mm_add_epi32(e1, o1),
+            _mm_sub_epi32(e1, o1),
+            _mm_sub_epi32(e0, o0),
+        ]
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[attune(v3)]
+fn inverse4_packed_v3<const DST: bool>(lo: __m128i, hi: __m128i, depth: u8) -> (__m128i, __m128i) {
+    let rounding = _mm_set1_epi32(64);
+    let [a, b, c, d] = transform4_columns_v3::<DST>(lo, hi)
+        .map(|row| _mm_srai_epi32::<7>(_mm_add_epi32(row, rounding)));
+    let (lo, hi) = transpose4_v3(_mm_packs_epi32(a, b), _mm_packs_epi32(c, d));
+
+    let shift = 20 - i32::from(depth);
+    let rounding = _mm_set1_epi32(1 << (shift - 1));
+    let shift = _mm_cvtsi32_si128(shift);
+    let [a, b, c, d] = transform4_columns_v3::<DST>(lo, hi)
+        .map(|row| _mm_sra_epi32(_mm_add_epi32(row, rounding), shift));
+    if DST {
+        transpose4_v3(_mm_packs_epi32(a, b), _mm_packs_epi32(c, d))
+    } else {
+        // The IDCT narrows by truncation in the second pass.
+        let retain_low_words =
+            _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
+        let [a, b, c, d] = [a, b, c, d].map(|row| _mm_shuffle_epi8(row, retain_low_words));
+        transpose4_v3(_mm_unpacklo_epi64(a, b), _mm_unpacklo_epi64(c, d))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[arcane(import_intrinsics)]
+pub(crate) fn reconstruct4_v3(
+    _token: X64V3Token,
+    coeffs: &[i16; 16],
+    plane: &mut [u16],
+    stride: usize,
+    qp: i32,
+    bit_depth: u8,
+    dst: bool,
+) -> bool {
+    let scale = i64::from(super::transform::LEVEL_SCALE[(qp % 6) as usize]) << (qp / 6);
+    if scale > 65534 {
+        return false;
+    }
+    let half = scale as i32 / 2;
+    let scale = _mm256_set1_epi32(((scale as i32 - half) << 16) | half);
+    let shift = i32::from(bit_depth) - 7;
+    let rounding = _mm256_set1_epi32(1 << (shift - 1));
+    let shift = _mm_cvtsi32_si128(shift);
+    let raw = _mm256_loadu_si256(coeffs);
+    // Unpack duplicates each coefficient, so the two half-scales add to the
+    // original scale. Packing the products restores the coefficient order.
+    let a = _mm256_madd_epi16(_mm256_unpacklo_epi16(raw, raw), scale);
+    let b = _mm256_madd_epi16(_mm256_unpackhi_epi16(raw, raw), scale);
+    let a = _mm256_sra_epi32(_mm256_add_epi32(a, rounding), shift);
+    let b = _mm256_sra_epi32(_mm256_add_epi32(b, rounding), shift);
+    let coeffs = _mm256_packs_epi32(a, b);
+    let lo = _mm256_castsi256_si128(coeffs);
+    let hi = _mm256_extracti128_si256::<1>(coeffs);
+    let (first, second) = if dst {
+        inverse4_packed_v3::<true>(lo, hi, bit_depth)
+    } else {
+        inverse4_packed_v3::<false>(lo, hi, bit_depth)
+    };
+
+    let bias = _mm_set1_epi16(i16::MIN);
+    let maximum = _mm_set1_epi16(((1i32 << bit_depth) - 1) as i16);
+    for (py, samples) in [(0, first), (2, second)] {
+        let first = py * stride;
+        let second = first + stride;
+        let lo = _mm_loadu_si64(plane[first..].first_chunk::<4>().unwrap());
+        let hi = _mm_loadu_si64(plane[second..].first_chunk::<4>().unwrap());
+        let prediction = _mm_unpacklo_epi64(lo, hi);
+        let sum = _mm_adds_epi16(_mm_xor_si128(prediction, bias), samples);
+        let output = _mm_min_epu16(_mm_xor_si128(sum, bias), maximum);
+        _mm_storeu_si64(plane[first..].first_chunk_mut::<4>().unwrap(), output);
+        _mm_storeu_si64(
+            plane[second..].first_chunk_mut::<4>().unwrap(),
+            _mm_srli_si128::<8>(output),
+        );
+    }
+    true
+}
+
 /// Scalar fallback for IDST 4x4
 pub(crate) fn idst4_scalar(
     _token: ScalarToken,
@@ -1384,6 +1509,60 @@ pub(crate) fn add_residual_block_scalar(
 // =============================================================================
 // SIMD dequantize: i16 × const → i16 with shift and clamp
 // =============================================================================
+
+/// Dequantize scaling-list coefficients with a signed rounded power-of-two shift.
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+pub(super) fn dequantize_scaled_v3(
+    _token: X64V3Token,
+    coeffs: &mut [i16],
+    factors: &[u8],
+    level_scale: i16,
+    shift: i32,
+) {
+    let scale = _mm256_set1_epi16(level_scale);
+    let left_shift = _mm_cvtsi32_si128(shift.clamp(0, 16));
+    let right_shift = _mm_cvtsi32_si128((-shift).max(0));
+    let rounding = _mm256_set1_epi32(if shift < 0 { 1 << (-shift - 1) } else { 0 });
+    let minimum = _mm256_set1_epi32(i32::from(i16::MIN));
+    let maximum = _mm256_set1_epi32(i32::from(i16::MAX));
+
+    for (coeffs, factors) in coeffs
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(factors.as_chunks::<16>().0)
+    {
+        let raw = _mm256_loadu_si256(coeffs);
+        let factors = _mm256_cvtepu8_epi16(_mm_loadu_si128(factors));
+        // Each positive i16 factor is at most 255 * 72.
+        let scale = _mm256_mullo_epi16(factors, scale);
+        let lower = _mm256_mullo_epi16(raw, scale);
+        let upper = _mm256_mulhi_epi16(raw, scale);
+        let a = _mm256_unpacklo_epi16(lower, upper);
+        let b = _mm256_unpackhi_epi16(lower, upper);
+        let (a, b) = if shift > 0 {
+            // Clamp before shifting to keep the i32 product in range.
+            // Shifts of at least 16 saturate each nonzero sample regardless.
+            (
+                _mm256_sll_epi32(
+                    _mm256_min_epi32(_mm256_max_epi32(a, minimum), maximum),
+                    left_shift,
+                ),
+                _mm256_sll_epi32(
+                    _mm256_min_epi32(_mm256_max_epi32(b, minimum), maximum),
+                    left_shift,
+                ),
+            )
+        } else {
+            (
+                _mm256_sra_epi32(_mm256_add_epi32(a, rounding), right_shift),
+                _mm256_sra_epi32(_mm256_add_epi32(b, rounding), right_shift),
+            )
+        };
+        _mm256_storeu_si256(coeffs, _mm256_packs_epi32(a, b));
+    }
+}
 
 /// Dequantize i16 coefficients: coeff * scale << qp_shift, then >> bd_shift with rounding.
 /// Processes 16 coefficients per AVX2 iteration.
@@ -1671,8 +1850,7 @@ pub(crate) fn idst4_wasm128(
 
 // --- WASM128 IDCT 8x8 ---
 // Two-pass (vertical + horizontal) with 8x8 transpose.
-// Each 1D pass processes 4 columns at a time using i32x4 arithmetic (two iterations
-// per pass to cover all 8 columns), since wasm128 lacks madd_epi16.
+// Each 1D pass processes four columns at a time using i32x4 arithmetic.
 
 /// IDCT8 1D pass on 4 columns. Takes the 8 input rows as v128 i32x4 values.
 /// Returns 8 output rows as i32x4 values.
@@ -1852,36 +2030,95 @@ pub(crate) fn idct8_wasm128(
 }
 
 // --- WASM128 IDCT 16x16 and 32x32 ---
-// Delegate to scalar _inner functions. The 16/32-point butterflies are hundreds of
-// lines of multiply-accumulate that don't benefit much from 4-wide i32 SIMD without
-// madd. LLVM auto-vectorizes the scalar loops when targeting simd128.
+// Select the 32-point butterfly from the occupied coefficient columns.
 
-/// WASM128 16x16 IDCT — delegates to scalar inner implementation.
+/// WASM128 16x16 IDCT with packed odd coefficients.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn idct16_wasm128(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     coeffs: &[i16; 256],
     output: &mut [i16; 256],
     bit_depth: u8,
 ) {
-    super::transform::idct16_inner(coeffs, output, bit_depth);
+    super::transform::wasm_dot::idct16(token, coeffs, output, bit_depth);
 }
 
-/// WASM128 32x32 IDCT — delegates to scalar inner implementation.
+/// Dispatch a 32-point inverse DCT using the occupied coefficient columns.
 #[cfg(target_arch = "wasm32")]
+#[arcane]
 pub(crate) fn idct32_wasm128(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     coeffs: &[i16; 1024],
     output: &mut [i16; 1024],
     bit_depth: u8,
 ) {
-    super::transform::idct32_inner(coeffs, output, bit_depth);
+    let rows = coeffs.as_chunks::<32>().0;
+    let mut middle_columns = i16x8_splat(0);
+    for row in rows {
+        let high = v128_load::<[i16; 8]>(row[24..32].try_into().unwrap());
+        if v128_any_true(high) {
+            super::transform::idct32_inner(coeffs, output, bit_depth);
+            return;
+        }
+        let center = v128_load::<[i16; 8]>(row[16..24].try_into().unwrap());
+        middle_columns = v128_or(middle_columns, center);
+    }
+    if v128_any_true(middle_columns) {
+        super::transform::wasm_dot::idct32_24_columns(token, coeffs, output, bit_depth);
+    } else if rows
+        .iter()
+        .all(|row| !v128_any_true(v128_load::<[i16; 8]>(row[8..16].try_into().unwrap())))
+    {
+        super::transform::idct32_narrow_columns::<8>(coeffs, output, bit_depth);
+    } else {
+        super::transform::idct32_narrow_columns::<16>(coeffs, output, bit_depth);
+    }
 }
 
 // --- WASM128 dequantize ---
 // Uses native v128 intrinsics for 8-wide processing with variable shift.
 // wasm128 has i32x4_shr(v, shift) which takes a runtime shift count, unlike
 // magetypes' const-only shift — so we get proper 8-wide SIMD for the full pipeline.
+
+/// Dequantize scaling-list coefficients with SIMD128 widening multiplies.
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+pub(super) fn dequantize_scaled_wasm128(
+    _token: Wasm128Token,
+    coeffs: &mut [i16],
+    factors: &[u8],
+    level_scale: i16,
+    shift: i32,
+) {
+    let scale = i16x8_splat(level_scale);
+    let left_shift = shift.clamp(0, 16) as u32;
+    let right_shift = (-shift).max(0) as u32;
+    let rounding = i32x4_splat(if shift < 0 { 1 << (-shift - 1) } else { 0 });
+    let minimum = i32x4_splat(i32::from(i16::MIN));
+    let maximum = i32x4_splat(i32::from(i16::MAX));
+    let apply_shift = |value| {
+        if shift > 0 {
+            i32x4_shl(i32x4_min(i32x4_max(value, minimum), maximum), left_shift)
+        } else {
+            i32x4_shr(i32x4_add(value, rounding), right_shift)
+        }
+    };
+
+    for (coeffs, factors) in coeffs
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(factors.as_chunks::<8>().0)
+    {
+        let factors = u16x8_extend_low_u8x16(v128_load64_zero(factors));
+        let products = i16x8_mul(factors, scale);
+        let raw = v128_load(coeffs);
+        let a = i32x4_extmul_low_i16x8(raw, products);
+        let b = i32x4_extmul_high_i16x8(raw, products);
+        let packed = i16x8_narrow_i32x4(apply_shift(a), apply_shift(b));
+        v128_store(coeffs, packed);
+    }
+}
 
 /// Dequantize i16 coefficients using WASM128 SIMD.
 /// Processes 8 coefficients per iteration (two i32x4 halves).

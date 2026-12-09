@@ -79,12 +79,12 @@ bench = false
 
 # Standalone roots must repeat the parent family pins.
 [patch.crates-io]
-# zencodec main uses planar layouts and CICP helpers added after the 0.5.0 tag.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
+rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "2e6ce2303f1575b78e7c3d0a1878da8ccc99422c" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "e2d892a099a0ba43c9274924ddf403e335d62a18" }
 
 [[bin]]
 name = "fuzz_inventory"

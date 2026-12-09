@@ -1,8 +1,8 @@
 //! HEVC bitstream and NAL unit parsing
 
 use crate::error::HevcError;
-use alloc::vec::Vec;
-use memchr::memchr;
+use alloc::{borrow::Cow, vec::Vec};
+use memchr::{memchr, memmem};
 
 use super::Result;
 use whereat::at;
@@ -195,7 +195,7 @@ pub struct NalUnit<'a> {
     /// Temporal ID plus 1
     pub nuh_temporal_id_plus1: u8,
     /// NAL unit payload (after header, emulation bytes removed)
-    pub payload: Vec<u8>,
+    pub payload: Cow<'a, [u8]>,
     /// EBSP positions (in the payload's pre-removal byte stream, i.e. relative
     /// to the byte after the 2-byte NAL header) of emulation prevention bytes
     /// that were stripped from `payload`. WPP / tile entry point offsets are
@@ -365,32 +365,69 @@ fn parse_nal_header(raw_data: &[u8]) -> Result<NalUnit<'_>> {
     })
 }
 
-/// Remove emulation prevention bytes (0x03) from RBSP.
+/// Convert an EBSP payload to RBSP, borrowing it if no bytes need removal.
 ///
 /// Returns the RBSP and a list of EBSP byte positions (in the input `data`)
 /// where 0x03 emulation prevention bytes were stripped. The positions are
 /// strictly increasing. Callers that need to convert EBSP-relative offsets
 /// (such as WPP/tile entry points per H.265 spec) to RBSP-relative offsets
 /// can subtract the count of EP positions strictly less than the EBSP offset.
-fn remove_emulation_prevention(data: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    let mut result = Vec::with_capacity(data.len());
-    let mut ep_positions = Vec::new();
-    let mut i = 0;
+fn remove_emulation_prevention(data: &[u8]) -> (Cow<'_, [u8]>, Vec<usize>) {
+    // Matches cannot overlap because the marker ends in a nonzero byte.
+    let ep_positions: Vec<_> = memmem::find_iter(data, &[0, 0, 3])
+        .map(|start| start + 2)
+        .collect();
 
-    while i < data.len() {
-        if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 3 {
-            // Emulation prevention byte found
-            result.push(0);
-            result.push(0);
-            ep_positions.push(i + 2); // EBSP position of the 0x03 byte
-            i += 3; // Skip the 0x03
-        } else {
-            result.push(data[i]);
-            i += 1;
-        }
+    if ep_positions.is_empty() {
+        return (Cow::Borrowed(data), ep_positions);
     }
 
-    (result, ep_positions)
+    let mut payload = Vec::with_capacity(data.len() - ep_positions.len());
+    let mut start = 0;
+    for &position in &ep_positions {
+        payload.extend_from_slice(&data[start..position]);
+        start = position + 1;
+    }
+    payload.extend_from_slice(&data[start..]);
+    (Cow::Owned(payload), ep_positions)
+}
+
+#[cfg(test)]
+#[test]
+fn emulation_prevention_scan_matches_bytewise_reference() {
+    let patterns: &[&[u8]] = &[
+        &[0, 0, 3],
+        &[0, 0, 0, 3, 3, 2],
+        &[0, 1, 3, 2, 1, 0, 0],
+        &[0, 0, 3, 0, 0, 3, 0, 0],
+        &[0xff, 0x80, 0x7f, 0, 0, 3, 0xff],
+    ];
+    for pattern in patterns {
+        for prefix in 0..18 {
+            for len in 0..64 {
+                let data: Vec<_> = core::iter::repeat_n(0x55, prefix)
+                    .chain(pattern.iter().copied().cycle())
+                    .take(len)
+                    .collect();
+                let (mut expected, mut positions) = (Vec::new(), Vec::new());
+                let mut i = 0;
+                while i < data.len() {
+                    if data[i..].starts_with(&[0, 0, 3]) {
+                        expected.extend_from_slice(&[0, 0]);
+                        positions.push(i + 2);
+                        i += 3;
+                    } else {
+                        expected.push(data[i]);
+                        i += 1;
+                    }
+                }
+                let (actual, offsets) = remove_emulation_prevention(&data);
+                assert_eq!(actual, expected, "{data:?}");
+                assert_eq!(offsets, positions, "{data:?}");
+                assert_eq!(matches!(actual, Cow::Borrowed(_)), offsets.is_empty());
+            }
+        }
+    }
 }
 
 /// Bitstream reader for parsing RBSP data

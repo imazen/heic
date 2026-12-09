@@ -97,19 +97,6 @@
 //! decoding. For grid-based images, [`DecodeRequest::decode_into`] reduces peak
 //! memory by ~60% compared to [`DecodeRequest::decode`] by streaming tiles
 //! directly to the output buffer.
-//!
-//! # Patents
-//!
-//! HEVC (H.265) and its use in HEIF containers may be covered by patents
-//! held by third parties, including members of the Access Advance HEVC
-//! patent pool. This decoder may or may not be subject to those patents
-//! depending on jurisdiction and use.
-//!
-//! **Imazen holds no patents** and grants only **copyright** permissions
-//! for the implementation in this crate (AGPL-3.0 or commercial). No
-//! patent rights are granted. This codec is **decode-only**. We are not
-//! lawyers; consult a patent attorney to determine whether a patent
-//! license is required for your use.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -126,6 +113,7 @@ extern crate alloc;
 // target_os they support.
 #[cfg(not(any(
     feature = "backend-rust",
+    feature = "backend-external",
     all(feature = "backend-mediafoundation", target_os = "windows"),
     all(
         feature = "backend-videotoolbox",
@@ -145,6 +133,7 @@ compile_error!(
      of: `backend-rust` (any target), `backend-mediafoundation` (windows), \
      `backend-videotoolbox` (apple), `backend-mediacodec` (android), \
      `backend-vaapi` (linux), `backend-d3d11va` (windows). \
+     Use `backend-external` with a host-supplied decoder. \
      Example: `cargo add heic --features backend-rust`."
 );
 
@@ -213,7 +202,11 @@ pub mod hevc;
 mod observation;
 mod progress;
 
+#[cfg(feature = "backend-external")]
+pub use backend::ExternalHevcBackend;
 pub use backend::{Backend, recommended_backends};
+#[cfg(feature = "backend-external")]
+pub use heic_core::{BackendError, HvccParams};
 
 #[cfg(feature = "zencodec")]
 mod codec;
@@ -221,7 +214,7 @@ mod codec;
 mod inventory;
 
 #[cfg(feature = "image")]
-mod image;
+mod image_adapter;
 
 #[cfg(feature = "zencodec")]
 pub use codec::{
@@ -230,7 +223,7 @@ pub use codec::{
 };
 
 #[cfg(feature = "image")]
-pub use image::register_decoding_hook;
+pub use image_adapter::register_decoding_hook;
 
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
@@ -966,6 +959,8 @@ pub struct DecoderConfig {
     /// Defaults to [`recommended_backends`]. Override with
     /// [`Self::with_backends`] or [`Self::with_backend`].
     backends: Vec<Backend>,
+    #[cfg(feature = "backend-external")]
+    external: Option<alloc::sync::Arc<dyn ExternalHevcBackend>>,
 }
 
 impl Default for DecoderConfig {
@@ -984,15 +979,16 @@ impl DecoderConfig {
     pub fn new() -> Self {
         Self {
             backends: recommended_backends(),
+            #[cfg(feature = "backend-external")]
+            external: None,
         }
     }
 
     /// Set the ordered allowlist of HEVC backends.
     ///
-    /// The first entry whose `is_available()` returns true is tried first;
-    /// recoverable failures (backend unavailable, bitstream rejection)
-    /// fall through to subsequent entries. An empty list causes decode to
-    /// return [`HeicError::NoBackendSelected`].
+    /// The first available backend that decodes the image supplies the output.
+    /// Recoverable failures fall through to subsequent entries. An empty
+    /// list causes decode to return [`HeicError::NoBackendSelected`].
     ///
     /// See [`Backend`] for the available variants and the allowlist
     /// fallthrough semantics.
@@ -1024,6 +1020,31 @@ impl DecoderConfig {
     #[must_use]
     pub fn backends(&self) -> &[Backend] {
         &self.backends
+    }
+
+    /// Prefer an application-provided HEVC decoder. Previously configured
+    /// backends remain available for fallback.
+    ///
+    /// Use [`Self::with_backends`] afterward to set an explicit order. Clones
+    /// share the decoder, which must support concurrent requests.
+    #[cfg(feature = "backend-external")]
+    #[must_use]
+    pub fn with_external_backend(mut self, backend: impl ExternalHevcBackend + 'static) -> Self {
+        self.external = Some(alloc::sync::Arc::new(backend));
+        self.backends
+            .retain(|&selected| selected != Backend::External);
+        self.backends.insert(0, Backend::External);
+        self
+    }
+
+    pub(crate) fn backend_set(&self) -> crate::backend::BackendSet<'_> {
+        let backends = crate::backend::BackendSet::new(&self.backends);
+        #[cfg(feature = "backend-external")]
+        let backends = crate::backend::BackendSet {
+            external: self.external.as_deref(),
+            ..backends
+        };
+        backends
     }
 
     /// One-shot decode: decode HEIC data to pixels in the requested layout.
@@ -1072,7 +1093,7 @@ impl DecoderConfig {
     ///
     /// Returns an error if the data is not valid HEIC/HEIF format.
     pub fn decode_to_frame(&self, data: &[u8]) -> Result<hevc::DecodedFrame> {
-        decode::decode_to_frame(data, None, &Unstoppable, None, self.backends(), true)
+        decode::decode_to_frame(data, None, &Unstoppable, None, self.backend_set(), true)
     }
 
     /// Estimate the peak memory usage for decoding an image of given dimensions.
@@ -1148,7 +1169,7 @@ impl DecoderConfig {
     ///
     /// Returns an error if the file has no gain map or decoding fails.
     pub fn decode_gain_map(&self, data: &[u8]) -> Result<HdrGainMap> {
-        decode::decode_gain_map(data, self.backends())
+        decode::decode_gain_map(data, self.backend_set())
     }
 
     /// Extract raw EXIF (TIFF) data from a HEIC file.
@@ -1217,7 +1238,7 @@ impl DecoderConfig {
         data: &[u8],
         layout: PixelLayout,
     ) -> Result<Option<DecodeOutput>> {
-        decode::decode_thumbnail(data, layout, self.backends())
+        decode::decode_thumbnail(data, layout, self.backend_set())
     }
 
     /// List all auxiliary images linked to the primary image.
@@ -1273,7 +1294,7 @@ impl DecoderConfig {
     /// Returns an error if the file has no depth map, the depth item
     /// cannot be located, or HEVC decoding fails.
     pub fn decode_depth(&self, data: &[u8]) -> Result<DepthMap> {
-        decode::decode_depth(data, self.backends())
+        decode::decode_depth(data, self.backend_set())
     }
 
     /// Decode embedded depth with caller limits and cooperative cancellation.
@@ -1293,7 +1314,7 @@ impl DecoderConfig {
         limits: &Limits,
         stop: &dyn enough::Stop,
     ) -> Result<DepthMap> {
-        decode::decode_depth_with_options(data, self.backends(), limits, stop, true)
+        decode::decode_depth_with_options(data, self.backend_set(), limits, stop, true)
     }
 
     /// Decode a specific auxiliary image by item ID.
@@ -1314,7 +1335,7 @@ impl DecoderConfig {
         item_id: u32,
         layout: PixelLayout,
     ) -> Result<DecodeOutput> {
-        decode::decode_auxiliary_item(data, item_id, layout, self.backends())
+        decode::decode_auxiliary_item(data, item_id, layout, self.backend_set())
     }
 
     /// Decode all available segmentation mattes from a HEIC file.
@@ -1330,7 +1351,7 @@ impl DecoderConfig {
     /// Returns an error if the HEIF container is malformed or matte
     /// decoding fails.
     pub fn decode_mattes(&self, data: &[u8]) -> Result<Vec<SegmentationMatte>> {
-        decode::decode_mattes(data, self.backends())
+        decode::decode_mattes(data, self.backend_set())
     }
 
     /// Decode a specific segmentation matte type from a HEIC file.
@@ -1347,7 +1368,7 @@ impl DecoderConfig {
         data: &[u8],
         matte_type: &AuxiliaryImageType,
     ) -> Result<Option<SegmentationMatte>> {
-        decode::decode_matte(data, matte_type, self.backends())
+        decode::decode_matte(data, matte_type, self.backend_set())
     }
 }
 
@@ -1366,9 +1387,7 @@ pub struct DecodeRequest<'a> {
     pulse: Option<&'a dyn how_far::Pulse>,
     /// Maximum thread count for parallel tile decoding.
     ///
-    /// `None` means use the default (global rayon pool when `parallel` feature
-    /// is enabled, sequential otherwise). `Some(1)` forces single-threaded
-    /// decode even when the `parallel` feature is on.
+    /// `None` selects the default. `Some(1)` forces single-threaded decode.
     max_threads: Option<usize>,
     /// Whether to bake the image's orientation (`irot`/`imir`) into the
     /// decoded pixels. Default `true`.
@@ -1425,14 +1444,14 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Limit the number of threads used for parallel tile decoding.
+    /// Limit the number of threads used to decode a picture.
     ///
-    /// When the `parallel` feature is enabled, tile decoding uses rayon for
-    /// parallelism. This method overrides the default thread count:
-    ///
-    /// - `Some(1)` forces single-threaded decode
-    /// - `Some(n)` uses at most `n` threads
-    /// - `None` (default) uses the global rayon pool
+    /// With the `parallel` feature, tile decoding and RGB conversion use
+    /// up to this many threads. The Rust backend on native and threaded WASI
+    /// targets can also reconstruct wavefront rows of a single image within
+    /// this limit. A limit of 1 forces sequential decoding.
+    /// By default, parallel requests use a shared pool. They respect an
+    /// enclosing Rayon pool and the `RAYON_NUM_THREADS` environment setting.
     ///
     /// Without the `parallel` feature, this has no effect.
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
@@ -1449,19 +1468,32 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode(self) -> Result<DecodeOutput> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode pixels"]);
-        let result = progress.run(|pulse| self.decode_observed(pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || self.decode_observed(pulse))
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_observed(pulse)
+        });
         progress.complete(result)
     }
 
     fn decode_observed(&self, pulse: &dyn how_far::Pulse) -> Result<DecodeOutput> {
-        let frame = decode::decode_to_frame_pulse(
+        let decoded = decode::decode_primary_pulse(
             self.data,
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
+            Some(self.layout),
         )?;
+        #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
+        if let decode::DecodedPrimary::Packed(output) = decoded {
+            return Ok(output);
+        }
+        let frame = decoded.into_frame();
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
@@ -1474,14 +1506,10 @@ impl<'a> DecodeRequest<'a> {
             limits.check_memory(output_bytes)?;
         }
 
+        #[cfg(feature = "parallel")]
+        let data = decode::to_pixels_parallel(&frame, self.layout, self.max_threads)?;
+        #[cfg(not(feature = "parallel"))]
         let data = match self.layout {
-            #[cfg(all(feature = "parallel", feature = "backend-rust"))]
-            PixelLayout::Rgb8
-                if self.max_threads.is_none()
-                    && self._config.backends().first() == Some(&Backend::Rust) =>
-            {
-                decode::to_rgb_parallel(&frame)?
-            }
             PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
             PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
             PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
@@ -1514,7 +1542,16 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode_into(self, output: &mut [u8]) -> Result<(u32, u32)> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode into buffer"]);
-        let result = progress.run(|pulse| self.decode_into_observed(output, pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || {
+                    self.decode_into_observed(output, pulse)
+                })
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_into_observed(output, pulse)
+        });
         progress.complete(result)
     }
 
@@ -1531,7 +1568,7 @@ impl<'a> DecodeRequest<'a> {
             self.layout,
             output,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
         )? {
             return Ok(result);
         }
@@ -1542,7 +1579,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )?;
 
@@ -1620,7 +1657,7 @@ impl<'a> DecodeRequest<'a> {
             self.layout,
             sink,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
         )? {
             return Ok(result);
         }
@@ -1631,7 +1668,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )?;
 
@@ -1674,7 +1711,14 @@ impl<'a> DecodeRequest<'a> {
     pub fn decode_yuv(self) -> Result<hevc::DecodedFrame> {
         let observation = observation::borrowed(self.pulse, self.stop);
         let mut progress = progress::Sequence::new(&observation, &["Decode YCbCr"]);
-        let result = progress.run(|pulse| self.decode_yuv_observed(pulse));
+        let result = progress.run(|pulse| {
+            #[cfg(feature = "parallel")]
+            {
+                decode::in_decode_pool(self.max_threads, || self.decode_yuv_observed(pulse))
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.decode_yuv_observed(pulse)
+        });
         progress.complete(result)
     }
 
@@ -1684,7 +1728,7 @@ impl<'a> DecodeRequest<'a> {
             self.limits,
             pulse,
             self.max_threads,
-            self._config.backends(),
+            self._config.backend_set(),
             self.apply_orientation,
         )
     }

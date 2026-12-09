@@ -25,7 +25,7 @@ import os, struct, subprocess, sys, shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "testdata", "features")
-LIBHEIF = "/home/lilith/work/heic/libheif/build-native"
+LIBHEIF = os.environ.get("LIBHEIF_BUILD_DIR", "libheif/build-native")
 HEIFENC = os.path.join(LIBHEIF, "examples", "heif-enc")
 ENV = dict(os.environ, LD_LIBRARY_PATH=f"{LIBHEIF}:{LIBHEIF}/libheif:" + os.environ.get("LD_LIBRARY_PATH", ""))
 
@@ -391,7 +391,7 @@ def main():
     run(["exiftool", "-overwrite_original", "-XMP:Subject=zenfixture",
          "-XMP:Creator=heic-tests", f"{OUT}/xmp.heic"])
 
-    # lossless (currently errors cleanly — cu_transquant_bypass unsupported; see CLAUDE.md)
+    # lossless
     enc(f"{tmp}/rgb.png", f"{OUT}/lossless.heic", "-L")
 
     total = 0

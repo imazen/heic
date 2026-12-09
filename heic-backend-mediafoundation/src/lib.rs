@@ -76,7 +76,7 @@ mod tests {
     /// Smoke test: `MediaFoundationBackend::is_available()` should return
     /// `true` on a Windows host where the HEVC Video Extensions package is
     /// installed (true on every dev box for this crate; CI runners need
-    /// `winget install --id 9N4WGH0Z6VHQ` first per spec.md).
+    /// `winget install --id 9N4WGH0Z6VHQ` first).
     ///
     /// Skipped via env var on CI runners that don't have the extension
     /// installed — exits early with a printed message rather than failing,

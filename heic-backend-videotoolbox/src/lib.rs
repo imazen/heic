@@ -12,7 +12,7 @@
 //! needed. Hardware-accelerated paths require an HEVC-capable GPU
 //! (Apple Silicon, every Intel Mac with Kaby Lake or newer iGPU). On
 //! older Intel Macs lacking HW support, VT silently falls back to
-//! software decode — [`Self::is_available`] still returns true and decode
+//! software decode. [`HevcBackend::is_available`] still returns true and decode
 //! succeeds.
 //!
 //! # NAL format

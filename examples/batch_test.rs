@@ -3,11 +3,11 @@
 // Usage: cargo run --release --example batch_test [test-images-dir] [ref-images-dir]
 
 fn heic_base_dir() -> String {
-    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| "/home/lilith/work/heic".into())
+    std::env::var("HEIC_TEST_DIR").unwrap_or_else(|_| ".".into())
 }
 
 fn heic_output_dir() -> String {
-    std::env::var("HEIC_OUTPUT_DIR").unwrap_or_else(|_| "/mnt/v/output/heic-decoder".into())
+    std::env::var("HEIC_OUTPUT_DIR").unwrap_or_else(|_| "target/heic-decoder-output".into())
 }
 
 fn main() {

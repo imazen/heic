@@ -17,7 +17,7 @@ const ITU_BASE: &str =
     "https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1";
 
 /// Path to dec265 reference decoder
-const DEC265: &str = "/home/lilith/work/heic/libde265-src/build/dec265/dec265";
+const DEC265: &str = "libde265-src/build/dec265/dec265";
 
 /// Conformance vectors directory
 fn vectors_dir() -> PathBuf {
@@ -126,9 +126,10 @@ fn ensure_reference_yuv(name: &str, bitstream: &Path) -> Option<PathBuf> {
         Some(ref_path)
     } else {
         // Fallback to dec265
-        if Path::new(DEC265).exists() {
+        let dec265 = std::env::var_os("HEIC_DEC265").unwrap_or_else(|| DEC265.into());
+        if Path::new(&dec265).exists() {
             eprintln!("  ffmpeg failed, trying dec265 (WARNING: decode order)...");
-            let status = Command::new(DEC265)
+            let status = Command::new(dec265)
                 .arg(bitstream)
                 .args(["-o", ref_path.to_str()?])
                 .arg("--quiet")
@@ -361,7 +362,7 @@ fn run_conformance_test(name: &str) {
 #[test]
 fn girlshy() {
     // Local test: libde265 test bitstream (I, P, B frames)
-    let bitstream = Path::new("/home/lilith/work/heic/libde265-src/testdata/girlshy.h265");
+    let bitstream = Path::new("libde265-src/testdata/girlshy.h265");
     if !bitstream.exists() {
         eprintln!("SKIP: girlshy.h265 not found");
         return;

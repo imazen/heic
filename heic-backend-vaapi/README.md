@@ -1,6 +1,7 @@
 # heic-backend-vaapi
 
-Linux libva (VA-API) HEVC decoder backend for the [`heic`](../) crate.
+Linux libva (VA-API) HEVC decoder backend for the
+[`heic`](https://github.com/imazen/heic) crate.
 
 Wraps libva's `VAEntrypointVLD` HEVC decoder so that the heic
 dispatcher can route HEIC decode to:
@@ -68,7 +69,7 @@ Two options to actually get VA-API running on WSL:
    so the driver init fails honestly and the probe correctly reports
    unavailable — same effect as not installing the driver. The
    patch is documented in
-   [`src/lib.rs`](src/lib.rs)'s module docs.
+   [`src/lib.rs`](https://github.com/imazen/heic/blob/main/heic-backend-vaapi/src/lib.rs)'s module docs.
 
 2. **Mount a real `/dev/dri` into WSL** via a custom WSL kernel with
    the appropriate DRM ioctl support. This is involved enough that
@@ -76,7 +77,7 @@ Two options to actually get VA-API running on WSL:
 
 For end-to-end runtime validation on a real Linux+GPU host, use the
 `vaapi-runtime.yml` GitHub Actions workflow (`workflow_dispatch`) or
-the [`vaapi_decode_test`](../examples/vaapi_decode_test.rs) example
+the [`vaapi_decode_test`](https://github.com/imazen/heic/blob/main/examples/vaapi_decode_test.rs) example
 directly:
 
 ```bash
@@ -103,3 +104,8 @@ compiles cleanly on systems that have neither `libva.so.2` nor
 `libva-dev` installed. The probe runs at decode time and falls
 through to the rust backend when libva isn't present — useful for
 shipping a single binary that auto-detects the available decoder.
+
+## License
+
+[AGPL-3.0](https://github.com/imazen/heic/blob/main/LICENSE-AGPL3) or
+[Imazen commercial license](https://github.com/imazen/heic/blob/main/LICENSE-COMMERCIAL).

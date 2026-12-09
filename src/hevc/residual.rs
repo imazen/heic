@@ -140,6 +140,10 @@ pub struct CoeffBuffer {
     pub log2_size: u8,
     /// Number of non-zero coefficients
     pub num_nonzero: u16,
+    #[cfg(target_arch = "wasm32")]
+    active_end: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) active_sub_block_columns: u32,
 }
 
 impl Default for CoeffBuffer {
@@ -148,6 +152,10 @@ impl Default for CoeffBuffer {
             coeffs: [0; MAX_COEFF],
             log2_size: 2,
             num_nonzero: 0,
+            #[cfg(target_arch = "wasm32")]
+            active_end: 0,
+            #[cfg(target_arch = "wasm32")]
+            active_sub_block_columns: 0,
         }
     }
 }
@@ -158,7 +166,20 @@ impl CoeffBuffer {
     pub fn reset(&mut self, log2_size: u8) {
         self.log2_size = log2_size;
         self.num_nonzero = 0;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.coeffs[..self.active_end].fill(0);
+            self.active_end = 0;
+            self.active_sub_block_columns = 0;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         self.coeffs[..1 << (2 * log2_size)].fill(0);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn dequantization_len(&self) -> usize {
+        // Round up to a SIMD vector. The unused tail remains zero.
+        self.active_end.next_multiple_of(8)
     }
 
     /// Get the transform size
@@ -189,6 +210,20 @@ impl CoeffBuffer {
     pub fn is_zero(&self) -> bool {
         self.num_nonzero == 0
     }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[test]
+fn coefficient_reset_clears_the_previous_transform_prefix() {
+    let mut buffer = CoeffBuffer::default();
+    buffer.reset(5);
+    buffer.coeffs[99] = 7;
+    buffer.active_end = 100;
+    assert_eq!(buffer.dequantization_len(), 104);
+
+    buffer.reset(2);
+    assert_eq!(buffer.dequantization_len(), 0);
+    assert!(buffer.coeffs.iter().all(|&coefficient| coefficient == 0));
 }
 
 /// Decode residual coefficients into a freshly zeroed buffer for this transform unit.
@@ -276,7 +311,7 @@ pub fn decode_residual(
     }
 
     // Get scan tables
-    let scan_sub = get_scan_sub_block(log2_size, scan_order);
+    let (scan_sub, inverse_sub) = get_scan_sub_block(log2_size, scan_order);
     let scan_pos = get_scan_4x4(scan_order);
 
     let scan_idx = scan_order as usize;
@@ -287,12 +322,13 @@ pub fn decode_residual(
     let sb_width = (size / 4) as usize;
     let last_sb_x = last_x / 4;
     let last_sb_y = last_y / 4;
-    let last_sb_idx = find_scan_pos(scan_sub, last_sb_x, last_sb_y, sb_width as u32);
+    let last_sb_idx = u32::from(inverse_sub[last_sb_y as usize * sb_width + last_sb_x as usize]);
 
     // Find last position within sub-block
     let local_x = (last_x % 4) as u8;
     let local_y = (last_y % 4) as u8;
-    let last_pos_in_sb = find_scan_pos_4x4(scan_pos, local_x, local_y);
+    let last_pos_in_sb =
+        INVERSE_SCAN_4X4[scan_idx][usize::from(local_y) * 4 + usize::from(local_x)];
 
     if rc_trace {
         rc_eprintln!(
@@ -309,7 +345,10 @@ pub fn decode_residual(
 
     // Track coded_sub_block_flag for prevCsbf calculation
     // Max sub-block grid is 8x8 for 32x32 TU
+    #[cfg(not(target_arch = "wasm32"))]
     let mut coded_sb_flags = [[false; 8]; 8];
+    #[cfg(target_arch = "wasm32")]
+    let mut coded_sb_flags = 0u64;
 
     // Track whether the previously-processed subblock had any greater1_flag == 1
     // This is used for ctx_set derivation per H.265 section 9.3.4.2.6
@@ -323,6 +362,7 @@ pub fn decode_residual(
         // Calculate neighbor flags BEFORE decoding coded_sub_block_flag
         // These are used for both coded_sub_block_flag and sig_coeff_flag contexts
         // Per H.265: bit 0 = right neighbor coded, bit 1 = below neighbor coded
+        #[cfg(not(target_arch = "wasm32"))]
         let csbf_neighbors = {
             let right_coded = if (sb_x as usize + 1) < sb_width {
                 coded_sb_flags[sb_y as usize][sb_x as usize + 1]
@@ -335,6 +375,15 @@ pub fn decode_residual(
                 false
             };
             (if right_coded { 1 } else { 0 }) | (if below_coded { 2 } else { 0 })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let block_bit = u32::from(sb_y) * 8 + u32::from(sb_x);
+        #[cfg(target_arch = "wasm32")]
+        let csbf_neighbors = {
+            let flags = coded_sb_flags >> block_bit;
+            let right = (flags >> 1) as u8 & u8::from(sb_x != 7);
+            let below = (flags >> 7) as u8 & 2;
+            right | below
         };
 
         // Check if sub-block is coded
@@ -351,7 +400,14 @@ pub fn decode_residual(
 
         // Track coded sub-block flag
         if sb_coded {
-            coded_sb_flags[sb_y as usize][sb_x as usize] = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                coded_sb_flags[sb_y as usize][sb_x as usize] = true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                coded_sb_flags |= 1 << block_bit;
+            }
         }
 
         if !sb_coded {
@@ -371,7 +427,6 @@ pub fn decode_residual(
         // position. Keep their positions in that order for the later passes.
         let mut sig_positions = [0u8; 16];
         let mut num_coeffs = 0usize;
-        let mut can_infer_dc = infer_sb_dc_sig;
 
         // Determine the last position to check
         // For last sub-block: start from last_pos_in_sb (the known last significant coeff)
@@ -380,7 +435,6 @@ pub fn decode_residual(
             // Set the known last significant coefficient (no need to decode sig_coeff_flag)
             sig_positions[0] = start_pos;
             num_coeffs = 1;
-            can_infer_dc = false; // Can't infer DC if we have other coeffs
             // Then check positions from start_pos-1 down to 1
             start_pos.saturating_sub(1)
         } else {
@@ -388,64 +442,124 @@ pub fn decode_residual(
             15
         };
 
-        // Decode significant_coeff_flags for positions last_coeff down to 1
-        // (DC at position 0 is handled separately for inference)
-        for n in (1..=last_coeff).rev() {
-            let ctx_idx = usize::from(sig_contexts[n as usize]);
-            let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
-            if rc_trace {
-                let (_range, _, _) = cabac.get_state_extended();
-                let (_byte_pos, _, _) = cabac.get_position();
-                let (x_in_sb, y_in_sb) = scan_pos[n as usize];
-                let _xc = sb_x * 4 + x_in_sb;
-                let _yc = sb_y * 4 + y_in_sb;
-                rc_eprintln!(
-                    "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
-                    n,
-                    _xc,
-                    _yc,
-                    ctx_idx,
-                    if sig { 1 } else { 0 },
-                    _range,
-                    _byte_pos
-                );
-            }
-            if sig {
-                sig_positions[num_coeffs] = n;
-                num_coeffs += 1;
-                can_infer_dc = false; // Found a coefficient, can't infer DC
-            }
-        }
+        // Calculate ctx_set per H.265 section 9.3.4.2.6
+        // base = 0 for DC subblock (sb_idx==0) or chroma (c_idx!=0)
+        // base = 2 for luma non-DC subblock
+        // ctx_set = base + (prev_gt1 ? 1 : 0)
+        let coefficient_context_set = || {
+            let base = if sb_idx == 0 || c_idx > 0 { 0 } else { 2 };
+            base + if prev_subblock_had_gt1 { 1 } else { 0 }
+        };
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let ctx_set = coefficient_context_set();
 
-        // Handle DC coefficient (position 0)
-        // Per H.265: if sub-block is coded but no other coefficients found,
-        // DC is inferred to be significant (otherwise the sub-block would be all zeros)
-        if start_pos > 0 {
-            if can_infer_dc {
-                sig_positions[num_coeffs] = 0;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let grouped = if !rc_trace && last_coeff >= 3 {
+            let greater_one_base = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                + usize::from(c_idx != 0) * 16
+                + usize::from(ctx_set) * 4;
+            let greater_two_index = context::COEFF_ABS_LEVEL_GREATER2_FLAG
+                + usize::from(c_idx != 0) * 4
+                + usize::from(ctx_set);
+            cabac.try_decode_residual_flags(
+                ctx,
+                &sig_contexts[..=usize::from(last_coeff)],
+                sb_idx == last_sb_idx,
+                infer_sb_dc_sig,
+                greater_one_base,
+                greater_two_index,
+                sign_data_hiding_enabled && !cu_transquant_bypass,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let grouped: Option<(u16, u16, bool, u32)> = None;
+
+        if let Some((mut mask, ..)) = grouped {
+            num_coeffs = 0;
+            while mask != 0 {
+                let position = 15 - mask.leading_zeros();
+                sig_positions[num_coeffs] = position as u8;
                 num_coeffs += 1;
-                if rc_trace {
-                    rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
+                mask ^= 1 << position;
+            }
+        } else {
+            // Decode significant_coeff_flags for positions last_coeff down to 1
+            // (DC at position 0 is handled separately for inference)
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            let batched = if !rc_trace && last_coeff >= 3 {
+                let mut mask =
+                    cabac.decode_context_mask(ctx, &sig_contexts[1..=usize::from(last_coeff)])?;
+                while mask != 0 {
+                    let position = 16 - mask.leading_zeros();
+                    sig_positions[num_coeffs] = position as u8;
+                    num_coeffs += 1;
+                    mask ^= 1 << (position - 1);
                 }
+                true
             } else {
-                let ctx_idx = usize::from(sig_contexts[0]);
-                let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
-                if rc_trace {
-                    let (_range, _, _) = cabac.get_state_extended();
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    rc_eprintln!(
-                        "{_rcp}_SIG n=0 pos=({},{}) ctx={} val={} range={} byte={}",
-                        sb_x * 4,
-                        sb_y * 4,
-                        ctx_idx,
-                        if sig { 1 } else { 0 },
-                        _range,
-                        _byte_pos
-                    );
+                false
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+            let batched = false;
+            if !batched {
+                for n in (1..=last_coeff).rev() {
+                    let ctx_idx = usize::from(sig_contexts[n as usize]);
+                    let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
+                    if rc_trace {
+                        let (_range, _, _) = cabac.get_state_extended();
+                        let (_byte_pos, _, _) = cabac.get_position();
+                        let (x_in_sb, y_in_sb) = scan_pos[n as usize];
+                        let _xc = sb_x * 4 + x_in_sb;
+                        let _yc = sb_y * 4 + y_in_sb;
+                        rc_eprintln!(
+                            "{_rcp}_SIG n={} pos=({},{}) ctx={} val={} range={} byte={}",
+                            n,
+                            _xc,
+                            _yc,
+                            ctx_idx,
+                            if sig { 1 } else { 0 },
+                            _range,
+                            _byte_pos
+                        );
+                    }
+                    // A zero flag leaves this slot free for the next position.
+                    sig_positions[num_coeffs] = n;
+                    num_coeffs += usize::from(sig);
                 }
-                if sig {
+            }
+
+            // Handle DC coefficient (position 0)
+            // Per H.265: if sub-block is coded but no other coefficients found,
+            // DC is inferred to be significant (otherwise the sub-block would be all zeros)
+            if start_pos > 0 {
+                if infer_sb_dc_sig && num_coeffs == 0 {
                     sig_positions[num_coeffs] = 0;
                     num_coeffs += 1;
+                    if rc_trace {
+                        rc_eprintln!("{_rcp}_SIG n=0 DC_INFERRED");
+                    }
+                } else {
+                    let ctx_idx = usize::from(sig_contexts[0]);
+                    let sig = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
+                    if rc_trace {
+                        let (_range, _, _) = cabac.get_state_extended();
+                        let (_byte_pos, _, _) = cabac.get_position();
+                        rc_eprintln!(
+                            "{_rcp}_SIG n=0 pos=({},{}) ctx={} val={} range={} byte={}",
+                            sb_x * 4,
+                            sb_y * 4,
+                            ctx_idx,
+                            if sig { 1 } else { 0 },
+                            _range,
+                            _byte_pos
+                        );
+                    }
+                    if sig {
+                        sig_positions[num_coeffs] = 0;
+                        num_coeffs += 1;
+                    }
                 }
             }
         }
@@ -454,12 +568,8 @@ pub fn decode_residual(
             continue;
         }
 
-        // Calculate ctx_set per H.265 section 9.3.4.2.6
-        // base = 0 for DC subblock (sb_idx==0) or chroma (c_idx!=0)
-        // base = 2 for luma non-DC subblock
-        // ctx_set = base + (prev_gt1 ? 1 : 0)
-        let base = if sb_idx == 0 || c_idx > 0 { 0 } else { 2 };
-        let ctx_set = base + if prev_subblock_had_gt1 { 1 } else { 0 };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let ctx_set = coefficient_context_set();
 
         if rc_trace {
             rc_eprintln!(
@@ -480,45 +590,79 @@ pub fn decode_residual(
         // Coefficients beyond the first eight always have a remaining level.
         let mut needs_remaining = u16::MAX << max_g1;
 
-        for (g1_count, level) in coeff_values[..max_g1].iter_mut().enumerate() {
-            // Use ctx_set (captured at subblock start) for ALL greater1_flags
-            let g1 = decode_coeff_greater1_flag(cabac, ctx, c_idx, ctx_set, greater1_ctx)?;
-            if rc_trace {
-                let (_range, _, _) = cabac.get_state_extended();
-                let (_byte_pos, _, _) = cabac.get_position();
-                let _full_ctx = context::COEFF_ABS_LEVEL_GREATER1_FLAG
-                    + if c_idx > 0 { 16 } else { 0 }
-                    + (ctx_set as usize) * 4
-                    + (greater1_ctx as usize).min(3);
-                rc_eprintln!(
-                    "{_rcp}_G1 c={} ctxSet={} g1ctx={} fullCtx={} val={} range={} byte={}",
-                    g1_count,
-                    ctx_set,
-                    greater1_ctx,
-                    _full_ctx,
-                    if g1 { 1 } else { 0 },
-                    _range,
-                    _byte_pos
-                );
-            }
-            if g1 {
-                *level = 2;
-                greater1_ctx = 0;
-                if first_g1_idx.is_none() {
-                    first_g1_idx = Some(g1_count);
-                } else {
-                    // Non-first g1=1: base=2, needs remaining for values > 2
-                    needs_remaining |= 1 << g1_count;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let decoded_greater_one = if let Some(flags) = grouped {
+            Some(flags.1)
+        } else if !rc_trace && max_g1 >= 3 {
+            let offset = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                + usize::from(c_idx != 0) * 16
+                + usize::from(ctx_set) * 4;
+            cabac
+                .try_decode_greater_one_flags(
+                    (&mut ctx[offset..offset + 4]).try_into().unwrap(),
+                    max_g1,
+                )
+                .map(|flags| flags.reverse_bits() >> (16 - max_g1))
+        } else {
+            None
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let decoded_greater_one = grouped.map(|flags| flags.1);
+
+        if let Some(mut positions) = decoded_greater_one {
+            if positions != 0 {
+                first_g1_idx = Some(positions.trailing_zeros() as usize);
+                needs_remaining |= positions & (positions - 1);
+                while positions != 0 {
+                    coeff_values[positions.trailing_zeros() as usize] = 2;
+                    positions &= positions - 1;
                 }
-            } else if greater1_ctx != 0 {
-                greater1_ctx += 1;
+            }
+        } else {
+            for (g1_count, level) in coeff_values[..max_g1].iter_mut().enumerate() {
+                // Use ctx_set (captured at subblock start) for ALL greater1_flags
+                let g1 = decode_coeff_greater1_flag(cabac, ctx, c_idx, ctx_set, greater1_ctx)?;
+                if rc_trace {
+                    let (_range, _, _) = cabac.get_state_extended();
+                    let (_byte_pos, _, _) = cabac.get_position();
+                    let _full_ctx = context::COEFF_ABS_LEVEL_GREATER1_FLAG
+                        + if c_idx > 0 { 16 } else { 0 }
+                        + (ctx_set as usize) * 4
+                        + (greater1_ctx as usize).min(3);
+                    rc_eprintln!(
+                        "{_rcp}_G1 c={} ctxSet={} g1ctx={} fullCtx={} val={} range={} byte={}",
+                        g1_count,
+                        ctx_set,
+                        greater1_ctx,
+                        _full_ctx,
+                        if g1 { 1 } else { 0 },
+                        _range,
+                        _byte_pos
+                    );
+                }
+                if g1 {
+                    *level = 2;
+                    greater1_ctx = 0;
+                    if first_g1_idx.is_none() {
+                        first_g1_idx = Some(g1_count);
+                    } else {
+                        // Non-first g1=1: base=2, needs remaining for values > 2
+                        needs_remaining |= 1 << g1_count;
+                    }
+                } else if greater1_ctx != 0 {
+                    greater1_ctx += 1;
+                }
             }
         }
 
         // Decode greater-2 flag (only for first coefficient with greater-1)
         // Uses same ctx_set as greater1_flags (captured at subblock start)
         if let Some(g1_idx) = first_g1_idx {
-            let g2 = decode_coeff_greater2_flag(cabac, ctx, c_idx, ctx_set)?;
+            let g2 = if let Some(flags) = grouped {
+                flags.2
+            } else {
+                decode_coeff_greater2_flag(cabac, ctx, c_idx, ctx_set)?
+            };
             if rc_trace {
                 let (_range, _, _) = cabac.get_state_extended();
                 let (_byte_pos, _, _) = cabac.get_position();
@@ -551,7 +695,11 @@ pub fn decode_residual(
         // Decode high-to-low. The lowest significant position uses parity
         // inference when sign hiding applies.
         let sign_count = num_coeffs - usize::from(sign_hidden);
-        let mut signs = cabac.decode_bypass_bits(sign_count as u8)? << usize::from(sign_hidden);
+        let mut signs = if let Some(flags) = grouped {
+            flags.3
+        } else {
+            cabac.decode_bypass_bits(sign_count as u8)? << usize::from(sign_hidden)
+        };
         if rc_trace {
             let mut coeff_signs = [0u8; 16];
             for (i, sign) in coeff_signs[..num_coeffs].iter_mut().enumerate() {
@@ -574,28 +722,31 @@ pub fn decode_residual(
         let mut rice_param = 0u8;
 
         let coeff_values = &mut coeff_values[..num_coeffs];
-        for (i, level) in coeff_values.iter_mut().enumerate() {
-            if needs_remaining & (1 << i) != 0 {
-                let base = *level;
-                let (remaining, new_rice) =
-                    decode_coeff_abs_level_remaining(cabac, rice_param, base)?;
-                if rc_trace {
-                    let (_range, _, _) = cabac.get_state_extended();
-                    let (_byte_pos, _, _) = cabac.get_position();
-                    rc_eprintln!(
-                        "{_rcp}_REM n={} base={} rice={} rem={} final={} range={} byte={}",
-                        sig_positions[i],
-                        base,
-                        rice_param,
-                        remaining,
-                        base + remaining,
-                        _range,
-                        _byte_pos
-                    );
-                }
-                rice_param = new_rice;
-                *level = base.saturating_add(remaining);
+        // Discard bits beyond the significant coefficients, then visit the
+        // set bits in scan order so the Rice parameter follows the stream.
+        needs_remaining &= u16::MAX >> (u16::BITS as usize - num_coeffs);
+        while needs_remaining != 0 {
+            let i = needs_remaining.trailing_zeros() as usize;
+            needs_remaining &= needs_remaining - 1;
+            let level = &mut coeff_values[i];
+            let base = *level;
+            let (remaining, new_rice) = decode_coeff_abs_level_remaining(cabac, rice_param, base)?;
+            if rc_trace {
+                let (_range, _, _) = cabac.get_state_extended();
+                let (_byte_pos, _, _) = cabac.get_position();
+                rc_eprintln!(
+                    "{_rcp}_REM n={} base={} rice={} rem={} final={} range={} byte={}",
+                    sig_positions[i],
+                    base,
+                    rice_param,
+                    remaining,
+                    base + remaining,
+                    _range,
+                    _byte_pos
+                );
             }
+            rice_param = new_rice;
+            *level = base.saturating_add(remaining);
         }
 
         if sign_hidden {
@@ -613,14 +764,31 @@ pub fn decode_residual(
             buffer.set(x, y, level);
 
             // Track large coefficients (indicates CABAC desync).
-            if level.abs() > 500 {
+            if debug::DEBUG_TRACE && level.abs() > 500 {
                 let (_byte_pos, _, _) = cabac.get_position();
                 debug::track_large_coeff(_byte_pos);
             }
         }
 
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The bottom row bounds every write from this sub-block.
+            let block_end = (usize::from(sb_y) * 4 + 3) * size as usize + usize::from(sb_x) * 4 + 4;
+            buffer.active_end = buffer.active_end.max(block_end);
+        }
+
         // Update prev_subblock_had_gt1 for the next subblock (lower scan index)
         prev_subblock_had_gt1 = first_g1_idx.is_some();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if log2_size == 5 {
+        // Fold the eight sub-block rows into one column mask. The last
+        // occupied group bounds the input after inverse quantization, too.
+        let columns = coded_sb_flags | (coded_sb_flags >> 32);
+        let columns = columns | (columns >> 16);
+        let columns = (columns | (columns >> 8)) as u8;
+        buffer.active_sub_block_columns = u8::BITS - columns.leading_zeros();
     }
 
     if rc_trace {
@@ -633,18 +801,14 @@ pub fn decode_residual(
 
 /// Get sub-block scan order
 /// For TU of size 2^log2_size, sub-blocks are arranged in a grid of size 2^(log2_size-2)
-/// This function returns the diagonal scan order for sub-blocks
-fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> &'static [(u8, u8)] {
+/// Returns scan coordinates and their inverse raster-to-scan mapping.
+fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> (&'static [(u8, u8)], &'static [u8]) {
     // Sub-block scan tables
     // Note: The order here must match how coefficients are accessed in the decoder
     static SCAN_1X1: [(u8, u8); 1] = [(0, 0)];
     static SCAN_2X2_DIAG: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_h: (0,0),(1,0),(0,1),(1,1) — row by row
     static SCAN_2X2_HORIZ: [(u8, u8); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
-    // Per libde265 init_scan_v: (0,0),(0,1),(1,0),(1,1) — column by column
-    // Note: 2x2 diagonal and vertical are identical
-    #[allow(dead_code)]
-    static SCAN_2X2_VERT: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_d(blkSize=4): verified against C++ trace
     static SCAN_4X4_DIAG: [(u8, u8); 16] = [
         (0, 0),
@@ -732,37 +896,63 @@ fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> &'static [(u8, u8)] {
         (7, 7),
     ];
 
-    match log2_size {
-        2 => &SCAN_1X1,
-        3 => match order {
-            ScanOrder::Horizontal => &SCAN_2X2_HORIZ,
-            _ => &SCAN_2X2_DIAG, // Diagonal and Vertical are identical for 2x2
-        },
+    static INVERSE_2X2_DIAG: [u8; 4] = invert_scan(&SCAN_2X2_DIAG, 2);
+    static INVERSE_2X2_HORIZ: [u8; 4] = invert_scan(&SCAN_2X2_HORIZ, 2);
+    static INVERSE_4X4_DIAG: [u8; 16] = invert_scan(&SCAN_4X4_DIAG, 4);
+    static INVERSE_8X8_DIAG: [u8; 64] = invert_scan(&SCAN_8X8_DIAG, 8);
+    match (log2_size, order) {
+        (3, ScanOrder::Horizontal) => (&SCAN_2X2_HORIZ, &INVERSE_2X2_HORIZ),
+        (3, _) => (&SCAN_2X2_DIAG, &INVERSE_2X2_DIAG), // identical diagonal and vertical
         // For 16x16 and larger, scan is always diagonal per H.265
-        4 => &SCAN_4X4_DIAG,
-        5 => &SCAN_8X8_DIAG,
-        _ => &SCAN_1X1,
+        (4, _) => (&SCAN_4X4_DIAG, &INVERSE_4X4_DIAG),
+        (5, _) => (&SCAN_8X8_DIAG, &INVERSE_8X8_DIAG),
+        _ => (&SCAN_1X1, &[0]),
     }
 }
 
-/// Find position in scan order
-fn find_scan_pos(scan: &[(u8, u8)], x: u32, y: u32, _width: u32) -> u32 {
-    for (i, &(sx, sy)) in scan.iter().enumerate() {
-        if sx as u32 == x && sy as u32 == y {
-            return i as u32;
-        }
+const fn invert_scan<const N: usize>(scan: &[(u8, u8); N], width: usize) -> [u8; N] {
+    let mut inverse = [0; N];
+    let mut i = 0;
+    while i < N {
+        let (x, y) = scan[i];
+        inverse[y as usize * width + x as usize] = i as u8;
+        i += 1;
     }
-    0
+    inverse
 }
 
-/// Find position in 4x4 scan order
-fn find_scan_pos_4x4(scan: &[(u8, u8); 16], x: u8, y: u8) -> u8 {
-    for (i, &(sx, sy)) in scan.iter().enumerate() {
-        if sx == x && sy == y {
-            return i as u8;
+static INVERSE_SCAN_4X4: [[u8; 16]; 3] = [
+    invert_scan(get_scan_4x4(ScanOrder::Diagonal), 4),
+    invert_scan(get_scan_4x4(ScanOrder::Horizontal), 4),
+    invert_scan(get_scan_4x4(ScanOrder::Vertical), 4),
+];
+
+#[cfg(test)]
+#[test]
+fn inverse_scans_cover_every_raster_position() {
+    for order in [
+        ScanOrder::Diagonal,
+        ScanOrder::Horizontal,
+        ScanOrder::Vertical,
+    ] {
+        for (i, &(x, y)) in get_scan_4x4(order).iter().enumerate() {
+            assert_eq!(
+                usize::from(INVERSE_SCAN_4X4[order as usize][usize::from(y) * 4 + usize::from(x)]),
+                i
+            );
+        }
+        for log2_size in 2..=5 {
+            let width = 1usize << (log2_size - 2);
+            let (forward, inverse) = get_scan_sub_block(log2_size, order);
+            assert_eq!(forward.len(), width * width);
+            for (i, &(x, y)) in forward.iter().enumerate() {
+                assert_eq!(
+                    usize::from(inverse[usize::from(y) * width + usize::from(x)]),
+                    i
+                );
+            }
         }
     }
-    0
 }
 
 /// Decode last significant coefficient position

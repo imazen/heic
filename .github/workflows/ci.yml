@@ -142,6 +142,9 @@ jobs:
       - name: Test (backend-rust + zencodec)
         run: cargo test --lib --features "backend-rust,zencodec"
 
+      - name: Test (heic-core planar views)
+        run: cargo test -p heic-core --lib --features zenpixels
+
       - name: Test (backend-rust + parallel + zencodec)
         run: cargo test --lib --features "backend-rust,parallel,zencodec"
 
@@ -172,11 +175,7 @@ jobs:
       - name: Fuzz regression seeds (overflow-checked)
         run: cargo test --release --test fuzz_regression --features "backend-rust,std,av1,unci"
 
-  # cargo-semver-checks is mandated before every release (RELEASING.md /
-  # CLAUDE.md) but was not gated in CI. Run it on PRs so an accidental public
-  # API break surfaces in review, not at publish time. Informational on the
-  # 0.x line (a break is allowed with a minor bump) — does not fail the build,
-  # but the report is visible.
+  # Report public API changes on pull requests.
   semver:
     name: semver-checks (informational)
     runs-on: ubuntu-latest
@@ -306,7 +305,7 @@ jobs:
   backend-mediafoundation:
     # Cross-compile-check the heic-backend-mediafoundation crate for Windows
     # targets. Server 2025 (windows-latest) is structurally unsupported by
-    # Microsoft's HEVC MFT — see spec.md. windows-11-arm (Win 11 Enterprise
+    # Microsoft's HEVC MFT. windows-11-arm (Win 11 Enterprise
     # client) gets a full runtime test below.
     name: backend-mediafoundation (compile, ${{ matrix.target }})
     runs-on: windows-latest
@@ -355,29 +354,8 @@ jobs:
         env:
           HEVC_APPX_URL_ARM64: ${{ secrets.HEVC_APPX_URL_ARM64 }}
         run: |
-          # HEIC_REQUIRE_MF_HEVC / HEVC_APPX_URL_ARM64 — LICENSING NOTE.
-          # "HEVC Video Extensions" (Store product 9N4WGH0Z6VHQ, the free
-          # "from Device Manufacturer" variant) is a Microsoft Store "Digital
-          # Good". The Microsoft Services Agreement (§14.j) says you may "not
-          # redistribute ... or transfer any copies of the Digital Goods", so
-          # mirroring the .appx at a public URL is NOT licensed — being free +
-          # Microsoft-signed does NOT grant redistribution. (Store CDN
-          # delivery.mp.microsoft.com links are also short-lived/signed and
-          # would rot.) So HEVC_APPX_URL_ARM64 is intentionally LEFT UNSET on
-          # this repo and the MF runtime decode is skipped here; the licensed
-          # ways to acquire the codec for a real run are:
-          #   * `winget install --id 9N4WGH0Z6VHQ --source msstore` on the
-          #     runner (keeps acquisition inside the Store license; may need
-          #     Store auth, so test it works unattended), or
-          #   * a Microsoft Store for Business / Intune offline license you own,
-          #     pointed at by HEVC_APPX_URL_ARM64, or
-          #   * run the MF dispatch test on a licensed Windows host instead.
-          #
-          # Fail-loud policy: if HEVC_APPX_URL_ARM64 is UNSET, skip the runtime
-          # decode (HEIC_REQUIRE_MF_HEVC=0) and exit clean. If it IS set (you
-          # supplied a license-clean offline package), a download/install
-          # failure propagates and FAILs the job — no continue-on-error, so a
-          # broken URL can't silently turn the gate into a no-op.
+          # A configured extension package is required for the runtime check.
+          # Download and installation errors fail the job.
           $url = $env:HEVC_APPX_URL_ARM64
           if (-not $url) {
             Write-Host "::warning::HEVC_APPX_URL_ARM64 not set; skipping MF HEVC runtime decode"
@@ -476,16 +454,12 @@ jobs:
       - name: Clippy heic-backend-mediacodec (aarch64-linux-android)
         run: cargo clippy -p heic-backend-mediacodec --target aarch64-linux-android -- -D warnings
 
-      # Build the backend_decode EXAMPLE (an executable) so the link actually
-      # runs — `cargo build -p <lib>` does not link, which is exactly why the
-      # AMEDIAFORMAT_KEY_CSD_0 undefined-symbol bug (libmediandk API 28+) went
-      # undetected. cargo-ndk drives the NDK toolchain + sysroot; --platform 34
-      # gives the API level the symbol needs. A future symbol needing a higher
-      # API fails here, on every push, cheaply (no emulator).
-      - name: Link-check backend_decode example (android)
+      # Link an executable against the oldest supported ARM64 NDK sysroot
+      # so accidental imports from newer Android releases fail here.
+      - name: Link-check backend_decode example (Android ARM64 API 21)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: cargo ndk -t arm64-v8a --platform 34 build --example backend_decode --features "backend-rust,backend-mediacodec,std"
+        run: cargo ndk -t arm64-v8a --platform 21 build --example backend_decode --features "backend-rust,backend-mediacodec,std,parallel"
 
   backend-vaapi:
     name: backend-vaapi (linux compile-only)

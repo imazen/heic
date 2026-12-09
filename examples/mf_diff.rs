@@ -8,8 +8,6 @@
 //! Build + run on Windows from the repo root:
 //!
 //! ```pwsh
-//! $env:CARGO_HOME='V:\packages\.cargo'
-//! $env:CARGO_TARGET_DIR='V:\packages\heic-target'
 //! cargo run --example mf_diff \
 //!     --features backend-rust,backend-mediafoundation,std \
 //!     --target x86_64-pc-windows-msvc \

@@ -11,16 +11,39 @@ use super::transform_simd::{
     dequantize_scalar, idct8_scalar, idct16_scalar, idct32_scalar, idst4_scalar,
 };
 #[cfg(target_arch = "x86_64")]
-use super::transform_simd::{dequantize_v3, idct8_v3, idct16_v3, idct32_v3, idst4_v3};
+use super::transform_simd::{
+    dequantize_scaled_v3, dequantize_v3, idct8_v3, idct16_v3, idct32_v3, idst4_v3,
+};
 #[cfg(target_arch = "wasm32")]
 use super::transform_simd::{
-    dequantize_wasm128, idct8_wasm128, idct16_wasm128, idct32_wasm128, idst4_wasm128,
+    dequantize_scaled_wasm128, dequantize_wasm128, idct8_wasm128, idct16_wasm128, idct32_wasm128,
+    idst4_wasm128,
 };
 #[cfg(target_arch = "aarch64")]
 use super::transform_simd_neon::{
-    dequantize_neon, idct8_neon, idct16_neon, idct32_neon, idst4_neon,
+    dequantize_flat_neon, dequantize_scaled_neon, idct4_neon, idct8_neon, idct16_neon, idct32_neon,
+    idst4_neon,
 };
 use archmage::incant;
+#[cfg(target_arch = "aarch64")]
+use archmage::{NeonToken, SimdToken};
+#[cfg(target_arch = "wasm32")]
+use archmage::{SimdToken, Wasm128Token};
+#[cfg(target_arch = "x86_64")]
+use archmage::{SimdToken, X64V3Token};
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(super) mod odd;
+#[cfg(target_arch = "x86_64")]
+mod v2;
+#[cfg(target_arch = "wasm32")]
+pub(super) mod wasm_dot;
+#[cfg(target_arch = "x86_64")]
+use v2::{idct8_v2, idct16_v2, idct32_v2};
 
 /// Maximum number of coefficients (32x32 transform)
 pub const MAX_COEFF: usize = 32 * 32;
@@ -84,6 +107,15 @@ pub(crate) fn idst4_inner(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth:
 
 /// Inverse 4x4 DCT
 pub fn idct4(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth: u8) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = NeonToken::summon() {
+        idct4_neon(token, coeffs, output, bit_depth);
+        return;
+    }
+    idct4_scalar(coeffs, output, bit_depth);
+}
+
+fn idct4_scalar(coeffs: &[i16; 16], output: &mut [i16; 16], bit_depth: u8) {
     let shift1 = 7;
     let shift2 = 20 - bit_depth;
     let add1 = 1 << (shift1 - 1);
@@ -160,11 +192,12 @@ fn idct8_1d(src: [i32; 8], shift: i32) -> [i32; 8] {
 pub fn idct8(coeffs: &[i16; 64], output: &mut [i16; 64], bit_depth: u8) {
     incant!(
         idct8(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
 /// Scalar 8x8 IDCT using partial butterfly (called by SIMD scalar fallback)
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct8_inner(coeffs: &[i16; 64], output: &mut [i16; 64], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;
@@ -293,11 +326,12 @@ fn idct16_1d(src: [i32; 16], shift: i32) -> [i32; 16] {
 pub fn idct16(coeffs: &[i16; 256], output: &mut [i16; 256], bit_depth: u8) {
     incant!(
         idct16(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
 /// Scalar 16x16 IDCT using partial butterfly (called by SIMD scalar fallback)
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct16_inner(coeffs: &[i16; 256], output: &mut [i16; 256], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;
@@ -624,15 +658,34 @@ fn idct32_1d(src: [i32; 32], shift: i32) -> [i32; 32] {
     ]
 }
 
-/// Inverse 32x32 DCT — dispatches to AVX2 when available, scalar fallback otherwise
+/// Inverse 32x32 DCT with SIMD dispatch.
 pub fn idct32(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_depth: u8) {
     incant!(
         idct32(coeffs, output, bit_depth),
-        [v3, neon, wasm128, scalar]
+        [v3, v2, neon, wasm128, scalar]
     )
 }
 
+/// Use the coefficient parser's column bound for a Wasm inverse transform.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn idct32_with_column_bound(
+    token: Wasm128Token,
+    coeffs: &[i16; 1024],
+    output: &mut [i16; 1024],
+    bit_depth: u8,
+    sub_block_columns: u32,
+) {
+    match sub_block_columns {
+        0..=2 => idct32_narrow_columns::<8>(coeffs, output, bit_depth),
+        3..=4 => idct32_narrow_columns::<16>(coeffs, output, bit_depth),
+        5..=6 => wasm_dot::idct32_24_columns(token, coeffs, output, bit_depth),
+        _ => idct32_inner(coeffs, output, bit_depth),
+    }
+}
+
 /// Scalar 32x32 IDCT using partial butterfly (called by SIMD scalar fallback)
+// Keep the fallback's scratch stack out of the x86 SIMD dispatch.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
 pub(crate) fn idct32_inner(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_depth: u8) {
     let shift1 = 7i32;
     let shift2 = 20 - bit_depth as i32;
@@ -663,6 +716,31 @@ pub(crate) fn idct32_inner(coeffs: &[i16; 1024], output: &mut [i16; 1024], bit_d
     }
 }
 
+/// The caller has established that columns COLUMNS through 31 are zero.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn idct32_narrow_columns<const COLUMNS: usize>(
+    coeffs: &[i16; 1024],
+    output: &mut [i16; 1024],
+    bit_depth: u8,
+) {
+    let mut intermediate = [[0i32; COLUMNS]; 32];
+    for col in 0..COLUMNS {
+        let src = core::array::from_fn(|row| i32::from(coeffs[row * 32 + col]));
+        for (row, value) in intermediate.iter_mut().zip(idct32_1d(src, 7)) {
+            row[col] = value;
+        }
+    }
+    let shift = 20 - i32::from(bit_depth);
+    for (source, output) in intermediate.into_iter().zip(output.as_chunks_mut::<32>().0) {
+        let mut values = [0; 32];
+        values[..COLUMNS].copy_from_slice(&source);
+        let row = idct32_1d(values, shift);
+        for (sample, value) in output.iter_mut().zip(row) {
+            *sample = value as i16;
+        }
+    }
+}
+
 /// Dequantization parameters
 #[derive(Debug, Clone, Copy)]
 pub struct DequantParams {
@@ -674,24 +752,35 @@ pub struct DequantParams {
     pub log2_tr_size: u8,
 }
 
+// Scaling factors from H.265 Table 8-8.
+pub(super) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+
 /// Dequantize coefficients (flat scaling — when scaling lists disabled)
 pub fn dequantize(coeffs: &mut [i16], params: DequantParams) {
-    // Scaling factors from H.265 Table 8-8
-    static LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
-
     // QP validated at SPS parse (bit_depth max 16 → max QP ~99 → qp_per max 16).
     // Defense-in-depth: clamp to 180 (qp_per=30) to prevent shift overflow even
     // if QP derivation produces an out-of-range value.
     let qp = params.qp.min(180);
     let qp_per = qp / 6;
     let qp_rem = qp % 6;
+    // When m[x][y]=16 (flat), absorb the factor into shift: bdShift - 4.
+    let shift = params.bit_depth as i32 - 9 + params.log2_tr_size as i32;
+    #[cfg(target_arch = "aarch64")]
+    if coeffs.len().is_multiple_of(8)
+        && let Some(token) = NeonToken::summon()
+    {
+        dequantize_flat_neon(
+            token,
+            coeffs,
+            LEVEL_SCALE[qp_rem as usize] as i16,
+            qp_per - shift,
+        );
+        return;
+    }
     // i64 so `scale << qp_per` (qp_per up to 30, scale up to 72) cannot overflow
     // on the way to the threshold test below — previously `scale * (1 << qp_per)`
     // overflowed i32 for high qp_per.
     let combined_scale = (LEVEL_SCALE[qp_rem as usize] as i64) << qp_per;
-
-    // When m[x][y]=16 (flat), absorb the factor into shift: bdShift - 4
-    let shift = params.bit_depth as i32 - 9 + params.log2_tr_size as i32;
 
     // Fast path: when combined_scale fits the i32 kernel WITHOUT the
     // per-coefficient product `coef(±32767) * combined_scale` overflowing i32,
@@ -704,7 +793,7 @@ pub fn dequantize(coeffs: &mut [i16], params: DequantParams) {
         let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
         incant!(
             dequantize(coeffs, combined_scale, shift, add),
-            [v3, neon, wasm128, scalar]
+            [v3, wasm128, scalar]
         );
         return;
     }
@@ -743,6 +832,51 @@ pub fn dequantize_scaled(coeffs: &mut [i16], params: DequantParams, scaling_matr
     // Full bdShift = BitDepth + Log2(nTbS) - 5 (H.265 Eq 8-309)
     // Clamp to prevent shift overflow from crafted parameters.
     let bd_shift = (params.bit_depth as i32 + params.log2_tr_size as i32 - 5).min(30);
+    debug_assert_eq!(coeffs.len(), scaling_matrix.len());
+    #[cfg(target_arch = "aarch64")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(8)
+        && let Some(token) = NeonToken::summon()
+    {
+        // Fold 2^qp_per into the right shift. For a right shift, adding
+        // half the divisor still rounds ties toward positive infinity.
+        dequantize_scaled_neon(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as u16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(16)
+        && let Some(token) = X64V3Token::summon()
+    {
+        dequantize_scaled_v3(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as i16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if coeffs.len() == scaling_matrix.len()
+        && coeffs.len().is_multiple_of(8)
+        && let Some(token) = Wasm128Token::summon()
+    {
+        dequantize_scaled_wasm128(
+            token,
+            coeffs,
+            scaling_matrix,
+            level_scale as i16,
+            qp_per - bd_shift,
+        );
+        return;
+    }
     let add = if bd_shift > 0 {
         1i64 << (bd_shift - 1)
     } else {
@@ -751,19 +885,17 @@ pub fn dequantize_scaled(coeffs: &mut [i16], params: DequantParams, scaling_matr
 
     // Use i64 for intermediate products: coef * m * level_scale * (1 << qp_per)
     // can exceed i32 range with large QP and scaling matrix values.
-    let qp_scale = 1i64 << qp_per;
+    let qp_scale = i64::from(level_scale) << qp_per;
 
     if bd_shift >= 0 {
-        for (i, coef) in coeffs.iter_mut().enumerate() {
-            let m = scaling_matrix.get(i).copied().unwrap_or(16) as i64;
-            let value = (*coef as i64 * m * level_scale as i64 * qp_scale + add) >> bd_shift;
+        for (coef, &factor) in coeffs.iter_mut().zip(scaling_matrix) {
+            let value = (i64::from(*coef) * i64::from(factor) * qp_scale + add) >> bd_shift;
             *coef = value.clamp(-32768, 32767) as i16;
         }
     } else {
         let neg_shift = -bd_shift;
-        for (i, coef) in coeffs.iter_mut().enumerate() {
-            let m = scaling_matrix.get(i).copied().unwrap_or(16) as i64;
-            let value = (*coef as i64 * m * level_scale as i64 * qp_scale) << neg_shift;
+        for (coef, &factor) in coeffs.iter_mut().zip(scaling_matrix) {
+            let value = (i64::from(*coef) * i64::from(factor) * qp_scale) << neg_shift;
             *coef = value.clamp(-32768, 32767) as i16;
         }
     }
@@ -814,6 +946,123 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn idct32_column_bound_matches_full_transform() {
+        let token = <Wasm128Token as archmage::SimdToken>::summon().unwrap();
+        for depth in [8, 10, 12, 16] {
+            for columns in [0, 8, 9, 16, 17, 24, 25, 32] {
+                let mut coefficients = [0; 1024];
+                let source = pseudo_coeffs(1024, columns as u32 + u32::from(depth));
+                for (row, values) in coefficients.chunks_exact_mut(32).enumerate() {
+                    values[..columns].copy_from_slice(&source[row * 32..row * 32 + columns]);
+                }
+                let mut expected = [0; 1024];
+                idct32_inner(&coefficients, &mut expected, depth);
+                for bound in columns.div_ceil(4)..=8 {
+                    let mut actual = [0; 1024];
+                    idct32_with_column_bound(
+                        token,
+                        &coefficients,
+                        &mut actual,
+                        depth,
+                        bound as u32,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "depth={depth}, columns={columns}, bound={bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idct4_dispatch_matches_scalar() {
+        for depth in 8..=16 {
+            for seed in 0..32 {
+                let mut input: [i16; 16] = pseudo_coeffs(16, seed).try_into().unwrap();
+                input[seed as usize % 16] = i16::MIN;
+                input[(seed as usize + 5) % 16] = i16::MAX;
+                let mut expected = [0; 16];
+                idct4_scalar(&input, &mut expected, depth);
+                let mut output = [0; 16];
+                idct4(&input, &mut output, depth);
+                assert_eq!(output, expected, "depth {depth}, seed {seed}");
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn fused_reconstruction_matches_separate_stages() {
+        use super::super::transform_simd::reconstruct4_v3;
+        use archmage::{SimdToken, X64V3Token};
+
+        let Some(token) = X64V3Token::summon() else {
+            return;
+        };
+        let stride = 9;
+        let start = stride + 2;
+        let end = start + 3 * stride + 4;
+        for depth in 8..=16 {
+            let max_sample = (1i32 << depth) - 1;
+            for qp in [0, 5, 17, 31, 51, 63, 64, 180] {
+                for seed in 0..16 {
+                    let mut coeffs: [i16; 16] = pseudo_coeffs(16, seed).try_into().unwrap();
+                    coeffs[seed as usize] = i16::MIN;
+                    coeffs[(seed as usize + 5) % 16] = i16::MAX;
+                    let mut quantized = coeffs;
+                    dequantize(
+                        &mut quantized,
+                        DequantParams {
+                            qp,
+                            bit_depth: depth,
+                            log2_tr_size: 2,
+                        },
+                    );
+                    for dst in [false, true] {
+                        let mut residual = [0; 16];
+                        if dst {
+                            idst4_v3(token, &quantized, &mut residual, depth);
+                        } else {
+                            idct4_scalar(&quantized, &mut residual, depth);
+                        }
+                        let mut actual: [u16; 54] = core::array::from_fn(|i| match i % 4 {
+                            0 => 0,
+                            1 => max_sample as u16,
+                            2 => (max_sample / 2) as u16,
+                            _ => u16::MAX,
+                        });
+                        let mut expected = actual;
+                        let applied = reconstruct4_v3(
+                            token,
+                            &coeffs,
+                            &mut actual[start..end],
+                            stride,
+                            qp,
+                            depth,
+                            dst,
+                        );
+                        assert_eq!(applied, qp <= 63);
+                        if applied {
+                            for (i, sample) in residual.into_iter().enumerate() {
+                                let pixel = &mut expected[start + (i / 4) * stride + i % 4];
+                                *pixel = (i32::from(*pixel) + i32::from(sample))
+                                    .clamp(0, max_sample)
+                                    as u16;
+                            }
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "depth {depth}, qp {qp}, seed {seed}, DST {dst}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// Deterministic pseudo-random coefficients in a realistic transform range.
     fn pseudo_coeffs(n: usize, seed: u32) -> Vec<i16> {
@@ -919,6 +1168,32 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn idct16_wasm_matches_scalar_at_coefficient_limits() {
+        use archmage::prelude::*;
+
+        let token = Wasm128Token::summon().unwrap();
+        for bit_depth in [8, 10, 12, 16] {
+            for mask in [1, 31, 63, 127, 255, 4095, u16::MAX] {
+                for seed in 0..12 {
+                    let coeffs = core::array::from_fn(|i| {
+                        let random = (i as u32 + 1).wrapping_mul(2654435761).rotate_left(seed);
+                        ((random as u16 & mask) as i32 - i32::from(mask.div_ceil(2))) as i16
+                    });
+                    let mut actual = [0; 256];
+                    let mut expected = [0; 256];
+                    idct16_wasm128(token, &coeffs, &mut actual, bit_depth);
+                    idct16_inner(&coeffs, &mut expected, bit_depth);
+                    assert_eq!(
+                        actual, expected,
+                        "bit depth {bit_depth}, mask {mask}, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn idct32_simd_matches_scalar() {
         for (seed, bd) in [(7u32, 8u8), (8, 10)] {
@@ -928,6 +1203,29 @@ mod tests {
             idct32(coeffs, &mut simd, bd);
             idct32_inner(coeffs, &mut scalar, bd);
             assert_eq!(simd, scalar, "idct32 SIMD≠scalar at bd={bd}");
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn idct32_column_dispatch_matches_scalar_at_each_boundary() {
+        for bit_depth in [8, 10, 12, 16] {
+            for width in [8, 16, 17, 24, 25, 32] {
+                let mut coefficients = [0; 1024];
+                for (y, row) in coefficients.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                    for (x, sample) in row[..width].iter_mut().enumerate() {
+                        *sample = if (x + y).is_multiple_of(2) {
+                            i16::MAX - (x * y) as i16
+                        } else {
+                            i16::MIN + (x * y) as i16
+                        };
+                    }
+                }
+                let (mut actual, mut expected) = ([0; 1024], [0; 1024]);
+                idct32(&coefficients, &mut actual, bit_depth);
+                idct32_inner(&coefficients, &mut expected, bit_depth);
+                assert_eq!(actual, expected, "{width} columns at {bit_depth} bits");
+            }
         }
     }
 
@@ -959,20 +1257,18 @@ mod tests {
         );
     }
 
-    /// `dequantize` across the full QP × bit-depth × transform-size grid —
-    /// covers the AVX2 kernel, the i64 high-QP fallback, and the negative-shift
-    /// branch; output must stay clamped to i16 (no overflow panic).
+    /// Check flat dequantization against the full-width reference.
     #[test]
-    fn dequantize_full_grid_no_overflow() {
+    fn dequantize_flat_matches_reference() {
+        let level_scale = [40i64, 45, 51, 57, 64, 72];
         for bd in [8u8, 10, 12, 16] {
             for log2_tr in 2u8..=5 {
                 let n = 1usize << (2 * log2_tr);
-                for qp in (0i32..=180).step_by(7) {
-                    let mut coeffs = pseudo_coeffs(
-                        n,
-                        (qp as u32) ^ ((bd as u32) << 8) ^ ((log2_tr as u32) << 16),
-                    );
-                    coeffs[0] = i16::MAX;
+                let shift = bd + log2_tr - 5;
+                for qp in (0i32..=180).step_by(7).chain([180]) {
+                    let mut input = pseudo_coeffs(n, (qp as u32) ^ (u32::from(bd) << 8));
+                    input[..4].copy_from_slice(&[i16::MIN, i16::MAX, -1, 1]);
+                    let mut coeffs = input.clone();
                     dequantize(
                         &mut coeffs,
                         DequantParams {
@@ -981,30 +1277,54 @@ mod tests {
                             log2_tr_size: log2_tr,
                         },
                     );
-                    assert!(coeffs.iter().all(|&v| (i16::MIN..=i16::MAX).contains(&v)));
+                    let scale = level_scale[(qp % 6) as usize] << (qp / 6);
+                    for (&value, raw) in coeffs.iter().zip(input) {
+                        let scaled =
+                            ((16 * i64::from(raw) * scale) + (1i64 << (shift - 1))) >> shift;
+                        assert_eq!(
+                            value,
+                            scaled.clamp(-32768, 32767) as i16,
+                            "bd {bd}, log2 {log2_tr}, qp {qp}"
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// `dequantize_scaled` (custom scaling matrix path) across sizes.
+    /// Compare custom scaling against the HEVC equation before clipping.
     #[test]
-    fn dequantize_scaled_runs_all_sizes() {
-        let scaling = [16u8; 1024];
-        for bd in [8u8, 10, 12] {
-            for log2_tr in 2u8..=5 {
-                let n = 1usize << (2 * log2_tr);
-                let mut coeffs = pseudo_coeffs(n, 99);
-                dequantize_scaled(
-                    &mut coeffs,
-                    DequantParams {
-                        qp: 120,
-                        bit_depth: bd,
-                        log2_tr_size: log2_tr,
-                    },
-                    &scaling[..n],
-                );
-                assert!(coeffs.iter().all(|&v| (i16::MIN..=i16::MAX).contains(&v)));
+    fn dequantize_scaled_matches_reference() {
+        let mut scaling: [u8; 1024] = core::array::from_fn(|i| (i * 97 + 1) as u8);
+        scaling[..4].copy_from_slice(&[255, 255, 0, 0]);
+        let level_scale = [40i64, 45, 51, 57, 64, 72];
+        for depth in 8u8..=16 {
+            for log2_size in 2u8..=5 {
+                let n = 1usize << (2 * log2_size);
+                let mut input = pseudo_coeffs(n, 99);
+                input[..4].copy_from_slice(&[i16::MIN, i16::MAX, -1, 1]);
+                let shift = depth + log2_size - 5;
+                for count in [n, n - 8] {
+                    for qp in (0..=180).step_by(7).chain([180]) {
+                        let mut coeffs = input[..count].to_vec();
+                        dequantize_scaled(
+                            &mut coeffs,
+                            DequantParams {
+                                qp,
+                                bit_depth: depth,
+                                log2_tr_size: log2_size,
+                            },
+                            &scaling[..count],
+                        );
+                        for (i, &value) in coeffs.iter().enumerate() {
+                            let product = i64::from(input[i])
+                                * i64::from(scaling[i])
+                                * level_scale[(qp % 6) as usize];
+                            let rounded = ((product << (qp / 6)) + (1i64 << (shift - 1))) >> shift;
+                            assert_eq!(value, rounded.clamp(-32768, 32767) as i16);
+                        }
+                    }
+                }
             }
         }
     }

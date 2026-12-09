@@ -9,6 +9,8 @@ description = "Android NDK MediaCodec HEVC decoder backend for the heic crate"
 keywords = ["heic", "heif", "hevc", "mediacodec", "android"]
 categories = ["multimedia::images", "os::android-apis"]
 
+include = ["/src/**", "/README.md"]
+
 [features]
 default = []
 

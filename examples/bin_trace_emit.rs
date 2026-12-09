@@ -1,9 +1,8 @@
 //! Helper for bin trace capture
 fn main() {
-    let path = std::env::var("MERGE_A_BITSTREAM")
-        .unwrap_or_else(|_| {
-            "/home/lilith/work/zen/heic-decoder-rs/conformance/vectors/MERGE_A_TI_3/MERGE_A_TI_3/MERGE_A_TI_3.bit".to_string()
-        });
+    let path = std::env::var("MERGE_A_BITSTREAM").unwrap_or_else(|_| {
+        "conformance/vectors/MERGE_A_TI_3/MERGE_A_TI_3/MERGE_A_TI_3.bit".to_string()
+    });
     let max_bins: u32 = std::env::var("MERGE_A_MAX_BINS")
         .ok()
         .and_then(|s| s.parse().ok())

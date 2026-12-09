@@ -6,23 +6,27 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-backend-mediacodec.txt 5 lines (supported surface) | heic-backend-mediacodec.features.txt 0 added (features: none) | heic-backend-mediacodec.internal.txt 0 lines (0 hidden + 0 excluded-feature)
+# files: heic-backend-mediacodec.txt 8 lines (supported surface) | heic-backend-mediacodec.features.txt 0 added (features: none) | heic-backend-mediacodec.internal.txt 3 lines (3 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 1
 #   pub types (struct/enum/trait/alias)         1
-#   inherent methods                            1
+#   pub consts/statics                          1
+#   inherent methods                            3
 #   trait roster entries (type × trait)         2
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
-#   (root)                            3
+#   (root)                            6
 
-## items (3 lines)
+## items (6 lines)
 
 pub mod heic_backend_mediacodec
 pub struct MediaCodecBackend
+pub const MediaCodecBackend::MAX_TILE_BATCH: usize
+pub fn MediaCodecBackend::decode_tiles(&mut self, &heic_core::HvccParams<'_>, &[&[u8]], &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<heic_core::frame::DecodedFrame>, heic_core::BackendError>
+pub fn MediaCodecBackend::for_grid() -> Self
 pub fn MediaCodecBackend::new() -> Self
 
 ## trait impls (1 types)

@@ -61,33 +61,17 @@ with a HEVC-capable render node.
 - **MF runtime AppX step** now fails loud when `HEVC_APPX_URL_ARM64` is set but
   install fails (was `continue-on-error` → the gate could silently no-op).
 
-### MediaFoundation runtime — codec licensing
+### Media Foundation runtime
 
-The MF HEVC decode test on `windows-11-arm` needs the "HEVC Video Extensions"
-codec, which the GitHub-hosted image doesn't reliably ship. **It cannot be
-side-loaded by mirroring the `.appx`:** that package (Store product
-`9N4WGH0Z6VHQ`, the free "from Device Manufacturer" variant) is a Microsoft
-Store "Digital Good", and the Microsoft Services Agreement §14.j prohibits
-redistributing/transferring copies — being free + Microsoft-signed does **not**
-grant redistribution (verified against the MSA + the standard software license
-terms). So the decode test **skips** by default (`HEIC_REQUIRE_MF_HEVC=0`). To
-run it for real, acquire the codec license-cleanly:
-
-- `winget install --id 9N4WGH0Z6VHQ --source msstore` on the runner (keeps
-  acquisition inside the Store license; may require Store auth — test it works
-  unattended on the hosted image), **or**
-- a Microsoft Store for Business / Intune **offline license** you own, hosted at
-  `HEVC_APPX_URL_ARM64`, **or**
-- run the MF dispatch test on a licensed Windows host (e.g. `V:\heic-win-test.ps1`).
-
-Do **not** point `HEVC_APPX_URL_ARM64` at a public mirror of the stock Store
-`.appx` — it's a licensing risk, and the Store CDN
-(`delivery.mp.microsoft.com`) URLs are short-lived and would rot anyway.
+The Windows ARM64 runtime test requires HEVC Video Extensions. The job
+uses the configured `HEVC_APPX_URL_ARM64` package when available and
+reports installation failures. For a native Windows check, install the
+extension from Microsoft Store and run `just test-win` from WSL.
 
 ### Conformance suite — still a gap
 
 The 49 ITU-T HEVC conformance vectors are **not committed** (only
-`conformance/fetch.sh`), and the test hardcodes a local `dec265` path and
+`conformance/fetch.sh`), and the test uses `dec265` as a reference fallback and
 skips at every step, so "49/49 pass" is a local-only claim with no CI gate. To
 close it, pick one:
 
@@ -95,7 +79,7 @@ close it, pick one:
   and a gated CI job that runs `conformance/fetch.sh` (workflow-level env gate,
   not an in-test file check) + asserts against the goldens — no `dec265` needed.
 - **(heavier)** build/install `dec265` in CI and run the existing comparison
-  with hard `assert!`s, `dec265` path made configurable.
+  with hard `assert!`s, using `HEIC_DEC265` to select the reference decoder.
 
 ## Tier 2 — the GPU backends. Use existing hardware, not a mini-PC.
 

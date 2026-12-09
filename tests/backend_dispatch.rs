@@ -235,6 +235,33 @@ fn videotoolbox_decodes_example() {
     assert_eq!(output.data.len(), 1280 * 854 * 4);
 }
 
+#[cfg(all(
+    feature = "backend-rust",
+    feature = "backend-videotoolbox",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[test]
+fn videotoolbox_reused_still_sessions_match_rust() {
+    let example = read_example();
+    let main10 = include_bytes!("../testdata/features/bt2020pq.heic");
+    let files: [&[u8]; 2] = [&example, main10];
+    let software = DecoderConfig::new().with_backend(Backend::Rust);
+    let hardware = DecoderConfig::new().with_backend(Backend::VideoToolbox);
+    let expected = files.map(|file| software.decode_to_frame(file).unwrap());
+
+    // Each call creates a fresh dispatcher. Alternating between 8-bit and
+    // 10-bit configurations also exercises the surface format cache key.
+    for index in [0, 1, 0, 1] {
+        let frame = hardware.decode_to_frame(files[index]).unwrap();
+        let expected = &expected[index];
+        assert_eq!(frame.bit_depth, expected.bit_depth);
+        assert_eq!(frame.cropped_width(), expected.cropped_width());
+        assert_eq!(frame.cropped_height(), expected.cropped_height());
+        assert_eq!(frame.to_rgb16().unwrap(), expected.to_rgb16().unwrap());
+    }
+}
+
 /// VideoToolbox vs Rust corpus diff via zensim-regress.
 ///
 /// Tolerance is wider than the D3D11VA / MF gates because VT
@@ -301,6 +328,31 @@ fn d3d11va_decodes_example_on_hardware() {
     assert_eq!(output.width, 1280);
     assert_eq!(output.height, 854);
     assert_eq!(output.data.len(), 1280 * 854 * 4);
+
+    // Independent requests can overlap while their device contexts stay exclusive.
+    let hdr = include_bytes!("../testdata/apple-hdr/hdr-sample.heic");
+    let hdr_expected = DecoderConfig::new()
+        .with_backend(Backend::D3d11va)
+        .decode(hdr, PixelLayout::Rgba8)
+        .expect("D3D11VA should decode the HDR grid");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (input, expected) in [(data.as_slice(), &output), (hdr.as_slice(), &hdr_expected)] {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let actual = DecoderConfig::new()
+                    .with_backend(Backend::D3d11va)
+                    .decode(input, PixelLayout::Rgba8)
+                    .expect("concurrent D3D11VA requests should decode");
+                assert_eq!(
+                    (actual.width, actual.height),
+                    (expected.width, expected.height)
+                );
+                assert!(actual.data == expected.data);
+            });
+        }
+    });
 }
 
 /// D3D11VA vs Rust corpus diff via zensim-regress on the synthetic
@@ -308,9 +360,7 @@ fn d3d11va_decodes_example_on_hardware() {
 /// pipeline (slice submission, NV12 readback, color conversion)
 /// without the larger-tile + conformance-window edge cases that
 /// trip up the current implementation on example.heic /
-/// apple-hdr/hdr-sample.heic. The latter are tracked as known
-/// limitations in CLAUDE.md until the sign-data-hiding /
-/// scaling-list-data / 10-bit-P010 corner cases are debugged.
+/// apple-hdr/hdr-sample.heic.
 #[cfg(all(
     feature = "backend-rust",
     feature = "backend-d3d11va",
@@ -540,7 +590,7 @@ fn vaapi_vs_rust_corpus_diff() {
 /// the codepath against diverse real-world fixtures, not gate on
 /// exact pixel parity which depends on per-driver chroma upsampling).
 ///
-/// Set `HEIC_EXTENDED_CORPUS=/mnt/v/heic` or any other path. Files
+/// Set `HEIC_EXTENDED_CORPUS` to the directory containing the files. Files
 /// failing to decode are reported but don't fail the test (we want a
 /// survey, not a hard gate). The test skips cleanly when the env
 /// variable is unset.

@@ -5,11 +5,11 @@
 //! AMD) without requiring the Microsoft Store HEVC Video Extensions
 //! package — D3D11 ships in every Windows install since Windows 8.1, and
 //! the GPU driver (not the OS) provides the HEVC decode profile. This is
-//! distinct from [`heic-backend-mediafoundation`], which goes through
+//! distinct from [`heic-backend-mediafoundation`](https://docs.rs/heic-backend-mediafoundation), which goes through
 //! Microsoft's Media Foundation Transform layer and requires the Store
 //! extension package.
 //!
-//! # Availability — what [`Self::is_available`] checks
+//! # Availability checks
 //!
 //! 1. `D3D11CreateDevice` succeeds against the default hardware adapter.
 //! 2. The resulting `ID3D11Device` can be queried for `ID3D11VideoDevice`.
@@ -36,7 +36,7 @@
 //!
 //! # Decode pipeline
 //!
-//! [`Self::decode_hevc`] runs the full DXVA HEVC decode path:
+//! [`HevcBackend::decode_hevc`] runs the full DXVA HEVC decode path:
 //! `CreateVideoDecoder` → `DecoderBeginFrame` →
 //! `GetDecoderBuffer` / `ReleaseDecoderBuffer` /
 //! `SubmitDecoderBuffers` for the picture-parameter / bitstream /
@@ -77,6 +77,20 @@ impl D3d11VaBackend {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decode equally configured tiles in their input order with two staging textures.
+    ///
+    /// The consumer receives each frame once its staging copy is complete.
+    #[cfg(target_os = "windows")]
+    pub fn decode_tile_stream<'data>(
+        &mut self,
+        config: &HvccParams<'_>,
+        tiles: impl IntoIterator<Item = &'data [u8]>,
+        stop: &dyn enough::Stop,
+        consume: impl FnMut(DecodedFrame) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.inner.decode_tile_stream(config, tiles, stop, consume)
     }
 }
 

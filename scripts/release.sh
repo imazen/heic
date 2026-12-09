@@ -3,9 +3,8 @@
 # Single-command workspace publish for the heic crates.
 #
 # Reads the current workspace version from Cargo.toml's
-# [workspace.package].version, validates everything per CLAUDE.md's
-# release rules, and publishes each crate to crates.io in dependency
-# order. The version itself is set by the human before running this
+# [workspace.package].version, runs the release checks and publishes each
+# crate to crates.io in dependency order. The version itself is set by the human before running this
 # (one edit, then `cargo update`, then commit + push so CI runs).
 #
 # Flow (each step is a hard gate — failure exits non-zero before any
@@ -20,16 +19,15 @@
 #      README / metadata / unpublished path deps before the network
 #      step).
 #   7. If PUBLISH_DRY=true, exit successfully here.
-#   8. Tag + push tag + create GitHub release.
-#   9. Explicit `PUBLISH` confirmation prompt (per CLAUDE.md —
-#      `cargo publish` is irreversible, must require explicit OK).
+#   8. Explicit `PUBLISH` confirmation before making the release public.
+#   9. Tag + push tag + create GitHub release.
 #  10. cargo publish each crate in topological order with a 30s
 #      gap so crates.io has time to index between dependent uploads.
 #
 # Env vars:
 #   PUBLISH_DRY=true      run steps 1–7 then exit
 #   PUBLISH_SKIP_CI=true  skip step 5 (use only for emergencies —
-#                         CI green is a CLAUDE.md hard requirement)
+#                         CI is required for standard releases)
 #   PUBLISH_FORCE=true    skip the interactive confirmation prompt
 #                         (do NOT use in interactive shells — meant
 #                         for fully-automated release pipelines that
@@ -101,9 +99,7 @@ echo "    Crates to publish: ${CRATES[*]}"
 # ── 3. Local tests ───────────────────────────────────────────────────────
 
 step "Running local tests (lib + doc + all-targets)"
-# Per CLAUDE.md: "REJECT publish requests when tests haven't passed
-# locally". --all-targets covers examples + benchmarks; --doc runs
-# doctests separately because cargo doesn't combine them.
+# Run the target suite and the doctests separately.
 cargo test --workspace --features "backend-rust,std" --all-targets
 cargo test --workspace --features "backend-rust,std" --doc
 
@@ -128,7 +124,7 @@ if [ "${PUBLISH_SKIP_CI:-false}" != "true" ]; then
     fi
     echo "    CI is green on $SHA"
 else
-    warn "PUBLISH_SKIP_CI=true — skipping CI verification (CLAUDE.md hard requirement)"
+    warn "PUBLISH_SKIP_CI=true — skipping CI verification"
 fi
 
 # ── 6. Dry-run packaging ─────────────────────────────────────────────────
@@ -197,7 +193,25 @@ if [ "${PUBLISH_DRY:-false}" = "true" ]; then
     exit 0
 fi
 
-# ── 7. Tag + GitHub release ──────────────────────────────────────────────
+# ── 7. Confirmation ──────────────────────────────────────────────────────
+
+if [ "${PUBLISH_FORCE:-false}" != "true" ]; then
+    echo
+    echo "About to push tag v$VERSION, create a GitHub release, and publish ${#CRATES[@]} crates:"
+    for crate in "${CRATES[@]}"; do echo "  - $crate v$VERSION"; done
+    echo
+    echo "This is IRREVERSIBLE. Crates.io does not allow re-publishing"
+    echo "the same (name, version) pair, and yanking only hides the version"
+    echo "from new resolution — published bytes stay public forever."
+    echo
+    if ! read -rp "Type 'PUBLISH' to confirm. " confirm || [ "$confirm" != "PUBLISH" ]; then
+        fail "Aborted at confirmation."
+    fi
+else
+    warn "PUBLISH_FORCE=true — skipping interactive confirmation"
+fi
+
+# ── 8. Tag + GitHub release ──────────────────────────────────────────────
 
 step "Tagging v$VERSION"
 if git rev-parse "v$VERSION" >/dev/null 2>&1; then
@@ -215,23 +229,6 @@ else
         --title "v$VERSION" \
         --generate-notes \
         --target main
-fi
-
-# ── 8. Confirmation ──────────────────────────────────────────────────────
-
-if [ "${PUBLISH_FORCE:-false}" != "true" ]; then
-    echo
-    echo "About to publish ${#CRATES[@]} crates to crates.io at version $VERSION:"
-    for crate in "${CRATES[@]}"; do echo "  - $crate v$VERSION"; done
-    echo
-    echo "This is IRREVERSIBLE. Crates.io does not allow re-publishing"
-    echo "the same (name, version) pair, and yanking only hides the version"
-    echo "from new resolution — published bytes stay public forever."
-    echo
-    read -rp "Type 'PUBLISH' to confirm: " confirm
-    [ "$confirm" = "PUBLISH" ] || fail "Aborted at confirmation."
-else
-    warn "PUBLISH_FORCE=true — skipping interactive confirmation"
 fi
 
 # ── 9. Publish in topological order ──────────────────────────────────────
