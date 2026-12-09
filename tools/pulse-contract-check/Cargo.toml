@@ -13,7 +13,7 @@ zencodec = ["heic/zencodec"]
 
 [dependencies]
 heic = { path = "../..", default-features = false }
-enough = "0.4.4"
+enough = "0.4.5"
 how-far = { version = "0.1.0", default-features = false }
 how-far-along = "0.1.0"
 zencodec = ">=0.2.0, <0.4.0"
