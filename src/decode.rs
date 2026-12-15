@@ -240,19 +240,7 @@ pub(crate) fn decode_primary_pulse(
             ..DecodeBudget::root(&counter, backends)
         };
         // Try to decode alpha plane from auxiliary image.
-        let alpha_id = container
-            .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-            .first()
-            .copied()
-            .or_else(|| {
-                container
-                    .find_auxiliary_items(
-                        primary_item.id,
-                        "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                    )
-                    .first()
-                    .copied()
-            });
+        let alpha_id = alpha_item_id(&container, primary_item.id);
         let rotate_during_assembly = !backends.is_empty();
         // For MediaCodec frame output, rotate after the native readback.
         #[cfg(all(feature = "backend-mediacodec", target_os = "android"))]
@@ -367,6 +355,44 @@ pub(crate) fn decode_primary_pulse(
         .map(DecodedPrimary::Frame)
     })();
     progress.complete(result)
+}
+
+fn alpha_item_id(container: &heif::HeifContainer<'_>, image: u32) -> Option<u32> {
+    [
+        "urn:mpeg:hevc:2015:auxid:1",
+        "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+    ]
+    .into_iter()
+    .find_map(|urn| container.find_auxiliary_items(image, urn).first().copied())
+}
+
+#[cfg(feature = "zencodec")]
+pub(crate) fn decode_collection_item(
+    container: &heif::HeifContainer<'_>,
+    item: &heif::Item,
+    backends: BackendSet<'_>,
+    limits: &Limits,
+    stop: &dyn Stop,
+    max_threads: Option<usize>,
+) -> Result<crate::hevc::DecodedFrame> {
+    if let Some((w, h)) = item.dimensions {
+        limits.check_dimensions(w, h)?;
+        limits.check_memory(DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8))?;
+    }
+    let counter = DerivedCounter::new(0);
+    let budget = DecodeBudget {
+        defer_transforms: true,
+        ..DecodeBudget::root(&counter, backends)
+    };
+    let mut frame = decode_item(container, item, budget, limits, stop, max_threads)?;
+    if let Some(alpha) = alpha_item_id(container, item.id)
+        && let Some((plane, depth)) =
+            decode_alpha_plane(container, alpha, &frame, limits, stop, backends)?
+    {
+        frame.alpha_plane = Some(plane);
+        frame.alpha_bit_depth = Some(depth);
+    }
+    apply_item_transforms(frame, &item.transforms, false, max_threads)
 }
 
 /// Decode an item, handling derived image types (iden, grid, iovl).

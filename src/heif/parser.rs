@@ -266,7 +266,11 @@ impl<'a> HeifContainer<'a> {
     /// Return the primary item's base rendition and its ordered transforms.
     /// The primary tmap's color properties describe the alternate rendition.
     pub(crate) fn base_rendition_item(&self) -> Option<Item> {
-        let mut primary = self.primary_item()?;
+        self.item_rendition(self.primary_item_id)
+    }
+
+    pub(crate) fn item_rendition(&self, id: u32) -> Option<Item> {
+        let mut primary = self.get_item(id)?;
         if primary.item_type != ItemType::Tmap {
             return Some(primary);
         }

@@ -14,6 +14,8 @@
 //! | `AnimationFrameDecoder` | `Unsupported<HeicError>` (HEIC has no animation) |
 
 mod apple_gain;
+mod collection;
+pub use collection::HeicCollectionFactory;
 
 use alloc::borrow::Cow;
 
