@@ -9,20 +9,19 @@
 
 ## summary
 #
-#   pub types (struct/enum/trait/alias)         6
+#   pub types (struct/enum/trait/alias)         7
 #   free functions                              1
-#   inherent methods                           10
+#   inherent methods                           11
 #   struct fields                               8
 #   enum variants                               5
 #   re-exports                                  2
-#   trait roster entries (type × trait)        13
-#   auto-trait-complete types                   2
-#   auto-trait exceptions                       3
+#   trait roster entries (type × trait)        29
+#   auto-trait exceptions                      10
 #
 # per-module pub lines:
-#   (root)                           32
+#   (root)                           34
 
-## items (32 lines)
+## items (34 lines)
 
 pub use BackendError
 pub use HvccParams
@@ -36,6 +35,8 @@ pub struct HeicAuxiliaryInfo
 pub HeicAuxiliaryInfo::auxiliary_types: alloc::vec::Vec<AuxiliaryImageType>
 pub HeicAuxiliaryInfo::has_depth: bool
 pub HeicAuxiliaryInfo::has_gain_map: bool
+#[non_exhaustive] pub struct HeicCollectionFactory
+pub fn HeicCollectionFactory::new(DecoderConfig) -> Self
 pub struct HeicDecodeJob
 pub HeicDecodeJob::extract_depth: bool
 pub HeicDecodeJob::extract_gain_map: bool
@@ -57,21 +58,51 @@ pub fn ExternalHevcBackend::decode_hevc(&self, &HevcDecoderConfig, &heic_core::H
 pub fn ExternalHevcBackend::supports_config(&self, &HevcDecoderConfig, &heic_core::HvccParams<'_>, &dyn enough::Stop) -> core::result::Result<bool, heic_core::BackendError>
 pub fn register_decoding_hook() -> bool
 
-## trait impls (9 types)
+## trait impls (11 types)
 
-HeicAuxiliaryInfo: Clone, Debug
-HeicDecodeJob: zencodec::traits::decoding::DecodeJob<'a>
-HeicDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig
+HeicAuxiliaryInfo: Clone, Debug, Forget, Move
+HeicCollectionFactory: Clone, Debug, Default, Forget, Move, zencodec::collection::factory::CollectionFactory
+HeicDecodeJob: Forget, Move, zencodec::traits::decoding::DecodeJob<'a>
+HeicDecoderConfig: Clone, Debug, Default, Forget, Move, zencodec::traits::decoding::DecoderConfig
 HeicError: zencodec::error::CategorizedError
-HeicStreamDecoder: zencodec::traits::decoder::StreamingDecode
+HeicStreamDecoder: Forget, Move, zencodec::traits::decoder::StreamingDecode
 HeicZenDecoder<'_>: zencodec::traits::decoder::Decode
+HeicZenDecoder<'a>: Forget, Move
 HevcError: zencodec::error::CategorizedError
 ProbeError: zencodec::error::CategorizedError
 whereat::at::At<zencodec::error::CodecError>: From<HeicError>
 
 ## auto traits
 
-2 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-HeicDecodeJob: !RefUnwindSafe !UnwindSafe
-HeicStreamDecoder: !RefUnwindSafe !UnwindSafe
-HeicZenDecoder<'a>: !RefUnwindSafe !UnwindSafe
+0 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+DecodeRequest<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+DecoderConfig: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicAuxiliaryInfo: !Freeze !Send !Sync !Unpin !UnwindSafe
+HeicCollectionFactory: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicDecodeJob: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicDecoderConfig: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicStreamDecoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HeicZenDecoder<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+ProbeError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+
+## removed by features (18 lines)
+
+impl core::marker::Freeze for HeicError where &'static str: core::marker::Freeze, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Freeze, core::marker::PhantomData<u8>: core::marker::Freeze, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Freeze, core::marker::PhantomData<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Freeze
+impl core::marker::Send for HeicError where &'static str: core::marker::Send, alloc::raw_vec::RawVecInner: core::marker::Send, alloc::boxed::BoxRaw<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Send
+impl core::marker::Sync for HeicError where alloc::raw_vec::RawVecInner: core::marker::Sync, alloc::boxed::BoxRaw<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Sync
+impl core::marker::Unpin for HeicError where &'static str: core::marker::Unpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Unpin, alloc::boxed::Box<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Unpin
+impl core::marker::UnsafeUnpin for HeicError where &'static str: core::marker::UnsafeUnpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::UnsafeUnpin, core::marker::PhantomData<u8>: core::marker::UnsafeUnpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::UnsafeUnpin, core::marker::PhantomData<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::UnsafeUnpin
+impl core::marker::Freeze for ProbeError where &'static str: core::marker::Freeze, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Freeze, core::marker::PhantomData<u8>: core::marker::Freeze, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Freeze, core::marker::PhantomData<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Freeze
+impl core::marker::Send for ProbeError where &'static str: core::marker::Send, alloc::raw_vec::RawVecInner: core::marker::Send, alloc::boxed::BoxRaw<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Send
+impl core::marker::Sync for ProbeError where alloc::raw_vec::RawVecInner: core::marker::Sync, alloc::boxed::BoxRaw<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Sync
+impl core::marker::Unpin for ProbeError where &'static str: core::marker::Unpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Unpin, alloc::boxed::Box<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::Unpin
+impl core::marker::UnsafeUnpin for ProbeError where &'static str: core::marker::UnsafeUnpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::UnsafeUnpin, core::marker::PhantomData<u8>: core::marker::UnsafeUnpin, https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::UnsafeUnpin, core::marker::PhantomData<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>: core::marker::UnsafeUnpin
+impl<'a> core::marker::Sync for DecodeRequest<'a> where alloc::raw_vec::RawVecInner: core::marker::Sync
+impl core::marker::Freeze for DecoderConfig where https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Freeze, core::marker::PhantomData<Backend>: core::marker::Freeze
+impl core::marker::Send for DecoderConfig where alloc::raw_vec::RawVecInner: core::marker::Send
+impl core::marker::Sync for DecoderConfig where alloc::raw_vec::RawVecInner: core::marker::Sync
+impl core::marker::Unpin for DecoderConfig where https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::Unpin
+impl core::marker::UnsafeUnpin for DecoderConfig where https://github.com/rust-lang/rust/issues/123646 is unstable and not supported: core::marker::UnsafeUnpin, core::marker::PhantomData<Backend>: core::marker::UnsafeUnpin
+impl core::panic::unwind_safe::RefUnwindSafe for DecoderConfig
+impl core::panic::unwind_safe::UnwindSafe for DecoderConfig where alloc::raw_vec::RawVecInner: core::panic::unwind_safe::UnwindSafe

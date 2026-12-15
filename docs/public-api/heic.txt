@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 206 lines (supported surface) | heic.features.txt 45 added (features: av1,backend-d3d11va,backend-external,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 452 lines (710 hidden + 0 excluded-feature)
+# files: heic.txt 216 lines (supported surface) | heic.features.txt 56 added (features: av1,backend-d3d11va,backend-external,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 465 lines (766 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -18,9 +18,9 @@
 #   struct fields                              59
 #   enum variants                              51
 #   re-exports                                  8
-#   trait roster entries (type × trait)        66
-#   auto-trait-complete types                  15
-#   auto-trait exceptions                       3
+#   trait roster entries (type × trait)       102
+#   auto-trait-complete types                   6
+#   auto-trait exceptions                      12
 #
 # per-module pub lines:
 #   (root)                          184
@@ -212,30 +212,40 @@ pub fn RowSink::demand(&mut self, u32, u32, usize) -> &mut [u8]
 pub fn recommended_backends() -> alloc::vec::Vec<Backend>
 pub type Result<T> = core::result::Result<T, whereat::at::At<HeicError>>
 
-## trait impls (18 types)
+## trait impls (19 types)
 
-AuxiliaryImageDescriptor: Clone, Debug
-AuxiliaryImageType: Clone, Debug, Display, Eq, PartialEq
-Backend: Clone, Copy, Debug, Eq, Hash, PartialEq
-DecodeOutput: Clone, Debug
-DecoderConfig: Clone, Debug, Default
-DepthMap: Clone, Debug
-DepthRepresentationInfo: Clone, Debug, Default
-DepthRepresentationType: Clone, Copy, Debug, Default, Display, Eq, PartialEq
-GainMapOrigin: Clone, Copy, Debug, Eq, PartialEq
-HdrGainMap: Clone, Debug
-HeicError: Debug, Display, Error, From<HevcError>, From<alloc::collections::TryReserveError>, From<enough::reason::StopReason>, From<heic_core::error::HevcError>
-HevcError: Debug, Display, Error, From<alloc::collections::TryReserveError>, From<heic_core::error::HevcError>
-ImageInfo: Clone, Debug
-Limits: Clone, Debug, Default
-PixelLayout: Clone, Copy, Debug, Eq, Hash, PartialEq
-ProbeError: Debug, Display, Error
-SegmentationMatte: Clone, Debug
+AuxiliaryImageDescriptor: Clone, Debug, Forget, Move
+AuxiliaryImageType: Clone, Debug, Display, Eq, Forget, Move, PartialEq
+Backend: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+DecodeOutput: Clone, Debug, Forget, Move
+DecodeRequest<'a>: Forget, Move
+DecoderConfig: Clone, Debug, Default, Forget, Move
+DepthMap: Clone, Debug, Forget, Move
+DepthRepresentationInfo: Clone, Debug, Default, Forget, Move
+DepthRepresentationType: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
+GainMapOrigin: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+HdrGainMap: Clone, Debug, Forget, Move
+HeicError: Debug, Display, Error, Forget, From<HevcError>, From<alloc::collections::TryReserveError>, From<enough::reason::StopReason>, From<heic_core::error::HevcError>, Move
+HevcError: Debug, Display, Error, Forget, From<alloc::collections::TryReserveError>, From<heic_core::error::HevcError>, Move
+ImageInfo: Clone, Debug, Forget, Move
+Limits: Clone, Debug, Default, Forget, Move
+PixelLayout: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+ProbeError: Debug, Display, Error, Forget, Move
+SegmentationMatte: Clone, Debug, Forget, Move
 whereat::at::At<HeicError>: From<HevcError>
 
 ## auto traits
 
-15 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
-HeicError: !RefUnwindSafe !UnwindSafe
-ProbeError: !RefUnwindSafe !UnwindSafe
+6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+AuxiliaryImageDescriptor: !Freeze !Send !Sync !Unpin !UnwindSafe
+AuxiliaryImageType: !Freeze !Send !Sync !Unpin !UnwindSafe
+DecodeOutput: !Freeze !Send !Sync !Unpin !UnwindSafe
+DecodeRequest<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+DecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
+DepthMap: !Freeze !Send !Sync !Unpin !UnwindSafe
+HdrGainMap: !Freeze !Send !Sync !Unpin !UnwindSafe
+HeicError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+HevcError: !Freeze !Send !Sync !Unpin !UnwindSafe
+ImageInfo: !Freeze !Send !Sync !Unpin !UnwindSafe
+ProbeError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+SegmentationMatte: !Freeze !Send !Sync !Unpin !UnwindSafe

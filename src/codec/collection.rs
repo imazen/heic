@@ -365,7 +365,7 @@ impl Collection for HeicItems<'_> {
             .with_origin(color_origin(&info, cicp))
             .with_hdr(hdr_metadata(&info));
         self.check()?;
-        publish(buffer, orientation)
+        publish(buffer, orientation, info.metadata())
     }
 }
 
@@ -373,7 +373,11 @@ fn located(error: impl Into<Cause>) -> At<CollectionError> {
     CollectionError::located(error.into())
 }
 
-fn publish(buffer: PixelBuf, orientation: Orientation) -> Selected<ImageOutput> {
+fn publish(
+    buffer: PixelBuf,
+    orientation: Orientation,
+    metadata: zencodec::Metadata,
+) -> Selected<ImageOutput> {
     let (width, height) = (buffer.width(), buffer.height());
     let geometry = ImageGeometry {
         canvas_width: width,
@@ -387,6 +391,7 @@ fn publish(buffer: PixelBuf, orientation: Orientation) -> Selected<ImageOutput> 
     };
     let mut interpretation = ImageInterpretation::packed(geometry, orientation);
     interpretation.composition = Some(Composition::Composited);
+    interpretation.source_details.insert(metadata);
     ImageOutput::packed(buffer, Vec::new(), interpretation).map_err(located)
 }
 
