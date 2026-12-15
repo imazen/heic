@@ -17,8 +17,9 @@
 #   struct fields                             206
 #   enum variants                              30
 #   re-exports                                  1
-#   trait roster entries (type × trait)        84
-#   auto-trait-complete types                  28
+#   trait roster entries (type × trait)       140
+#   auto-trait-complete types                  16
+#   auto-trait exceptions                      12
 #
 # per-module pub lines:
 #   (root)                           11
@@ -448,40 +449,53 @@ pub struct hevc::params::Vps
 pub type hevc::Result<T> = core::result::Result<T, whereat::at::At<HevcError>>
 pub use hevc::DecodedFrame
 
-## trait impls (31 types)
+## trait impls (32 types)
 
 Backend: TrivialClone
 DepthRepresentationType: TrivialClone
 GainMapOrigin: TrivialClone
 PixelLayout: TrivialClone
-heif::AuxiliaryTypeProperty: Clone, Debug
-heif::Av1DecoderConfig: Clone, Debug
-heif::CleanAperture: Clone, Copy, Debug, TrivialClone
-heif::ColorInfo: Clone, Debug
-heif::CompressionConfig: Clone, Debug
-heif::ContentLightLevelBox: Clone, Copy, Debug, TrivialClone
-heif::FourCC: Clone, Copy, Debug, Display, Eq, PartialEq, TrivialClone
-heif::HeifContainer<'a>: Debug
-heif::HevcDecoderConfig: Clone, Debug
-heif::ImageMirror: Clone, Copy, Debug, TrivialClone
-heif::ImageRotation: Clone, Copy, Debug, TrivialClone
-heif::ImageSpatialExtents: Clone, Copy, Debug, TrivialClone
-heif::Item: Debug
-heif::ItemProperty: Clone, Debug
-heif::ItemType: Clone, Copy, Debug, Eq, From<heif::FourCC>, PartialEq, TrivialClone
-heif::MasteringDisplayBox: Clone, Copy, Debug, TrivialClone
-heif::Transform: Clone, Copy, Debug, TrivialClone
-heif::UncompressedComponent: Clone, Debug
-heif::UncompressedConfig: Clone, Debug
-hevc::ImageInfo: Clone, Copy, Debug, TrivialClone
-hevc::params::PcmParams: Clone, Debug
-hevc::params::Pps: Clone, Debug
-hevc::params::ProfileTierLevel: Clone, Debug, Default
-hevc::params::ScalingListData: Clone, Debug, Default
-hevc::params::Sps: Clone, Debug
-hevc::params::TileInfo: Clone, Debug
-hevc::params::Vps: Clone, Debug
+heif::AuxiliaryTypeProperty: Clone, Debug, Forget, Move
+heif::Av1DecoderConfig: Clone, Debug, Forget, Move
+heif::CleanAperture: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::ColorInfo: Clone, Debug, Forget, Move
+heif::CompressionConfig: Clone, Debug, Forget, Move
+heif::ContentLightLevelBox: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::FourCC: Clone, Copy, Debug, Display, Eq, Forget, Move, PartialEq, TrivialClone
+heif::HeifContainer<'a>: Debug, Forget, Move
+heif::HevcDecoderConfig: Clone, Debug, Forget, Move
+heif::ImageMirror: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::ImageRotation: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::ImageSpatialExtents: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::Item: Debug, Forget, Move
+heif::ItemProperty: Clone, Debug, Forget, Move
+heif::ItemType: Clone, Copy, Debug, Eq, Forget, From<heif::FourCC>, Move, PartialEq, TrivialClone
+heif::MasteringDisplayBox: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::Transform: Clone, Copy, Debug, Forget, Move, TrivialClone
+heif::UncompressedComponent: Clone, Debug, Forget, Move
+heif::UncompressedConfig: Clone, Debug, Forget, Move
+hevc::ImageInfo: Clone, Copy, Debug, Forget, Move, TrivialClone
+hevc::VideoDecoder: Forget, Move
+hevc::params::PcmParams: Clone, Debug, Forget, Move
+hevc::params::Pps: Clone, Debug, Forget, Move
+hevc::params::ProfileTierLevel: Clone, Debug, Default, Forget, Move
+hevc::params::ScalingListData: Clone, Debug, Default, Forget, Move
+hevc::params::Sps: Clone, Debug, Forget, Move
+hevc::params::TileInfo: Clone, Debug, Forget, Move
+hevc::params::Vps: Clone, Debug, Forget, Move
 
 ## auto traits
 
-28 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+16 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+heif::AuxiliaryTypeProperty: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::Av1DecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::ColorInfo: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::HeifContainer<'a>: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::HevcDecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::Item: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::ItemProperty: !Freeze !Send !Sync !Unpin !UnwindSafe
+heif::UncompressedConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
+hevc::VideoDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+hevc::params::Pps: !Freeze !Send !Sync !Unpin !UnwindSafe
+hevc::params::Sps: !Freeze !Send !Sync !Unpin !UnwindSafe
+hevc::params::TileInfo: !Freeze !Send !Sync !Unpin !UnwindSafe

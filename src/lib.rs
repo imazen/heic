@@ -218,8 +218,8 @@ mod image_adapter;
 
 #[cfg(feature = "zencodec")]
 pub use codec::{
-    HeicAuxiliaryInfo, HeicDecodeJob, HeicDecoder as HeicZenDecoder, HeicDecoderConfig,
-    HeicStreamDecoder,
+    HeicAuxiliaryInfo, HeicCollectionFactory, HeicDecodeJob, HeicDecoder as HeicZenDecoder,
+    HeicDecoderConfig, HeicStreamDecoder,
 };
 
 #[cfg(feature = "image")]

@@ -73,6 +73,15 @@ The bundled corpus exercises grids, derived images, HDR gain maps, metadata, and
 - NEON SIMD: color conversion, IDCT 8/16/32, IDST 4x4
 - Tile-parallel grid decoding via rayon (`parallel` feature)
 
+### Image collections
+
+Register `HeicCollectionFactory::new(DecoderConfig::new())` with
+`zencodec::CodecSet::with_collection` using the `zencodec` feature. The
+composited collection enumerates the primary image first, followed by
+independent visible images. Thumbnails, auxiliary images and derived-image
+inputs are available through `children`. Each `ImageId` selects one item for
+full-image decode, preserving its rotation and mirror as orientation metadata.
+
 ### Known limitations
 - HEVC range-extension (RExt) *coding tools* beyond the chroma formats and bit depths — e.g. the PPS `chroma_qp_offset_list` (`cu_chroma_qp_offset_flag`) — are not implemented; a stream using one fails with a CABAC desync error rather than decoding. 4:0:0 / 4:2:0 / 4:2:2 / 4:4:4 at 8 and 10 bit all decode (4:2:2 since #48).
 - The raw `VideoDecoder` supports P and B slices. Some inter-picture conformance streams still differ from the reference output.
