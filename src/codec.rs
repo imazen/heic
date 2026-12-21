@@ -250,23 +250,36 @@ impl zencodec::decode::DecoderConfig for HeicDecoderConfig {
         // YCbCr planes (4:2:0, u16/sample) + the output buffer at the requested
         // layout + the deblocking metadata. For a grid image this over-counts
         // (tiles are decoded into a tile-sized frame and color-converted into
-        // the output strip-by-strip), so it is a safe upper bound. The HEVC
-        // AV1-tile/grid assembly buffers it covers are heic's own; the inner
-        // HEVC decoder's transient per-CTU scratch is bounded and not modelled.
+        // the output strip-by-strip), so it is a safe typical upper bound.
         let layout = layout_for_descriptor(image.pixel_format());
-        let peak = crate::DecoderConfig::estimate_memory(image.width(), image.height(), layout);
+        let peak_est = crate::DecoderConfig::estimate_memory(image.width(), image.height(), layout);
+        let pixels = u64::from(image.width()).saturating_mul(u64::from(image.height()));
+
+        // Conservative upper bound: the native model counts 4:2:0 planes and
+        // one output buffer. Retain room for full-resolution chroma, HEVC block
+        // scratch, and an output canvas during strip conversion (+16 B/px),
+        // plus the decoder runtime baseline (6 MiB — small HEIC decodes reach
+        // ~7 MiB of cold incremental RSS above the pixel buffers).
+        const CHROMA_AND_SCRATCH_BYTES_PER_PX: u64 = 16;
+        const DECODER_RUNTIME_BASELINE_BYTES: u64 = 6 * 1024 * 1024;
+        let frame_bytes =
+            pixels.saturating_mul((image.pixel_format().layout().bytes_per_pixel() as u64).max(4));
+        let peak_max = peak_est
+            .max(frame_bytes)
+            .saturating_add(pixels.saturating_mul(CHROMA_AND_SCRATCH_BYTES_PER_PX))
+            .saturating_add(DECODER_RUNTIME_BASELINE_BYTES);
 
         // Wall time: HEVC intra decode is heavy. Measured single-thread on this
         // box ≈ 25 Mpix/s (1.09 MP example.heic ~54 ms; 12.2 MP iPhone still
         // ~451 ms sequential). Conservative, content-independent.
         const DECODE_MPIX_PER_S: u64 = 25;
-        let pixels = u64::from(image.width()).saturating_mul(u64::from(image.height()));
         let wall_ms = pixels / (DECODE_MPIX_PER_S * 1_000) + 1;
 
         // SERIAL for the peak/time model: tile parallelism (the optional
         // `parallel` feature) only shortens grid wall-time, it does not lower
         // the peak, and the serial time is a valid upper bound.
-        ResourceEstimate::new(peak, wall_ms)
+        ResourceEstimate::new(peak_est, wall_ms)
+            .with_peak_memory_bytes_max(peak_max)
             .with_threading(ThreadingInformation::SERIAL)
             .at_cores(compute.cores())
     }
@@ -1736,8 +1749,10 @@ fn reported_dims_and_orientation(
 
 /// Build a lightweight `zencodec::ImageInfo` from probe data only.
 ///
-/// Does NOT parse the HEIF container or extract ICC/EXIF/XMP/gain map.
-/// Used by `probe()` for cheap header-only metadata.
+/// Preserves the primary item's ICC profile already extracted by
+/// `crate::ImageInfo::from_bytes`, while skipping the full container parse
+/// needed for EXIF, XMP, and gain-map metadata. Used by `probe()` for cheap
+/// header-only metadata.
 fn build_image_info_lightweight(
     pi: &crate::ImageInfo,
     width: u32,
@@ -1762,6 +1777,9 @@ fn build_image_info_lightweight(
         });
 
     info = with_source_cicp(info, pi, native_cicp(pi, None));
+    if let Some(icc) = pi.icc_profile.as_deref() {
+        info = with_icc_profile_color(info, pi, icc);
+    }
 
     // Set gain map presence based on probe info
     if pi.has_gain_map {
@@ -1880,6 +1898,25 @@ fn with_item_hdr(mut info: ImageInfo, item: Option<&crate::heif::Item>) -> Image
     info
 }
 
+fn with_icc_profile_color(mut info: ImageInfo, pi: &crate::ImageInfo, icc: &[u8]) -> ImageInfo {
+    info = info
+        .with_icc_profile(icc.to_vec())
+        .with_color_authority(zencodec::decode::ColorAuthority::Icc);
+    // Keep the resolved convenience fields for callers of ImageInfo.
+    // The pixel owner's ColorOrigin records the original declaration.
+    if pi.color_primaries == 2
+        && let Some(id) = zenpixels::icc::IccIdentification::from_icc(icc)
+        && let Some(mut cicp) = id.to_cicp()
+    {
+        if let Some(source) = info.source_color.cicp {
+            cicp.matrix_coefficients = source.matrix_coefficients;
+            cicp.full_range = source.full_range;
+        }
+        info = info.with_cicp(cicp);
+    }
+    info
+}
+
 fn with_container_color(
     mut info: ImageInfo,
     pi: &crate::ImageInfo,
@@ -1890,21 +1927,7 @@ fn with_container_color(
     if let Some(item) = primary_item
         && let Some(icc) = container.rendition_icc(item)
     {
-        info = info
-            .with_icc_profile(icc.to_vec())
-            .with_color_authority(zencodec::decode::ColorAuthority::Icc);
-        // Keep the resolved convenience fields for callers of ImageInfo.
-        // The pixel owner's ColorOrigin records the original declaration.
-        if pi.color_primaries == 2
-            && let Some(id) = zenpixels::icc::IccIdentification::from_icc(icc)
-            && let Some(mut cicp) = id.to_cicp()
-        {
-            if let Some(source) = info.source_color.cicp {
-                cicp.matrix_coefficients = source.matrix_coefficients;
-                cicp.full_range = source.full_range;
-            }
-            info = info.with_cicp(cicp);
-        }
+        info = with_icc_profile_color(info, pi, icc);
     }
     info
 }
@@ -2959,5 +2982,72 @@ mod tests {
         assert_eq!(light.height, full.height);
         assert_eq!(light.format, full.format);
         assert_eq!(light.frame_count(), full.frame_count());
+    }
+
+    #[test]
+    fn probe_preserves_icc_profile() {
+        use zencodec::decode::{ColorAuthority, DecodeJob as _, DecodePolicy, DecoderConfig as _};
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/apple-hdr/hdr-sample.heic"
+        );
+        let data = std::fs::read(path).expect("bundled apple-hdr fixture");
+
+        let config = HeicDecoderConfig::new();
+        let light = config.clone().job().probe(&data).expect("probe");
+        let full = config.clone().job().probe_full(&data).expect("probe_full");
+
+        let light_icc = light
+            .source_color
+            .icc_profile
+            .as_deref()
+            .expect("probe() must preserve ICC profile");
+        let full_icc = full
+            .source_color
+            .icc_profile
+            .as_deref()
+            .expect("probe_full() must preserve ICC profile");
+        assert_eq!(light_icc, full_icc);
+        assert_eq!(light.source_color.color_authority, ColorAuthority::Icc);
+        assert_eq!(light.source_color.cicp, full.source_color.cicp);
+        // Lightweight probe still skips EXIF/XMP extraction.
+        assert!(light.embedded_metadata.exif.is_none());
+        assert!(light.embedded_metadata.xmp.is_none());
+
+        // DecodePolicy disabling ICC still strips it from probe().
+        let stripped = config
+            .job()
+            .try_with_policy(DecodePolicy::none().with_allow_icc(false))
+            .expect("policy supported")
+            .probe(&data)
+            .expect("probe with policy");
+        assert!(stripped.source_color.icc_profile.is_none());
+    }
+
+    #[test]
+    fn estimate_decode_resources_includes_scratch_and_runtime_baseline() {
+        use zencodec::decode::DecoderConfig as _;
+        use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
+
+        let cfg = HeicDecoderConfig::new();
+        let compute = ComputeEnvironment::conservative().with_cores(4);
+        let img = ImageCharacteristics::new(512, 512, PixelFormat::RGBA8_SRGB);
+        let est = cfg.estimate_decode_resources(&img, &compute);
+
+        let pixels = 512u64 * 512;
+        let expected_est =
+            crate::DecoderConfig::estimate_memory(512, 512, crate::PixelLayout::Rgba8);
+        let expected_max = expected_est + pixels * 16 + 6 * 1024 * 1024;
+        assert_eq!(est.peak_memory_bytes_est(), Some(expected_est));
+        assert_eq!(est.peak_memory_bytes_max(), Some(expected_max));
+
+        // Wide pixel formats still include the wide output frame buffer + 16 B/px + 6 MiB.
+        let wide = ImageCharacteristics::new(512, 512, PixelFormat::RGBAF32_LINEAR);
+        let wide_est = cfg.estimate_decode_resources(&wide, &compute);
+        let wide_frame = pixels * 16;
+        assert!(
+            wide_est.peak_memory_bytes_max().unwrap() >= wide_frame + pixels * 16 + 6 * 1024 * 1024
+        );
     }
 }
