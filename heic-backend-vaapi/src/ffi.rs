@@ -46,6 +46,9 @@ pub(crate) const VA_RT_FORMAT_YUV420: c_uint = 0x0000_0001;
 /// `VA_RT_FORMAT_YUV420_10` — 4:2:0 10-bit chroma (P010 output).
 pub(crate) const VA_RT_FORMAT_YUV420_10: c_uint = 0x0000_0100;
 
+/// `VASurfaceReady` — surface rendering has finished (`vaQuerySurfaceStatus`).
+pub(crate) const VA_SURFACE_READY: c_int = 4;
+
 /// `VAProgressive` — interlace flag for `vaCreateContext`. HEIC tiles
 /// are always progressive single-frame.
 pub(crate) const VA_PROGRESSIVE: c_int = 1;
@@ -245,6 +248,8 @@ pub(crate) struct LibvaSymbols {
     pub va_render_picture:
         unsafe extern "C" fn(VaDisplay, VaContextId, *mut VaBufferId, c_int) -> VaStatus,
     pub va_end_picture: unsafe extern "C" fn(VaDisplay, VaContextId) -> VaStatus,
+    pub va_query_surface_status:
+        unsafe extern "C" fn(VaDisplay, VaSurfaceId, *mut c_int) -> VaStatus,
     pub va_sync_surface: unsafe extern "C" fn(VaDisplay, VaSurfaceId) -> VaStatus,
     pub va_derive_image: unsafe extern "C" fn(VaDisplay, VaSurfaceId, *mut VaImage) -> VaStatus,
     pub va_destroy_image: unsafe extern "C" fn(VaDisplay, VaImageId) -> VaStatus,
@@ -285,6 +290,7 @@ impl LibvaSymbols {
             va_begin_picture: sym!(b"vaBeginPicture\0"),
             va_render_picture: sym!(b"vaRenderPicture\0"),
             va_end_picture: sym!(b"vaEndPicture\0"),
+            va_query_surface_status: sym!(b"vaQuerySurfaceStatus\0"),
             va_sync_surface: sym!(b"vaSyncSurface\0"),
             va_derive_image: sym!(b"vaDeriveImage\0"),
             va_destroy_image: sym!(b"vaDestroyImage\0"),

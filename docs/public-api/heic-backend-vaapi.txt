@@ -6,25 +6,25 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-backend-vaapi.txt 94 lines (supported surface) | heic-backend-vaapi.features.txt 0 added (features: none) | heic-backend-vaapi.internal.txt 3 lines (3 hidden + 0 excluded-feature)
+# files: heic-backend-vaapi.txt 117 lines (supported surface) | heic-backend-vaapi.features.txt 0 added (features: none) | heic-backend-vaapi.internal.txt 3 lines (3 hidden + 0 excluded-feature)
 
 ## summary
 #
-#   pub modules                                 4
-#   pub types (struct/enum/trait/alias)         3
-#   pub consts/statics                         37
+#   pub modules                                 5
+#   pub types (struct/enum/trait/alias)         5
+#   pub consts/statics                         42
 #   free functions                              1
-#   inherent methods                            2
-#   struct fields                              42
-#   trait roster entries (type × trait)        12
+#   inherent methods                           10
+#   struct fields                              45
+#   trait roster entries (type × trait)        25
 #   auto-trait-complete types                   2
-#   auto-trait exceptions                       1
+#   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                            6
-#   va_hevc                          83
+#   (root)                           19
+#   va_hevc                          89
 
-## items (89 lines)
+## items (108 lines)
 
 pub mod heic_backend_vaapi
 pub mod va_hevc
@@ -50,6 +50,12 @@ pub const va_hevc::pic_fields::TRANSFORM_SKIP_ENABLED_FLAG: u32
 pub const va_hevc::pic_fields::TRANSQUANT_BYPASS_ENABLED_FLAG: u32
 pub const va_hevc::pic_fields::WEIGHTED_BIPRED_FLAG: u32
 pub const va_hevc::pic_fields::WEIGHTED_PRED_FLAG: u32
+pub mod va_hevc::pic_hevc_flags
+pub const va_hevc::pic_hevc_flags::INVALID: u32
+pub const va_hevc::pic_hevc_flags::LONG_TERM_REFERENCE: u32
+pub const va_hevc::pic_hevc_flags::RPS_LT_CURR: u32
+pub const va_hevc::pic_hevc_flags::RPS_ST_CURR_AFTER: u32
+pub const va_hevc::pic_hevc_flags::RPS_ST_CURR_BEFORE: u32
 pub mod va_hevc::slice_parsing_fields
 pub const va_hevc::slice_parsing_fields::CABAC_INIT_PRESENT_FLAG: u32
 pub const va_hevc::slice_parsing_fields::DEBLOCKING_FILTER_OVERRIDE_ENABLED_FLAG: u32
@@ -115,14 +121,31 @@ pub struct VaApiBackend
 pub const VaApiBackend::MAX_TILE_BATCH: usize
 pub fn VaApiBackend::decode_tiles(&mut self, &heic_core::HvccParams<'_>, &[&[u8]], &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<heic_core::frame::DecodedFrame>, heic_core::BackendError>
 pub fn VaApiBackend::new() -> Self
+pub struct VaApiVideoDecoder
+pub fn VaApiVideoDecoder::decode_annex_b(&mut self, &[u8], &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<VaApiVideoFrame>, heic_core::BackendError>
+pub fn VaApiVideoDecoder::flush(&mut self, &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<VaApiVideoFrame>, heic_core::BackendError>
+pub fn VaApiVideoDecoder::is_available() -> bool
+pub fn VaApiVideoDecoder::new() -> Self
+pub fn VaApiVideoDecoder::next_frame(&mut self) -> core::option::Option<VaApiVideoFrame>
+pub fn VaApiVideoDecoder::push_access_unit(&mut self, &[u8], core::option::Option<u8>, u64, &dyn enough::Stop) -> core::result::Result<(), heic_core::BackendError>
+pub fn VaApiVideoDecoder::push_nal(&mut self, &[u8], u64, &dyn enough::Stop) -> core::result::Result<(), heic_core::BackendError>
+pub fn VaApiVideoDecoder::reset(&mut self)
+pub struct VaApiVideoFrame
+pub VaApiVideoFrame::frame: heic_core::frame::DecodedFrame
+pub VaApiVideoFrame::poc: i32
+pub VaApiVideoFrame::tag: u64
 
-## trait impls (3 types)
+## trait impls (5 types)
 
-VaApiBackend: Default, heic_core::HevcBackend
-va_hevc::VaPictureHevc: Clone, Copy, Debug, Default, Eq, PartialEq
-va_hevc::VaPictureParameterBufferHevc: Clone, Copy, Debug, Default
+VaApiBackend: Default, Forget, Move, heic_core::HevcBackend
+VaApiVideoDecoder: Default, Forget, Move
+VaApiVideoFrame: Clone, Debug, Forget, Move
+va_hevc::VaPictureHevc: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+va_hevc::VaPictureParameterBufferHevc: Clone, Copy, Debug, Default, Forget, Move
 
 ## auto traits
 
 2 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-VaApiBackend: !Sync
+VaApiBackend: !Freeze !RefUnwindSafe !Sync !Unpin !UnwindSafe
+VaApiVideoDecoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+VaApiVideoFrame: !Freeze !Send !Sync !Unpin !UnwindSafe
