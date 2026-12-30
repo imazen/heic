@@ -195,4 +195,10 @@ mod decode;
 #[cfg(target_os = "linux")]
 mod slice;
 
+#[cfg(target_os = "linux")]
+mod video_parse;
+
 pub mod va_hevc;
+mod video;
+
+pub use video::{VaApiVideoDecoder, VaApiVideoFrame};

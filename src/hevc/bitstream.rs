@@ -148,22 +148,46 @@ impl NalType {
         )
     }
 
-    /// Check if this is an IDR or BLA picture
+    /// Check if this is an IDR picture (IDR_W_RADL or IDR_N_LP).
+    ///
+    /// Per H.265 7.3.6.1, only IDR pictures omit `slice_pic_order_cnt_lsb`
+    /// and reference picture sets in the slice segment header; BLA and CRA
+    /// pictures include them.
     pub fn is_idr(self) -> bool {
+        matches!(self, Self::IdrWRadl | Self::IdrNLp)
+    }
+
+    /// Check if this is a BLA (Broken Link Access) picture.
+    pub fn is_bla(self) -> bool {
+        matches!(self, Self::BlaNLp | Self::BlaWLp | Self::BlaWRadl)
+    }
+
+    /// Check if this is a CRA (Clean Random Access) picture.
+    pub fn is_cra(self) -> bool {
+        matches!(self, Self::CraNut)
+    }
+
+    /// Check if this is a sub-layer non-reference (SLNR) picture (H.265 8.3.1).
+    pub fn is_slnr(self) -> bool {
         matches!(
             self,
-            Self::IdrWRadl | Self::IdrNLp | Self::BlaNLp | Self::BlaWLp | Self::BlaWRadl
+            Self::TrailN
+                | Self::TsaN
+                | Self::StsaN
+                | Self::RadlN
+                | Self::RaslN
+                | Self::RsvVclN10
+                | Self::RsvVclN12
+                | Self::RsvVclN14
         )
     }
 
     /// Check if this is a RASL picture
-    #[allow(dead_code)]
     pub fn is_rasl(self) -> bool {
         matches!(self, Self::RaslN | Self::RaslR)
     }
 
     /// Check if this is a RADL picture
-    #[allow(dead_code)]
     pub fn is_radl(self) -> bool {
         matches!(self, Self::RadlN | Self::RadlR)
     }

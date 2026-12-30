@@ -41,6 +41,8 @@ pub use deblock::enable_deblock_trace;
 
 use crate::error::HevcError;
 use crate::heif::HevcDecoderConfig;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use whereat::{At, at};
 
@@ -392,43 +394,93 @@ pub struct ImageInfo {
     pub height: u32,
 }
 
-/// Stateful HEVC video decoder with decoded picture buffer (DPB).
+/// A decoded video frame emitted in display (POC) order by [`VideoDecoder`].
 ///
-/// For multi-frame decoding (P/B slices), create a `VideoDecoder` and
-/// feed NAL units sequentially. For single I-frame HEIC still images,
-/// use the simpler `decode()` or `decode_with_config()` functions.
+/// The underlying pixel planes are reference-counted via [`Arc`] so frames can
+/// remain in the Decoded Picture Buffer as references without cloning planes.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    /// Decoded YCbCr frame (shared with the DPB until evicted).
+    pub frame: Arc<DecodedFrame>,
+    /// Picture Order Count within the current Coded Video Sequence.
+    pub poc: i32,
+    /// Caller-supplied opaque tag (e.g., packet PTS or index), preserved
+    /// across B-frame reordering.
+    pub tag: u64,
+}
+
+/// Stateful HEVC video decoder with Decoded Picture Buffer (DPB).
+///
+/// Supports multi-frame I/P/B streams, B-frame reordering via HEVC DPB bumping,
+/// multiple active VPS/SPS/PPS parameter sets, short-term and long-term
+/// references, open-GOP CRA and closed-GOP multi-IDR sequences, and cooperative
+/// cancellation via [`enough::Stop`].
+///
+/// # Streaming usage
+///
+/// 1. Feed parameter sets (either in-band via [`Self::push_nal`] /
+///    [`Self::push_access_unit`], or from an `hvcC` record via
+///    [`Self::push_hvcc_config`]).
+/// 2. Feed each access unit or NAL unit with a caller-defined `tag` (e.g. PTS)
+///    and a [`enough::Stop`] token.
+/// 3. Drain display-order frames via [`Self::next_frame`].
+/// 4. At end-of-stream, call [`Self::flush`] to emit all remaining buffered
+///    pictures in display order.
+///
+/// For single I-frame HEIC still images, use the simpler [`decode`] or
+/// [`decode_with_config`] functions.
 pub struct VideoDecoder {
-    /// Current SPS
-    sps: Option<params::Sps>,
-    /// Current PPS
-    pps: Option<params::Pps>,
+    /// Active VPS parameter sets keyed by `vps_id`
+    vps: BTreeMap<u8, params::Vps>,
+    /// Active SPS parameter sets keyed by `sps_id`
+    sps: BTreeMap<u8, params::Sps>,
+    /// Active PPS parameter sets keyed by `pps_id`
+    pps: BTreeMap<u8, params::Pps>,
     /// Decoded picture buffer
     dpb: Dpb,
-    /// Previous POC LSB (for POC derivation)
+    /// Display-order frames ready for consumption by `next_frame()` / `flush()`
+    ready_frames: VecDeque<VideoFrame>,
+    /// Current Coded Video Sequence ID (incremented on every CVS-starting IRAP)
+    cvs_id: u64,
+    /// Whether any picture has been decoded in the current stream/after reset
+    seen_first_pic: bool,
+    /// True after an EOS/EOB NAL unit so a subsequent CRA gets `NoRaslOutputFlag = 1`
+    after_eos: bool,
+    /// When a CRA/BLA had `NoRaslOutputFlag = 1`, skip associated RASL pictures
+    skip_rasl: bool,
+    /// Previous TID=0 reference POC LSB (H.265 8.3.1 `prevTid0Pic`)
     prev_poc_lsb: u32,
-    /// Previous POC MSB (for POC derivation)
+    /// Previous TID=0 reference POC MSB (H.265 8.3.1 `prevTid0Pic`)
     prev_poc_msb: i32,
-    /// POC of the last decoded frame (for display order sorting)
-    last_decoded_poc: i32,
     /// Current picture being decoded (for multi-slice pictures)
     current_pic: Option<CurrentPicture>,
-    /// Enable MV tracing for the next inter frame
-    pub mv_trace_next_inter: bool,
-    /// Enable MV tracing for a specific POC (-1 = disabled)
-    pub mv_trace_poc: i32,
-    /// Disable deblocking and SAO for all frames (for debugging)
-    pub disable_loop_filters: bool,
+    /// Enable MV tracing for the next inter frame (debug/test only)
+    mv_trace_next_inter: bool,
+    /// Enable MV tracing for a specific POC (-1 = disabled, debug/test only)
+    mv_trace_poc: i32,
+    /// Disable deblocking and SAO for all frames (debug/test only)
+    disable_loop_filters: bool,
 }
 
 /// State for a picture being decoded across multiple slices
 struct CurrentPicture {
     frame: DecodedFrame,
+    cvs_id: u64,
     poc: i32,
+    tag: u64,
+    pic_output_flag: bool,
     slice_type: slice::SliceType,
+    /// Captured SPS parameters for finishing/bumping this picture even if SPS ID is later reused
+    min_pu_size: u32,
+    pic_width: u32,
+    max_num_reorder_pics: usize,
+    max_latency_pictures: Option<u32>,
     /// Picture-level maps persisted across slices (ct_depth, intra modes, pred modes, etc.)
     maps: Option<ctu::PictureMaps>,
     /// Reference picture list POCs for this picture's slice (needed for collocated MV derivation)
     ref_poc: [[i32; inter::MAX_NUM_REF_PICS]; 2],
+    /// Reference picture long-term flags for this picture's slice
+    ref_is_long_term: [[bool; inter::MAX_NUM_REF_PICS]; 2],
     /// Deferred loop filter parameters (applied when picture is complete)
     loop_filter: Option<LoopFilterParams>,
 }
@@ -449,15 +501,20 @@ struct LoopFilterParams {
 }
 
 impl VideoDecoder {
-    /// Create a new video decoder
+    /// Create a new video decoder with the given DPB capacity (clamped to `1..=16`).
     pub fn new(max_dpb_size: usize) -> Self {
         Self {
-            sps: None,
-            pps: None,
+            vps: BTreeMap::new(),
+            sps: BTreeMap::new(),
+            pps: BTreeMap::new(),
             dpb: Dpb::new(max_dpb_size),
+            ready_frames: VecDeque::new(),
+            cvs_id: 0,
+            seen_first_pic: false,
+            after_eos: false,
+            skip_rasl: false,
             prev_poc_lsb: 0,
             prev_poc_msb: 0,
-            last_decoded_poc: 0,
             current_pic: None,
             mv_trace_next_inter: false,
             mv_trace_poc: -1,
@@ -465,34 +522,198 @@ impl VideoDecoder {
         }
     }
 
-    /// Decode a single NAL unit. Returns a decoded frame if one is produced.
+    /// Enable or disable loop filters (deblocking + SAO) for diagnostic tests.
+    #[doc(hidden)]
+    pub fn set_disable_loop_filters(&mut self, disable: bool) {
+        self.disable_loop_filters = disable;
+    }
+
+    /// Enable MV tracing for the next inter frame (diagnostic tests only).
+    #[doc(hidden)]
+    pub fn set_mv_trace_next_inter(&mut self, enable: bool) {
+        self.mv_trace_next_inter = enable;
+    }
+
+    /// Enable MV tracing for a specific POC (`-1` disables; diagnostic tests only).
+    #[doc(hidden)]
+    pub fn set_mv_trace_poc(&mut self, poc: i32) {
+        self.mv_trace_poc = poc;
+    }
+
+    /// Feed parameter sets (VPS/SPS/PPS) from an HEIF/MP4 `hvcC` configuration record.
+    pub fn push_hvcc_config(
+        &mut self,
+        config: &HevcDecoderConfig,
+        stop: &dyn enough::Stop,
+    ) -> Result<()> {
+        stop.check()
+            .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+        for nal_bytes in &config.nal_units {
+            self.push_nal(nal_bytes, 0, stop)?;
+        }
+        Ok(())
+    }
+
+    /// Feed a single raw HEVC NAL unit (starting with the 2-byte NAL header,
+    /// without Annex B start code or length prefix).
     ///
-    /// Call this repeatedly with each NAL unit in decode order.
-    pub fn decode_nal(&mut self, nal: &bitstream::NalUnit<'_>) -> Result<Option<DecodedFrame>> {
+    /// `tag` is an opaque caller identifier (such as packet PTS) attached to
+    /// any new picture started by this NAL unit and returned verbatim on the
+    /// corresponding [`VideoFrame`] after B-frame reordering.
+    ///
+    /// Call [`Self::next_frame`] to retrieve display-order frames that became
+    /// ready, and [`Self::flush`] at end-of-stream.
+    pub fn push_nal(&mut self, nal_bytes: &[u8], tag: u64, stop: &dyn enough::Stop) -> Result<()> {
+        stop.check()
+            .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+        let nal = bitstream::parse_single_nal(nal_bytes)?;
+        self.decode_nal_internal(&nal, tag, stop)
+    }
+
+    /// Feed an HEVC access unit containing one or more NAL units.
+    ///
+    /// - When `length_size` is `None`, `au_bytes` is parsed as an Annex B
+    ///   start-code delimited bitstream (`00 00 01` / `00 00 00 01`).
+    /// - When `length_size` is `Some(n)` (`1..=4`), `au_bytes` is parsed as
+    ///   `hvcC` length-prefixed NAL units.
+    ///
+    /// `tag` is attached to any new picture started within this access unit and
+    /// preserved through B-frame reordering.
+    pub fn push_access_unit(
+        &mut self,
+        au_bytes: &[u8],
+        length_size: Option<u8>,
+        tag: u64,
+        stop: &dyn enough::Stop,
+    ) -> Result<()> {
+        stop.check()
+            .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+        let nals = match length_size {
+            None => bitstream::parse_nal_units(au_bytes)?,
+            Some(ls @ 1..=4) => bitstream::parse_length_prefixed_ext(au_bytes, ls as usize)?,
+            Some(_) => {
+                return Err(at!(HevcError::InvalidBitstream(
+                    "invalid hvcC length_size (expected 1..=4)",
+                )));
+            }
+        };
+        for nal in &nals {
+            stop.check()
+                .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+            self.decode_nal_internal(nal, tag, stop)?;
+        }
+        Ok(())
+    }
+
+    /// Pop the next decoded frame that is ready in display (POC) order.
+    pub fn next_frame(&mut self) -> Option<VideoFrame> {
+        self.ready_frames.pop_front()
+    }
+
+    /// Finish any in-progress picture and drain all remaining buffered frames in
+    /// display order, clearing the DPB and POC state for a subsequent stream.
+    ///
+    /// Parsed VPS/SPS/PPS parameter sets are retained so a caller can continue
+    /// feeding packets from the same container after a flush.
+    pub fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        self.finish_current_picture()?;
+        let bumped = self.dpb.bump_all();
+        self.ready_frames.extend(bumped);
+        self.dpb.clear();
+        self.prev_poc_lsb = 0;
+        self.prev_poc_msb = 0;
+        self.seen_first_pic = false;
+        self.after_eos = false;
+        self.skip_rasl = false;
+        self.cvs_id = self.cvs_id.saturating_add(1);
+        Ok(self.ready_frames.drain(..).collect())
+    }
+
+    /// Discard any in-progress picture, buffered DPB frames, and queued output
+    /// frames, resetting POC/CVS state (for example on a seek).
+    ///
+    /// Parsed VPS/SPS/PPS parameter sets are retained.
+    pub fn reset(&mut self) {
+        self.current_pic = None;
+        self.dpb.clear();
+        self.ready_frames.clear();
+        self.prev_poc_lsb = 0;
+        self.prev_poc_msb = 0;
+        self.seen_first_pic = false;
+        self.after_eos = false;
+        self.skip_rasl = false;
+        self.cvs_id = self.cvs_id.saturating_add(1);
+    }
+
+    /// Decode an entire Annex B bitstream, returning all decoded frames in **display order**.
+    ///
+    /// Supports multi-IDR and open-GOP CRA streams without losing frames across
+    /// POC resets.
+    pub fn decode_annex_b(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
+        self.decode_annex_b_stop(data, &enough::Unstoppable)
+    }
+
+    /// Same as [`Self::decode_annex_b`], checking `stop` for cooperative cancellation.
+    pub fn decode_annex_b_stop(
+        &mut self,
+        data: &[u8],
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<DecodedFrame>> {
+        self.push_access_unit(data, None, 0, stop)?;
+        let video_frames = self.flush()?;
+        Ok(video_frames
+            .into_iter()
+            .map(|vf| Arc::try_unwrap(vf.frame).unwrap_or_else(|arc| (*arc).clone()))
+            .collect())
+    }
+
+    /// Internal NAL dispatcher.
+    pub(crate) fn decode_nal_internal(
+        &mut self,
+        nal: &bitstream::NalUnit<'_>,
+        tag: u64,
+        stop: &dyn enough::Stop,
+    ) -> Result<()> {
         match nal.nal_type {
             bitstream::NalType::VpsNut => {
-                let _vps = params::parse_vps(&nal.payload)?;
-                Ok(None)
+                let vps = params::parse_vps(&nal.payload)?;
+                self.vps.insert(vps.vps_id, vps);
+                Ok(())
             }
             bitstream::NalType::SpsNut => {
-                self.sps = Some(params::parse_sps(&nal.payload)?);
-                Ok(None)
+                let sps = params::parse_sps(&nal.payload)?;
+                self.sps.insert(sps.sps_id, sps);
+                Ok(())
             }
             bitstream::NalType::PpsNut => {
-                self.pps = Some(params::parse_pps(&nal.payload)?);
-                Ok(None)
+                let pps = params::parse_pps(&nal.payload)?;
+                self.pps.insert(pps.pps_id, pps);
+                Ok(())
             }
-            nt if nt.is_slice() && nal.nuh_layer_id == 0 => self.decode_slice_nal(nal),
-            _ => Ok(None),
+            bitstream::NalType::EosNut | bitstream::NalType::EobNut => {
+                self.finish_current_picture()?;
+                let bumped = self.dpb.bump_all();
+                self.ready_frames.extend(bumped);
+                self.dpb.clear();
+                self.after_eos = true;
+                self.seen_first_pic = false;
+                self.skip_rasl = false;
+                self.prev_poc_lsb = 0;
+                self.prev_poc_msb = 0;
+                self.cvs_id = self.cvs_id.saturating_add(1);
+                Ok(())
+            }
+            nt if nt.is_slice() && nal.nuh_layer_id == 0 => self.decode_slice_nal(nal, tag, stop),
+            _ => Ok(()),
         }
     }
 
-    /// Finish the current picture: apply loop filters, insert into DPB, return frame + POC
-    fn finish_current_picture(&mut self) -> Result<Option<(i32, DecodedFrame)>> {
+    /// Finish the current picture: apply loop filters, insert into DPB, and run
+    /// H.265 C.5.2.3 DPB bumping so ready display-order frames move to `ready_frames`.
+    fn finish_current_picture(&mut self) -> Result<()> {
         let Some(mut pic) = self.current_pic.take() else {
-            return Ok(None);
+            return Ok(());
         };
-        let poc = pic.poc;
 
         // Apply deferred loop filters now that all slices are decoded
         if !self.disable_loop_filters
@@ -500,18 +721,12 @@ impl VideoDecoder {
         {
             if !lf.deblocking_disabled {
                 let inter_ctx = if !lf.is_intra_slice {
-                    let sps = self.sps.as_ref().ok_or_else(|| {
-                        at!(HevcError::MissingParameterSet(
-                            "SPS missing at picture finish",
-                        ))
-                    })?;
-                    let min_pu = ((1u32 << sps.log2_min_cb_size()) / 2).max(1);
-                    let pu_stride = sps.pic_width_in_luma_samples.div_ceil(min_pu);
+                    let pu_stride = pic.pic_width.div_ceil(pic.min_pu_size);
                     Some(deblock::InterDeblockCtx {
                         pred_mode: &maps.pred_mode_map,
                         mv_info: &maps.mv_info,
                         pu_stride,
-                        min_pu_size: min_pu,
+                        min_pu_size: pic.min_pu_size,
                         cbf_map: &maps.cbf_map,
                         cbf_map_stride: maps.cbf_map_stride,
                         ref_poc: lf.ref_poc,
@@ -534,109 +749,217 @@ impl VideoDecoder {
             }
         }
 
-        if let Some(sps) = &self.sps {
-            let min_pu = ((1u32 << sps.log2_min_cb_size()) / 2).max(1);
-            let mut entry = DpbEntry::new(clone_frame_for_ref(&pic.frame), poc, min_pu)?;
-            // Extract pred_mode_map and mv_info from picture maps if present
-            if let Some(maps) = pic.maps {
-                entry.mv_info = maps.mv_info;
-                entry.pred_mode_map = maps.pred_mode_map;
-            }
-            entry.ref_poc = pic.ref_poc;
-            entry.is_output = true;
-
-            // Evict non-reference, already-output frames before inserting
-            // This ensures DPB doesn't fill up with frames that are no longer needed
-            self.dpb.evict_unneeded();
-            self.dpb.insert(entry);
+        // Increment PicLatencyCount for all pictures already in DPB awaiting output (H.265 C.5.2.3)
+        if pic.pic_output_flag {
+            self.dpb.increment_latency_counts();
         }
-        Ok(Some((poc, pic.frame)))
+
+        let (mv_info, pred_mode_map) = match pic.maps {
+            Some(maps) => (Some(maps.mv_info), Some(maps.pred_mode_map)),
+            None => (None, None),
+        };
+        let entry = DpbEntry::new(
+            Arc::new(pic.frame),
+            pic.cvs_id,
+            pic.poc,
+            pic.tag,
+            pic.pic_output_flag,
+            pic.min_pu_size,
+            mv_info,
+            pred_mode_map,
+            pic.ref_poc,
+            pic.ref_is_long_term,
+        )?;
+
+        let mut bumped = Vec::new();
+        self.dpb.insert(entry, &mut bumped);
+        self.ready_frames.extend(bumped);
+
+        // H.265 C.5.2.3 DPB bumping after inserting the finished picture:
+        // bump only on reorder-count or max-latency limits here. The DPB
+        // fullness check (`count >= max_dec_pic_buffering`) runs in
+        // `decode_slice_nal` *after* the next picture's RPS marks unused
+        // references and evicts them (H.265 C.5.2.2).
+        let max_reorder = pic.max_num_reorder_pics;
+        let max_latency = pic.max_latency_pictures;
+
+        loop {
+            let need_bump = self.dpb.needed_for_output_count() > max_reorder
+                || max_latency.is_some_and(|ml| self.dpb.any_latency_reached(ml));
+            if !need_bump {
+                break;
+            }
+            match self.dpb.bump_one() {
+                Some(vf) => self.ready_frames.push_back(vf),
+                None => break,
+            }
+        }
+
+        Ok(())
     }
 
-    /// Decode a slice NAL unit. Returns a frame only when a NEW picture starts
-    /// (the previously accumulated picture is returned).
-    fn decode_slice_nal(&mut self, nal: &bitstream::NalUnit<'_>) -> Result<Option<DecodedFrame>> {
-        // Clone SPS/PPS to avoid borrow conflicts with &mut self
-        let sps = self
-            .sps
-            .clone()
-            .ok_or_else(|| at!(HevcError::MissingParameterSet("SPS")))?;
+    /// Decode a slice NAL unit.
+    fn decode_slice_nal(
+        &mut self,
+        nal: &bitstream::NalUnit<'_>,
+        tag: u64,
+        stop: &dyn enough::Stop,
+    ) -> Result<()> {
+        stop.check()
+            .map_err(|reason| at!(HevcError::Cancelled(reason)))?;
+
+        // Select active PPS and SPS from ID-keyed maps
+        let pps_id = slice::SliceHeader::peek_pps_id(nal)?;
         let pps = self
             .pps
-            .clone()
+            .get(&pps_id)
+            .cloned()
             .ok_or_else(|| at!(HevcError::MissingParameterSet("PPS")))?;
+        let sps = self
+            .sps
+            .get(&pps.sps_id)
+            .cloned()
+            .ok_or_else(|| at!(HevcError::MissingParameterSet("SPS")))?;
 
         let parse_result = slice::SliceHeader::parse(nal, &sps, &pps)?;
         let slice_header = parse_result.header;
         let data_offset = parse_result.data_offset;
 
-        // When a new picture starts, finish the previous one
-        let mut output_frame = None;
         let is_irap = nal.nal_type.is_irap();
+        let is_idr = nal.nal_type.is_idr();
+        let is_bla = nal.nal_type.is_bla();
+        let is_cra = nal.nal_type.is_cra();
 
         let curr_poc;
         if slice_header.first_slice_segment_in_pic_flag {
-            // Finish previous picture
-            if let Some((poc, frame)) = self.finish_current_picture()? {
-                output_frame = Some(frame);
-                self.last_decoded_poc = poc;
+            // Finish previous picture before handling CVS boundary / RPS for the new picture
+            self.finish_current_picture()?;
+
+            // H.265 8.1.3: skip RASL pictures associated with an IRAP that had NoRaslOutputFlag == 1
+            if nal.nal_type.is_rasl() && self.skip_rasl {
+                return Ok(());
+            }
+            if !nal.nal_type.is_rasl() && !nal.nal_type.is_radl() && !is_irap {
+                self.skip_rasl = false;
             }
 
-            // Derive POC for new picture
+            // H.265 7.4.2.4.4 / 8.3.1: NoRaslOutputFlag is 1 for IDR, BLA, or a
+            // CRA that is the first picture in the bitstream / first after EOS.
+            let no_rasl_output_flag =
+                is_idr || is_bla || (is_cra && (!self.seen_first_pic || self.after_eos));
+
+            if is_irap && no_rasl_output_flag {
+                // Start a new Coded Video Sequence: flush prior CVS frames in display order
+                if !slice_header.no_output_of_prior_pics_flag {
+                    let bumped = self.dpb.bump_all();
+                    self.ready_frames.extend(bumped);
+                }
+                self.dpb.clear();
+                self.cvs_id = self.cvs_id.saturating_add(1);
+                self.prev_poc_lsb = 0;
+                self.prev_poc_msb = 0;
+                self.skip_rasl = is_bla || is_cra;
+            }
+
+            self.seen_first_pic = true;
+            self.after_eos = false;
+
+            // Derive POC for new picture (H.265 8.3.1)
+            let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
             let (poc, lsb, msb) = refpic::derive_poc(
                 slice_header.slice_pic_order_cnt_lsb,
-                sps.log2_max_pic_order_cnt_lsb_minus4 + 4,
+                poc_bits,
                 self.prev_poc_lsb,
                 self.prev_poc_msb,
                 is_irap,
-                false,
+                no_rasl_output_flag,
             );
             curr_poc = poc;
-            self.prev_poc_lsb = lsb;
-            self.prev_poc_msb = msb;
 
-            // IRAP: flush DPB
-            if is_irap {
-                self.dpb.flush();
-            } else {
-                // Mark unused references based on the active RPS (H.265 8.3.2)
-                let active_rps = if let Some(ref inline) = slice_header.inline_short_term_rps {
-                    inline
-                } else {
-                    let idx = slice_header.short_term_ref_pic_set_idx as usize;
-                    if idx < sps.short_term_rps.len() {
-                        &sps.short_term_rps[idx]
-                    } else {
-                        &sps.short_term_rps[0] // fallback
+            // H.265 8.3.1: update prevTid0Pic only when TemporalId == 0 and
+            // picture is not RASL, RADL, or SLNR.
+            let temporal_id = nal.nuh_temporal_id_plus1.saturating_sub(1);
+            if temporal_id == 0
+                && !nal.nal_type.is_rasl()
+                && !nal.nal_type.is_radl()
+                && !nal.nal_type.is_slnr()
+            {
+                self.prev_poc_lsb = lsb;
+                self.prev_poc_msb = msb;
+            }
+
+            // Mark reference pictures in DPB per active RPS (H.265 8.3.2)
+            if !is_idr && !(is_irap && no_rasl_output_flag) {
+                let mut st_ref_pocs = Vec::new();
+                if let Some(active_rps) = resolve_active_rps(&sps, &slice_header) {
+                    for &delta in active_rps
+                        .delta_poc_s0
+                        .iter()
+                        .take(active_rps.num_negative_pics as usize)
+                    {
+                        st_ref_pocs.push(curr_poc + delta);
                     }
-                };
-                // Compute the set of POC values referenced by this picture
-                let mut ref_pocs = Vec::new();
-                for &delta in active_rps
-                    .delta_poc_s0
-                    .iter()
-                    .take(active_rps.num_negative_pics as usize)
-                {
-                    ref_pocs.push(curr_poc + delta);
+                    for &delta in active_rps
+                        .delta_poc_s1
+                        .iter()
+                        .take(active_rps.num_positive_pics as usize)
+                    {
+                        st_ref_pocs.push(curr_poc + delta);
+                    }
                 }
-                for &delta in active_rps
-                    .delta_poc_s1
-                    .iter()
-                    .take(active_rps.num_positive_pics as usize)
-                {
-                    ref_pocs.push(curr_poc + delta);
+
+                // Resolve long-term reference picture slots in the current CVS
+                let max_poc_lsb = 1u32 << poc_bits;
+                let mut lt_ref_slots = Vec::new();
+                for lt in &slice_header.long_term_ref_pics {
+                    let slot = if lt.delta_poc_msb_present {
+                        let target_poc = msb
+                            .wrapping_sub(
+                                (lt.delta_poc_msb_cycle_lt.wrapping_mul(max_poc_lsb)) as i32,
+                            )
+                            .wrapping_add(lt.poc_lsb_lt as i32);
+                        self.dpb.find_ref_by_poc(self.cvs_id, target_poc)
+                    } else {
+                        self.dpb
+                            .find_ref_by_poc_lsb(self.cvs_id, lt.poc_lsb_lt, max_poc_lsb)
+                    };
+                    if let Some(slot_idx) = slot {
+                        lt_ref_slots.push(slot_idx);
+                    }
                 }
-                self.dpb.mark_unused(&ref_pocs);
+
+                self.dpb
+                    .mark_references(self.cvs_id, &st_ref_pocs, &lt_ref_slots);
+                self.dpb.evict_unneeded();
+
+                // H.265 C.5.2.2: after RPS eviction, bump while DPB is full so
+                // there is room for the picture about to be decoded.
+                let max_buffering = sps.max_dec_pic_buffering().min(self.dpb.capacity());
+                while self.dpb.count() >= max_buffering && self.dpb.needed_for_output_count() > 0 {
+                    match self.dpb.bump_one() {
+                        Some(vf) => self.ready_frames.push_back(vf),
+                        None => break,
+                    }
+                }
             }
 
             // Create new frame
             let frame = create_frame(&sps)?;
+            let min_pu_size = ((1u32 << sps.log2_min_cb_size()) / 2).max(1);
             self.current_pic = Some(CurrentPicture {
                 frame,
+                cvs_id: self.cvs_id,
                 poc: curr_poc,
+                tag,
+                pic_output_flag: slice_header.pic_output_flag,
                 slice_type: slice_header.slice_type,
+                min_pu_size,
+                pic_width: sps.pic_width_in_luma_samples,
+                max_num_reorder_pics: sps.max_num_reorder_pics(),
+                max_latency_pictures: sps.max_latency_pictures(),
                 maps: None, // First slice will initialize maps; subsequent slices inherit them
                 ref_poc: [[0i32; inter::MAX_NUM_REF_PICS]; 2],
+                ref_is_long_term: [[false; inter::MAX_NUM_REF_PICS]; 2],
                 loop_filter: None,
             });
         } else {
@@ -644,24 +967,43 @@ impl VideoDecoder {
             curr_poc = self.current_pic.as_ref().map_or(0, |p| p.poc);
         }
 
-        // Build reference picture lists
+        // Build reference picture lists (H.265 8.3.4)
         let ref_pic_lists = if !slice_header.slice_type.is_intra() {
-            let active_rps = if let Some(ref inline) = slice_header.inline_short_term_rps {
-                inline
-            } else {
-                let idx = slice_header.short_term_ref_pic_set_idx as usize;
-                if idx < sps.short_term_rps.len() {
-                    &sps.short_term_rps[idx]
-                } else {
-                    return Err(at!(HevcError::InvalidBitstream("RPS index out of range")));
-                }
-            };
+            let active_rps = resolve_active_rps(&sps, &slice_header)
+                .ok_or_else(|| at!(HevcError::InvalidBitstream("RPS index out of range")))?;
 
-            let dpb_slots = self.dpb.active_slots_and_pocs();
+            let st_dpb_slots = self.dpb.active_short_term_slots_and_pocs(self.cvs_id);
+
+            // Build LtCurr list in slice-header order
+            let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
+            let max_poc_lsb = 1u32 << poc_bits;
+            let curr_msb = curr_poc - (slice_header.slice_pic_order_cnt_lsb as i32);
+            let mut lt_curr = Vec::new();
+            for lt in &slice_header.long_term_ref_pics {
+                if !lt.used_by_curr_pic_lt {
+                    continue;
+                }
+                let slot = if lt.delta_poc_msb_present {
+                    let target_poc = curr_msb
+                        .wrapping_sub((lt.delta_poc_msb_cycle_lt.wrapping_mul(max_poc_lsb)) as i32)
+                        .wrapping_add(lt.poc_lsb_lt as i32);
+                    self.dpb.find_ref_by_poc(self.cvs_id, target_poc)
+                } else {
+                    self.dpb
+                        .find_ref_by_poc_lsb(self.cvs_id, lt.poc_lsb_lt, max_poc_lsb)
+                };
+                if let Some(slot_idx) = slot
+                    && let Some(entry) = self.dpb.get(slot_idx)
+                {
+                    lt_curr.push((slot_idx, entry.poc));
+                }
+            }
+
             refpic::build_ref_pic_lists(
                 curr_poc,
                 active_rps,
-                &dpb_slots,
+                &st_dpb_slots,
+                &lt_curr,
                 [
                     slice_header.num_ref_idx_l0_active,
                     slice_header.num_ref_idx_l1_active,
@@ -674,17 +1016,17 @@ impl VideoDecoder {
             RefPicLists::default()
         };
 
-        // Store the ref_poc on the current picture for later DPB insertion
+        // Store the ref_poc and ref_is_long_term on the current picture for later DPB insertion
         // (needed for temporal MVP derivation when this picture is the collocated frame)
         if let Some(ref mut pic) = self.current_pic {
             pic.ref_poc = ref_pic_lists.poc;
+            pic.ref_is_long_term = ref_pic_lists.is_long_term;
         }
 
-        // Collect only the REFERENCED frames from DPB (avoid cloning unused slots)
-        let ref_frames: Vec<Option<DecodedFrame>> = if !slice_header.slice_type.is_intra() {
+        // Share referenced frames from DPB via Arc::clone (zero plane copies)
+        let ref_frames: Vec<Option<Arc<DecodedFrame>>> = if !slice_header.slice_type.is_intra() {
             let max_dpb_slot = self.dpb.capacity();
-            // Determine which DPB slots are actually referenced
-            let mut needed = [false; 16]; // MAX_DPB_SIZE
+            let mut needed = [false; dpb::MAX_DPB_SIZE];
             for list in 0..2 {
                 for &di in ref_pic_lists.dpb_index[list]
                     .iter()
@@ -698,11 +1040,7 @@ impl VideoDecoder {
             let mut frames = Vec::with_capacity(max_dpb_slot);
             for slot in 0..max_dpb_slot {
                 if slot < needed.len() && needed[slot] {
-                    if let Some(entry) = self.dpb.get(slot) {
-                        frames.push(Some(clone_frame_for_ref(&entry.frame)));
-                    } else {
-                        frames.push(None);
-                    }
+                    frames.push(self.dpb.get(slot).map(|entry| Arc::clone(&entry.frame)));
                 } else {
                     frames.push(None);
                 }
@@ -712,7 +1050,7 @@ impl VideoDecoder {
             Vec::new()
         };
 
-        // Build collocated frame for temporal MVP
+        // Share collocated frame motion maps for temporal MVP via Arc::clone
         let collocated_data = if slice_header.slice_temporal_mvp_enabled_flag
             && !slice_header.slice_type.is_intra()
         {
@@ -735,14 +1073,15 @@ impl VideoDecoder {
                 self.dpb.get(col_dpb_idx as usize).map(|entry| {
                     let min_pu = ((1u32 << sps.log2_min_cb_size()) / 2).max(1);
                     ctu::OwnedCollocatedFrame {
-                        mv_info: entry.mv_info.clone(),
-                        pred_mode: entry.pred_mode_map.clone(),
+                        mv_info: Arc::clone(&entry.mv_info),
+                        pred_mode: Arc::clone(&entry.pred_mode_map),
                         pu_stride: entry.mv_stride,
                         min_pu_size: min_pu,
                         poc: entry.poc,
                         // Use the collocated frame's own ref_poc, NOT the current slice's.
                         // This is critical for temporal MVP: colPocDiff = ColPic.POC - ColPic.RefPicList[listCol][refIdxCol]
                         ref_poc: entry.ref_poc,
+                        ref_is_long_term: entry.ref_is_long_term,
                     }
                 })
             } else {
@@ -784,57 +1123,14 @@ impl VideoDecoder {
             if !trace_this_poc {
                 self.mv_trace_next_inter = false;
             }
-            // Reset SE counter so we trace from the start of this inter frame
             ctu::SE_COUNTER.store(0, core::sync::atomic::Ordering::Relaxed);
-            // Reset bin trace counter for per-bin comparison
             #[cfg(feature = "std")]
             cabac::BIN_TRACE_COUNTER.store(0, core::sync::atomic::Ordering::Relaxed);
-            // Dump first bytes of slice data for verification
-            #[cfg(feature = "std")]
-            {
-                let first_bytes: Vec<u8> = slice_data.iter().take(8).copied().collect();
-                eprintln!(
-                    "SLICE_DATA: type={:?} data_offset={} first_bytes={:02x?} total_len={} entry_points={:?}",
-                    slice_header.slice_type,
-                    data_offset,
-                    first_bytes,
-                    slice_data.len(),
-                    slice_header.entry_point_offsets
-                );
-                eprintln!(
-                    "SLICE_QP: {} cabac_init_flag={} sao_luma={} sao_chroma={}",
-                    slice_header.slice_qp_y,
-                    slice_header.cabac_init_flag,
-                    slice_header.slice_sao_luma_flag,
-                    slice_header.slice_sao_chroma_flag
-                );
-                // Print context checksum matching dec265's CTU-CK format
-                let mut cksum: u64 = 0;
-                for c in ctx.ctx.iter() {
-                    let (s, m) = c.get_state();
-                    cksum += s as u64 * 3 + m as u64;
-                }
-                let (bp, _, _) = ctx.cabac.get_position();
-                eprintln!(
-                    "CTX-INIT: bp={} ck={} (dec265 CTU-CK should match)",
-                    bp, cksum
-                );
-                // Print specific context states for debugging
-                let (s154, m154) = ctx.ctx[154].get_state();
-                let (s155, m155) = ctx.ctx[155].get_state();
-                eprintln!("CTX[154] SAO_MERGE: s={} m={}", s154, m154);
-                eprintln!("CTX[155] SAO_TYPE: s={} m={}", s155, m155);
-            }
         }
 
-        // The multi-frame video decoder path does not currently surface a
-        // `Stop`; cancellation is plumbed through the still-image HEIC path
-        // (`decode_with_config_stop` → `decode_nal_units` → free `decode_slice`).
-        ctx.decode_slice(&mut pic.frame, &enough::Unstoppable)?;
+        ctx.decode_slice(&mut pic.frame, stop)?;
 
         // Store loop filter parameters (deferred until all slices are decoded)
-        // Each slice may have different deblocking offsets; the last slice's
-        // parameters win (this matches the behavior for single-slice pictures).
         pic.loop_filter = Some(LoopFilterParams {
             deblocking_disabled: slice_header.slice_deblocking_filter_disabled_flag,
             beta_offset: slice_header.slice_beta_offset_div2 as i32 * 2,
@@ -855,51 +1151,21 @@ impl VideoDecoder {
             pic.slice_type = slice_header.slice_type;
         }
 
-        Ok(output_frame)
-    }
-
-    /// Decode an entire Annex B bitstream, returning all decoded frames in **display order** (by POC).
-    ///
-    /// This is the simplest way to decode a raw H.265 bitstream with P/B slices.
-    pub fn decode_annex_b(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
-        let nal_units = bitstream::parse_nal_units(data)?;
-        let mut frames: Vec<(i32, DecodedFrame)> = Vec::new();
-        for nal in &nal_units {
-            if let Some(frame) = self.decode_nal(nal)? {
-                frames.push((self.last_decoded_poc, frame));
-            }
-        }
-        // Flush the last picture
-        if let Some((poc, frame)) = self.finish_current_picture()? {
-            frames.push((poc, frame));
-        }
-
-        // Sort by POC to produce display order, deduplicate
-        frames.sort_by_key(|(poc, _)| *poc);
-        frames.dedup_by_key(|(poc, _)| *poc);
-        Ok(frames.into_iter().map(|(_, f)| f).collect())
-    }
-
-    /// Flush: return any remaining pictures and clear the DPB
-    pub fn flush(&mut self) {
-        self.current_pic = None;
-        self.dpb.clear();
-        self.prev_poc_lsb = 0;
-        self.prev_poc_msb = 0;
+        Ok(())
     }
 }
 
-/// Clone a DecodedFrame's planes for use as a reference (no deblock/qp metadata needed).
-fn clone_frame_for_ref(f: &DecodedFrame) -> DecodedFrame {
-    // Clone everything, then drop the transient decode-time metadata that
-    // reference frames don't need (saves memory across the DPB).
-    let mut out = f.clone();
-    out.deblock_flags = Vec::new();
-    out.deblock_stride = 0;
-    out.qp_map = Vec::new();
-    out.alpha_plane = None;
-    out.alpha_bit_depth = None;
-    out
+/// Resolve the active short-term RPS for a slice (either inline or indexed into SPS).
+fn resolve_active_rps<'a>(
+    sps: &'a params::Sps,
+    slice_header: &'a slice::SliceHeader,
+) -> Option<&'a refpic::ShortTermRefPicSet> {
+    if let Some(ref inline) = slice_header.inline_short_term_rps {
+        Some(inline)
+    } else {
+        let idx = slice_header.short_term_ref_pic_set_idx as usize;
+        sps.short_term_rps.get(idx)
+    }
 }
 
 /// Create a frame from SPS parameters
@@ -1157,5 +1423,74 @@ mod tests {
         // An offset that lands before both EPs is unchanged.
         let count = positions.iter().filter(|&&p| p < 50u32).count() as u32;
         assert_eq!(50 - count, 50);
+    }
+
+    #[test]
+    fn video_decoder_retains_multiple_sps_and_pps_by_id() {
+        let stop = &enough::Unstoppable;
+        let container =
+            crate::heif::parse(include_bytes!("../../testdata/features/grid.heic"), stop).unwrap();
+        let primary = container.primary_item().unwrap();
+        let ids = container.get_item_references(primary.id, crate::heif::FourCC::DIMG);
+        let tile = container.get_item(ids[0]).unwrap();
+        let config = tile.hevc_config.as_ref().unwrap();
+        let tile_data = container.get_item_data(ids[0]).unwrap();
+
+        let mut dec = VideoDecoder::new(4);
+        dec.push_hvcc_config(config, stop).unwrap();
+        // Insert a second synthetic SPS/PPS under ID 1 to verify ID 0 is not overwritten.
+        let mut sps1 = dec.sps.get(&0).expect("SPS 0").clone();
+        sps1.sps_id = 1;
+        dec.sps.insert(1, sps1);
+        let mut pps1 = dec.pps.get(&0).expect("PPS 0").clone();
+        pps1.pps_id = 1;
+        pps1.sps_id = 1;
+        dec.pps.insert(1, pps1);
+        assert_eq!(dec.sps.len(), 2);
+        assert_eq!(dec.pps.len(), 2);
+
+        // Tile slices reference PPS 0 -> SPS 0 and must still decode cleanly.
+        let ls = config.length_size_minus_one + 1;
+        dec.push_access_unit(&tile_data, Some(ls), 42, stop)
+            .unwrap();
+        let frames = dec.flush().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].tag, 42);
+        assert_eq!(frames[0].poc, 0);
+    }
+
+    #[test]
+    fn ref_pic_lists_include_long_term_entries_and_flags() {
+        let mut rps = refpic::ShortTermRefPicSet {
+            num_negative_pics: 1,
+            ..Default::default()
+        };
+        rps.delta_poc_s0[0] = -1;
+        rps.used_by_curr_pic_s0[0] = true;
+
+        let st_slots = [(0usize, 9i32)];
+        let lt_curr = [(2usize, 0i32)];
+        let lists = refpic::build_ref_pic_lists(
+            10,
+            &rps,
+            &st_slots,
+            &lt_curr,
+            [2, 2],
+            None,
+            [false, false],
+            true,
+        );
+        // L0: StCurrBefore (slot 0, POC 9, short-term), then LtCurr (slot 2, POC 0, long-term)
+        assert_eq!(lists.dpb_index[0][0], 0);
+        assert_eq!(lists.poc[0][0], 9);
+        assert!(!lists.is_long_term[0][0]);
+        assert_eq!(lists.dpb_index[0][1], 2);
+        assert_eq!(lists.poc[0][1], 0);
+        assert!(lists.is_long_term[0][1]);
+        // L1: StCurrAfter (none), StCurrBefore (slot 0), then LtCurr (slot 2)
+        assert_eq!(lists.dpb_index[1][0], 0);
+        assert!(!lists.is_long_term[1][0]);
+        assert_eq!(lists.dpb_index[1][1], 2);
+        assert!(lists.is_long_term[1][1]);
     }
 }

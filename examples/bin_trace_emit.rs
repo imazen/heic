@@ -10,7 +10,7 @@ fn main() {
 
     let data = std::fs::read(&path).unwrap();
     let mut decoder = heic::VideoDecoder::new(16);
-    decoder.mv_trace_next_inter = true;
+    decoder.set_mv_trace_next_inter(true);
     heic::cabac_bin_trace(max_bins);
     let _ = decoder.decode_annex_b(&data);
 }

@@ -24,7 +24,7 @@ fn check_merge_a_nofilter() {
 
     let data = std::fs::read(&bit).unwrap();
     let mut decoder = heic::VideoDecoder::new(16);
-    decoder.disable_loop_filters = true;
+    decoder.set_disable_loop_filters(true);
     let frames = decoder.decode_annex_b(&data).unwrap();
 
     let ref_data = std::fs::read(ref_path).unwrap();
@@ -417,7 +417,7 @@ fn compare_filter_impact() {
 
     // Decode without filters
     let mut dec2 = heic::VideoDecoder::new(16);
-    dec2.disable_loop_filters = true;
+    dec2.set_disable_loop_filters(true);
     let unfiltered = dec2.decode_annex_b(&data).unwrap();
 
     let ref_nofilter = std::fs::read(ref_nofilter_path).unwrap();
@@ -587,7 +587,7 @@ fn trace_merge_a_mvs() {
 
     let data = std::fs::read(&bit).unwrap();
     let mut decoder = heic::VideoDecoder::new(16);
-    decoder.mv_trace_next_inter = true;
+    decoder.set_mv_trace_next_inter(true);
     let _ = decoder.decode_annex_b(&data).unwrap();
 }
 
@@ -608,8 +608,8 @@ fn trace_poc2_mvs() {
 
     let data = std::fs::read(&bit).unwrap();
     let mut decoder = heic::VideoDecoder::new(16);
-    decoder.disable_loop_filters = true;
-    decoder.mv_trace_poc = 1;
+    decoder.set_disable_loop_filters(true);
+    decoder.set_mv_trace_poc(1);
     let _ = decoder.decode_annex_b(&data).unwrap();
 }
 
@@ -635,7 +635,7 @@ fn debug_poc2_nofilter() {
 
     let data = std::fs::read(&bit).unwrap();
     let mut decoder = heic::VideoDecoder::new(16);
-    decoder.disable_loop_filters = true;
+    decoder.set_disable_loop_filters(true);
     let frames = decoder.decode_annex_b(&data).unwrap();
 
     let ref_data = std::fs::read(ref_path).unwrap();

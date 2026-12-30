@@ -128,6 +128,8 @@ pub struct RefPicLists {
     pub dpb_index: [[i8; MAX_NUM_REF_PICS]; 2],
     /// POC values for each list entry \[L0/L1\]\[entry\]
     pub poc: [[i32; MAX_NUM_REF_PICS]; 2],
+    /// Whether each reference picture entry is a long-term reference \[L0/L1\]\[entry\]
+    pub is_long_term: [[bool; MAX_NUM_REF_PICS]; 2],
 }
 
 // ── Merge candidate list derivation (H.265 8.5.3.2.2) ──────────────────
@@ -146,6 +148,8 @@ pub struct CollocatedFrame<'a> {
     pub poc: i32,
     /// Reference picture list POCs of the collocated frame
     pub ref_poc: [[i32; MAX_NUM_REF_PICS]; 2],
+    /// Whether each reference of the collocated frame is long-term
+    pub ref_is_long_term: [[bool; MAX_NUM_REF_PICS]; 2],
 }
 
 /// Context needed to derive motion vector candidates from the current picture.
@@ -173,8 +177,14 @@ pub struct MvContext<'a> {
     pub log2_parallel_merge_level: u8,
     /// Collocated frame for temporal MVP (None if unavailable)
     pub collocated: Option<&'a CollocatedFrame<'a>>,
-    /// CTB size for temporal MVP position validation
+    /// CTB size for temporal MVP position validation and slice/tile boundary checks
     pub ctb_size: u32,
+    /// First CTB address of the current independent slice (raster scan when untiled)
+    pub slice_start_ctb: u32,
+    /// Picture width in CTBs
+    pub pic_width_in_ctbs: u32,
+    /// Optional tile boundary info `(tile_col_bd, tile_row_bd, curr_tile_id)` when tiles are enabled
+    pub tile_bounds: Option<(&'a [u32], &'a [u32], u32)>,
     /// NoBackwardPredFlag: true when all reference pictures have POC <= currPOC
     /// (H.265 8.5.3.2.9 — selects collocated MV for bi-predicted blocks)
     pub no_backward_pred_flag: bool,
@@ -198,13 +208,36 @@ impl MvContext<'_> {
         }
     }
 
-    /// Check if the position is inter-predicted (not intra/unavailable)
+    /// Check if the position is available (in bounds, same slice, same tile) and inter-predicted
     fn is_inter(&self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x as u32 >= self.pic_width || y as u32 >= self.pic_height {
             return false;
         }
-        let px = x as u32 / self.min_pu_size;
-        let py = y as u32 / self.min_pu_size;
+        let xu = x as u32;
+        let yu = y as u32;
+        let nb_ctb_x = xu / self.ctb_size;
+        let nb_ctb_y = yu / self.ctb_size;
+        if let Some((col_bd, row_bd, curr_tile_id)) = self.tile_bounds {
+            let num_cols = col_bd.len().saturating_sub(1);
+            let col = col_bd
+                .windows(2)
+                .position(|w| nb_ctb_x >= w[0] && nb_ctb_x < w[1])
+                .unwrap_or(0);
+            let row = row_bd
+                .windows(2)
+                .position(|w| nb_ctb_y >= w[0] && nb_ctb_y < w[1])
+                .unwrap_or(0);
+            if (row * num_cols + col) as u32 != curr_tile_id {
+                return false;
+            }
+        } else if self.slice_start_ctb > 0 {
+            let nb_addr = nb_ctb_y * self.pic_width_in_ctbs + nb_ctb_x;
+            if nb_addr < self.slice_start_ctb {
+                return false;
+            }
+        }
+        let px = xu / self.min_pu_size;
+        let py = yu / self.min_pu_size;
         let idx = (py * self.pu_stride + px) as usize;
         if idx < self.pred_mode.len() {
             matches!(
@@ -335,33 +368,30 @@ pub fn derive_merge_candidates(
 
     // Combined bipredictive candidates (B-slices only, if count > 1 and < max)
     if ctx.is_b_slice && count > 1 && count < max {
-        derive_combined_bipred_inplace(&mut cand, count, max, &mut count);
+        derive_combined_bipred_inplace(&mut cand, count, max, &mut count, ctx.ref_pic_lists);
     }
 
-    // Zero motion vector padding
+    // Zero motion vector padding (H.265 8.5.3.2.4)
+    let num_ref_idx = if ctx.is_b_slice {
+        ctx.ref_pic_lists.num_ref_idx_active[0].min(ctx.ref_pic_lists.num_ref_idx_active[1])
+            as usize
+    } else {
+        ctx.ref_pic_lists.num_ref_idx_active[0] as usize
+    };
+    let mut zero_idx = 0usize;
     while count < max {
-        let ref_idx = count.min(
-            ctx.ref_pic_lists.num_ref_idx_active[0]
-                .max(if ctx.is_b_slice {
-                    ctx.ref_pic_lists.num_ref_idx_active[1]
-                } else {
-                    0
-                })
-                .saturating_sub(1) as usize,
-        ) as i8;
+        let ref_idx = if zero_idx < num_ref_idx {
+            zero_idx as i8
+        } else {
+            0i8
+        };
         cand[count] = PbMotion {
             pred_flag: [true, ctx.is_b_slice],
-            ref_idx: [
-                ref_idx.min(ctx.ref_pic_lists.num_ref_idx_active[0] as i8 - 1),
-                if ctx.is_b_slice {
-                    ref_idx.min(ctx.ref_pic_lists.num_ref_idx_active[1] as i8 - 1)
-                } else {
-                    -1
-                },
-            ],
+            ref_idx: [ref_idx, if ctx.is_b_slice { ref_idx } else { -1 }],
             mv: [MotionVector::ZERO, MotionVector::ZERO],
         };
         count += 1;
+        zero_idx += 1;
     }
 
     cand
@@ -386,11 +416,14 @@ pub fn derive_amvp_candidates(
     let x = list_idx as usize; // current list index
     let y = 1 - x; // opposite list index
 
-    let target_poc =
+    let (target_poc, target_is_lt) =
         if x < 2 && (ref_idx as usize) < ctx.ref_pic_lists.num_ref_idx_active[x] as usize {
-            ctx.ref_pic_lists.poc[x][ref_idx as usize]
+            (
+                ctx.ref_pic_lists.poc[x][ref_idx as usize],
+                ctx.ref_pic_lists.is_long_term[x][ref_idx as usize],
+            )
         } else {
-            ctx.curr_poc
+            (ctx.curr_poc, false)
         };
 
     // ── 8.5.3.2.7: Spatial candidate derivation ──────────────────────
@@ -436,8 +469,9 @@ pub fn derive_amvp_candidates(
     }
 
     // Step 7: scaled A (different POC, same list X first, then opposite list Y)
-    // Only runs if step 6 found nothing.
-    if !avail_flag_a {
+    // Only runs if step 6 found nothing. Per H.265 8.5.3.2.7, only short-term
+    // references are eligible when target is short-term (and no scaling for LT).
+    if !avail_flag_a && !target_is_lt {
         for &(ax, ay) in &[a0, a1] {
             if avail_flag_a {
                 break;
@@ -445,20 +479,24 @@ pub fn derive_amvp_candidates(
             if ctx.is_inter(ax, ay) {
                 let m = ctx.get_motion(ax, ay);
                 // Try same list X first
-                if m.pred_flag[x] && m.ref_idx[x] >= 0 {
+                if m.pred_flag[x]
+                    && m.ref_idx[x] >= 0
+                    && !ctx.ref_pic_lists.is_long_term[x][m.ref_idx[x] as usize]
+                {
                     avail_flag_a = true;
                     mv_a = m.mv[x];
-                    // Scale by POC distance
                     let ref_poc = ctx.ref_pic_lists.poc[x][m.ref_idx[x] as usize];
                     let dist_src = ctx.curr_poc - ref_poc;
                     let dist_dst = ctx.curr_poc - target_poc;
                     if dist_src != 0 && dist_src != dist_dst {
                         mv_a = scale_mv(mv_a, dist_src, dist_dst);
                     }
-                } else if m.pred_flag[y] && m.ref_idx[y] >= 0 {
+                } else if m.pred_flag[y]
+                    && m.ref_idx[y] >= 0
+                    && !ctx.ref_pic_lists.is_long_term[y][m.ref_idx[y] as usize]
+                {
                     avail_flag_a = true;
                     mv_a = m.mv[y];
-                    // Scale by POC distance
                     let ref_poc = ctx.ref_pic_lists.poc[y][m.ref_idx[y] as usize];
                     let dist_src = ctx.curr_poc - ref_poc;
                     let dist_dst = ctx.curr_poc - target_poc;
@@ -505,35 +543,47 @@ pub fn derive_amvp_candidates(
         mv_a = mv_b;
     }
 
-    // Step 5: scaled B — only when isScaledFlagLX==0
+    // Step 5: scaled B — only when isScaledFlagLX==0 (H.265 8.5.3.2.7)
+    // Per H.265 8.5.3.2.7: when isScaledFlagLX == 0, availableFlagLXB is reset
+    // to 0 and B0..B2 are scanned for the first inter neighbor (scaling if
+    // RefPic != targetPic). If Step 3 already found B0 with same POC, Step 5
+    // hits B0 again (mv_b == mv_a, deduplicated in 8.5.3.2.6) rather than
+    // skipping to B1/B2!
     if !is_scaled_flag {
         avail_flag_b = false;
-        // mv_b is reset implicitly — we set it below if found
 
-        for &(bx, by) in &[b0, b1, b2] {
-            if avail_flag_b {
-                break;
-            }
-            if ctx.is_inter(bx, by) {
-                let m = ctx.get_motion(bx, by);
-                // Try same list X first
-                if m.pred_flag[x] && m.ref_idx[x] >= 0 {
-                    avail_flag_b = true;
-                    mv_b = m.mv[x];
-                    let ref_poc = ctx.ref_pic_lists.poc[x][m.ref_idx[x] as usize];
-                    let dist_src = ctx.curr_poc - ref_poc;
-                    let dist_dst = ctx.curr_poc - target_poc;
-                    if dist_src != 0 && dist_src != dist_dst {
-                        mv_b = scale_mv(mv_b, dist_src, dist_dst);
-                    }
-                } else if m.pred_flag[y] && m.ref_idx[y] >= 0 {
-                    avail_flag_b = true;
-                    mv_b = m.mv[y];
-                    let ref_poc = ctx.ref_pic_lists.poc[y][m.ref_idx[y] as usize];
-                    let dist_src = ctx.curr_poc - ref_poc;
-                    let dist_dst = ctx.curr_poc - target_poc;
-                    if dist_src != 0 && dist_src != dist_dst {
-                        mv_b = scale_mv(mv_b, dist_src, dist_dst);
+        if !target_is_lt {
+            for &(bx, by) in &[b0, b1, b2] {
+                if avail_flag_b {
+                    break;
+                }
+                if ctx.is_inter(bx, by) {
+                    let m = ctx.get_motion(bx, by);
+                    // Try same list X first
+                    if m.pred_flag[x]
+                        && m.ref_idx[x] >= 0
+                        && !ctx.ref_pic_lists.is_long_term[x][m.ref_idx[x] as usize]
+                    {
+                        avail_flag_b = true;
+                        mv_b = m.mv[x];
+                        let ref_poc = ctx.ref_pic_lists.poc[x][m.ref_idx[x] as usize];
+                        let dist_src = ctx.curr_poc - ref_poc;
+                        let dist_dst = ctx.curr_poc - target_poc;
+                        if dist_src != 0 && dist_src != dist_dst {
+                            mv_b = scale_mv(mv_b, dist_src, dist_dst);
+                        }
+                    } else if m.pred_flag[y]
+                        && m.ref_idx[y] >= 0
+                        && !ctx.ref_pic_lists.is_long_term[y][m.ref_idx[y] as usize]
+                    {
+                        avail_flag_b = true;
+                        mv_b = m.mv[y];
+                        let ref_poc = ctx.ref_pic_lists.poc[y][m.ref_idx[y] as usize];
+                        let dist_src = ctx.curr_poc - ref_poc;
+                        let dist_dst = ctx.curr_poc - target_poc;
+                        if dist_src != 0 && dist_src != dist_dst {
+                            mv_b = scale_mv(mv_b, dist_src, dist_dst);
+                        }
                     }
                 }
             }
@@ -562,10 +612,10 @@ pub fn derive_amvp_candidates(
     }
 
     // Temporal MVP candidate (skipped if both A and B found with different MVs)
+    // Per H.265 8.5.3.2.6, the temporal candidate is NOT deduplicated against mvp[0].
     if mvp_count < 2
         && !skip_temporal
         && let Some(tmv) = derive_temporal_candidate_amvp(ctx, xp, yp, w, h, x, ref_idx)
-        && (mvp_count == 0 || tmv != mvp[0])
     {
         mvp[mvp_count] = tmv;
         mvp_count += 1;
@@ -694,20 +744,28 @@ fn derive_collocated_mv(
         return None;
     }
 
-    // Get POC distances
-    let col_ref_poc = col.ref_poc[list_col][ref_idx_col as usize];
-    let col_poc_diff = col.poc - col_ref_poc;
-
-    let target_ref_poc =
+    // H.265 8.5.3.2.9: long-term status of collocated reference and target reference must match
+    let col_is_lt = col.ref_is_long_term[list_col][ref_idx_col as usize];
+    let (target_ref_poc, target_is_lt) =
         if (ref_idx_lx as usize) < ctx.ref_pic_lists.num_ref_idx_active[target_list] as usize {
-            ctx.ref_pic_lists.poc[target_list][ref_idx_lx as usize]
+            (
+                ctx.ref_pic_lists.poc[target_list][ref_idx_lx as usize],
+                ctx.ref_pic_lists.is_long_term[target_list][ref_idx_lx as usize],
+            )
         } else {
             return None;
         };
+    if col_is_lt != target_is_lt {
+        return None;
+    }
+
+    // Get POC distances
+    let col_ref_poc = col.ref_poc[list_col][ref_idx_col as usize];
+    let col_poc_diff = col.poc - col_ref_poc;
     let curr_poc_diff = ctx.curr_poc - target_ref_poc;
 
-    // Scale if POC distances differ
-    if col_poc_diff == curr_poc_diff {
+    // Scale if short-term and POC distances differ (H.265 8.5.3.2.9)
+    if col_is_lt || col_poc_diff == curr_poc_diff {
         Some(mv_col)
     } else {
         Some(scale_mv(mv_col, col_poc_diff, curr_poc_diff))
@@ -811,13 +869,14 @@ fn is_second_pu_horizontal(part_idx: u8, part_mode: super::slice::PartMode) -> b
 }
 
 /// Combined bipredictive merge candidates (H.265 8.5.3.2.4, Table 8-19)
-/// Works in-place: `cand[0..orig_count]` are the spatial candidates,
+/// Works in-place: `cand[0..orig_count]` are the spatial/temporal candidates,
 /// new combined candidates are appended starting at `*count`.
 fn derive_combined_bipred_inplace(
     cand: &mut [PbMotion; MAX_NUM_MERGE_CAND],
     orig_count: usize,
     max: usize,
     count: &mut usize,
+    ref_pic_lists: &RefPicLists,
 ) {
     // Combination table (l0_idx, l1_idx) from H.265 Table 8-19
     const COMB: [(usize, usize); 12] = [
@@ -835,8 +894,8 @@ fn derive_combined_bipred_inplace(
         (3, 2),
     ];
 
-    let max_comb = orig_count * (orig_count - 1);
-    for &(l0i, l1i) in &COMB {
+    let max_comb = (orig_count * (orig_count - 1)).min(COMB.len());
+    for &(l0i, l1i) in &COMB[..max_comb] {
         if *count >= max {
             break;
         }
@@ -847,21 +906,23 @@ fn derive_combined_bipred_inplace(
         if !cand[l0i].pred_flag[0] || !cand[l1i].pred_flag[1] {
             continue;
         }
-        // Different POCs or different MVs
-        let same =
-            cand[l0i].ref_idx[0] == cand[l1i].ref_idx[1] && cand[l0i].mv[0] == cand[l1i].mv[1];
-        if same {
+        let r0 = cand[l0i].ref_idx[0];
+        let r1 = cand[l1i].ref_idx[1];
+        if r0 < 0 || r1 < 0 {
+            continue;
+        }
+        // H.265 8.5.3.2.4: (DiffPicOrderCnt(RefPicList0[r0], RefPicList1[r1]) != 0) || (mv0 != mv1)
+        let poc0 = ref_pic_lists.poc[0][r0 as usize];
+        let poc1 = ref_pic_lists.poc[1][r1 as usize];
+        if poc0 == poc1 && cand[l0i].mv[0] == cand[l1i].mv[1] {
             continue;
         }
         cand[*count] = PbMotion {
             pred_flag: [true, true],
-            ref_idx: [cand[l0i].ref_idx[0], cand[l1i].ref_idx[1]],
+            ref_idx: [r0, r1],
             mv: [cand[l0i].mv[0], cand[l1i].mv[1]],
         };
         *count += 1;
-        if *count >= max || (l0i * orig_count + l1i) >= max_comb {
-            break;
-        }
     }
 }
 
@@ -907,6 +968,9 @@ mod tests {
             log2_parallel_merge_level: 2,
             collocated: None,
             ctb_size: 16,
+            slice_start_ctb: 0,
+            pic_width_in_ctbs: 1,
+            tile_bounds: None,
             no_backward_pred_flag: true,
             collocated_from_l0_flag: true,
         };

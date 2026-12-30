@@ -53,12 +53,21 @@ pub struct VaPictureHevc {
     pub reserved: [u32; 4],
 }
 
+/// Flag bits for [`VaPictureHevc::flags`] from `va/va_dec_hevc.h`.
+pub mod pic_hevc_flags {
+    pub const INVALID: u32 = 0x01;
+    pub const LONG_TERM_REFERENCE: u32 = 0x02;
+    pub const RPS_ST_CURR_BEFORE: u32 = 0x10;
+    pub const RPS_ST_CURR_AFTER: u32 = 0x20;
+    pub const RPS_LT_CURR: u32 = 0x40;
+}
+
 impl VaPictureHevc {
     /// libva sentinel: the slot is empty / unused.
     pub const INVALID: Self = Self {
         picture_id: 0xFFFF_FFFF,
         pic_order_cnt: 0,
-        flags: 0x01, // VA_PICTURE_HEVC_INVALID
+        flags: pic_hevc_flags::INVALID,
         reserved: [0; 4],
     };
 }

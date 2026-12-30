@@ -229,15 +229,15 @@ fn compute_bs(
     // The spec compares actual reference pictures, not raw indices.
     // Two blocks may have different ref_idx values that refer to the same picture.
     let ref_poc = &ctx.ref_poc;
-    let resolve_ref = |pred_flag: bool, list: usize, ref_idx: i8| -> i32 {
-        if !pred_flag {
-            return -1; // No reference in this list
+    let resolve_ref = |pred_flag: bool, list: usize, ref_idx: i8| -> Option<i32> {
+        if !pred_flag || ref_idx < 0 {
+            return None; // No reference in this list
         }
         let idx = ref_idx as usize;
         if idx < super::inter::MAX_NUM_REF_PICS {
-            ref_poc[list][idx]
+            Some(ref_poc[list][idx])
         } else {
-            -1
+            None
         }
     };
 

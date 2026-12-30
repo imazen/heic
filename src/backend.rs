@@ -1157,7 +1157,7 @@ fn populate_parsed_sps(sps: &crate::hevc::params::Sps) -> heic_core::sps::Parsed
         bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
         log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
         sps_max_sub_layers_minus1: sps.max_sub_layers_minus1,
-        sps_max_dec_pic_buffering_minus1: alloc::vec::Vec::new(),
+        sps_max_dec_pic_buffering_minus1: sps.sps_max_dec_pic_buffering_minus1.clone(),
         log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
         log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
         log2_min_luma_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,

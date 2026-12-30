@@ -384,7 +384,7 @@ fn first_vcl_nal(data: &[u8], length_size: u8) -> Result<&[u8], BackendError> {
     Err(BackendError::Decode("no VCL NAL in hvcC payload".into()))
 }
 
-fn build_iq_matrix(
+pub(crate) fn build_iq_matrix(
     sps: &heic_core::sps::ParsedSps,
     pps: Option<&heic_core::sps::ParsedPps>,
 ) -> VaIqMatrixBufferHevc {
@@ -537,15 +537,35 @@ fn unpack_planes(
     base: *const u8,
     config: &HvccParams<'_>,
 ) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), BackendError> {
-    let w = config.width as usize;
-    let h = config.height as usize;
-    let cx = config.crop_left as usize;
-    let cy = config.crop_top as usize;
+    unpack_va_planes(
+        image,
+        base,
+        config.width,
+        config.height,
+        config.crop_left,
+        config.crop_top,
+        config.bit_depth_luma,
+    )
+}
+
+/// Unpack NV12 / P010 from a mapped `VAImage` into planar `u16` Y/Cb/Cr planes.
+pub(crate) fn unpack_va_planes(
+    image: &VaImage,
+    base: *const u8,
+    visible_width: u32,
+    visible_height: u32,
+    crop_left: u32,
+    crop_top: u32,
+    bit_depth: u8,
+) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), BackendError> {
+    let w = visible_width as usize;
+    let h = visible_height as usize;
+    let cx = crop_left as usize;
+    let cy = crop_top as usize;
     let half_w = w.div_ceil(2);
     let half_h = h.div_ceil(2);
     let chroma_cx = cx / 2;
     let chroma_cy = cy / 2;
-    let bit_depth = config.bit_depth_luma;
 
     let expected_fourcc = if bit_depth <= 8 { *b"NV12" } else { *b"P010" };
     if image.format.fourcc != u32::from_le_bytes(expected_fourcc) {
