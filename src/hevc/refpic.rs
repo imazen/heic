@@ -55,6 +55,19 @@ pub struct LongTermRefPicSps {
     pub used_by_curr_pic_lt: Vec<bool>,
 }
 
+/// A single long-term reference picture entry parsed from a slice header (H.265 7.3.6.1)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LongTermRefPicEntry {
+    /// POC LSB of the long-term reference picture
+    pub poc_lsb_lt: u32,
+    /// Whether this long-term picture is used by the current picture (`LtCurr` vs `LtFoll`)
+    pub used_by_curr_pic_lt: bool,
+    /// Whether `delta_poc_msb_cycle_lt` was signaled (matches full POC rather than LSB only)
+    pub delta_poc_msb_present: bool,
+    /// Accumulated `DeltaPocMsbCycleLt[i]` (H.265 eq 7-38)
+    pub delta_poc_msb_cycle_lt: u32,
+}
+
 /// Parse short_term_ref_pic_set() syntax (H.265 7.3.7)
 ///
 /// `st_rps_idx` is the index of this RPS (0..num_short_term_ref_pic_sets for SPS,
@@ -239,20 +252,24 @@ pub fn parse_short_term_rps(
 
 /// Derive Picture Order Count for the current picture (H.265 8.3.1)
 ///
-/// Returns the full 32-bit POC value.
+/// `reset_poc_msb` must be true only for IRAP pictures with `NoRaslOutputFlag == 1`
+/// (IDR, BLA, or CRA that starts a CVS / follows EOS). Mid-stream open-GOP CRA
+/// pictures have `NoRaslOutputFlag == 0` and derive POC MSB normally.
+///
+/// Returns `(poc, poc_lsb, poc_msb)`.
 pub fn derive_poc(
     slice_pic_order_cnt_lsb: u32,
     log2_max_poc_lsb: u8,
     prev_poc_lsb: u32,
     prev_poc_msb: i32,
     is_irap: bool,
-    _no_rasl_output_flag: bool,
+    no_rasl_output_flag: bool,
 ) -> (i32, u32, i32) {
     let max_poc_lsb = 1u32 << log2_max_poc_lsb;
     let poc_lsb = slice_pic_order_cnt_lsb;
 
-    let poc_msb = if is_irap {
-        // For IRAP pictures, POC MSB is 0
+    let poc_msb = if is_irap && no_rasl_output_flag {
+        // H.265 8.3.1: PicOrderCntMsb is 0 when IRAP has NoRaslOutputFlag == 1
         0i32
     } else if poc_lsb < prev_poc_lsb && (prev_poc_lsb - poc_lsb) >= (max_poc_lsb / 2) {
         prev_poc_msb + max_poc_lsb as i32
@@ -270,14 +287,17 @@ pub fn derive_poc(
 ///
 /// `curr_poc`: POC of the current picture
 /// `rps`: the active short-term reference picture set
-/// `dpb_slots`: (DPB slot index, POC) pairs for active reference pictures
+/// `dpb_slots`: (DPB slot index, POC) pairs for active short-term reference pictures
+/// `lt_curr`: (DPB slot index, POC) pairs for active long-term reference pictures (`LtCurr`)
 /// `num_ref_idx_active`: \[L0, L1\] active reference counts from slice header
 /// `ref_pic_list_modification`: optional reordering tables \[L0\]\[L1\]
 /// `slice_type_is_b`: true if B-slice (L1 is constructed differently)
+#[allow(clippy::too_many_arguments)]
 pub fn build_ref_pic_lists(
     curr_poc: i32,
     rps: &ShortTermRefPicSet,
     dpb_slots: &[(usize, i32)],
+    lt_curr: &[(usize, i32)],
     num_ref_idx_active: [u8; 2],
     ref_pic_list_modification: Option<&[[u8; MAX_NUM_REF_PICS]; 2]>,
     modification_flag: [bool; 2],
@@ -289,8 +309,8 @@ pub fn build_ref_pic_lists(
     };
 
     // Build initial RefPicListTemp for L0:
-    // Order: StCurrBefore, StCurrAfter, LtCurr (interleaved/repeated as needed)
-    let mut temp_l0 = [(-1i8, 0i32); MAX_NUM_REF_PICS];
+    // Order: StCurrBefore, StCurrAfter, LtCurr (H.265 8.3.4)
+    let mut temp_l0 = [(-1i8, 0i32, false); MAX_NUM_REF_PICS];
     let mut temp_l0_count = 0usize;
 
     // Collect "StCurrBefore" — negative delta POC entries used by current pic
@@ -300,7 +320,7 @@ pub fn build_ref_pic_lists(
             if let Some(dpb_idx) = find_dpb_by_poc(dpb_slots, ref_poc)
                 && temp_l0_count < MAX_NUM_REF_PICS
             {
-                temp_l0[temp_l0_count] = (dpb_idx as i8, ref_poc);
+                temp_l0[temp_l0_count] = (dpb_idx as i8, ref_poc, false);
                 temp_l0_count += 1;
             }
         }
@@ -314,16 +334,25 @@ pub fn build_ref_pic_lists(
             if let Some(dpb_idx) = find_dpb_by_poc(dpb_slots, ref_poc)
                 && temp_l0_count < MAX_NUM_REF_PICS
             {
-                temp_l0[temp_l0_count] = (dpb_idx as i8, ref_poc);
+                temp_l0[temp_l0_count] = (dpb_idx as i8, ref_poc, false);
                 temp_l0_count += 1;
             }
+        }
+    }
+
+    // Collect "LtCurr" — long-term reference pictures used by current pic
+    for &(dpb_idx, ref_poc) in lt_curr {
+        if temp_l0_count < MAX_NUM_REF_PICS {
+            temp_l0[temp_l0_count] = (dpb_idx as i8, ref_poc, true);
+            temp_l0_count += 1;
         }
     }
 
     // Helper: apply a temp list to the output, with optional modification table
     let apply_list = |out_dpb: &mut [i8; MAX_NUM_REF_PICS],
                       out_poc: &mut [i32; MAX_NUM_REF_PICS],
-                      temp: &[(i8, i32); MAX_NUM_REF_PICS],
+                      out_lt: &mut [bool; MAX_NUM_REF_PICS],
+                      temp: &[(i8, i32, bool); MAX_NUM_REF_PICS],
                       temp_count: usize,
                       active: usize,
                       list_idx: usize,
@@ -339,6 +368,7 @@ pub fn build_ref_pic_lists(
                     if entry < temp_count {
                         out_dpb[i] = temp[entry].0;
                         out_poc[i] = temp[entry].1;
+                        out_lt[i] = temp[entry].2;
                     }
                 }
             }
@@ -347,6 +377,7 @@ pub fn build_ref_pic_lists(
                 let idx = i % temp_count;
                 out_dpb[i] = temp[idx].0;
                 out_poc[i] = temp[idx].1;
+                out_lt[i] = temp[idx].2;
             }
         }
     };
@@ -356,6 +387,7 @@ pub fn build_ref_pic_lists(
     apply_list(
         &mut lists.dpb_index[0],
         &mut lists.poc[0],
+        &mut lists.is_long_term[0],
         &temp_l0,
         temp_l0_count,
         l0_active,
@@ -363,9 +395,9 @@ pub fn build_ref_pic_lists(
         modification_flag[0],
     );
 
-    // Build L1 for B-slices: StCurrAfter first, then StCurrBefore
+    // Build L1 for B-slices: StCurrAfter first, then StCurrBefore, then LtCurr
     if slice_type_is_b {
-        let mut temp_l1 = [(-1i8, 0i32); MAX_NUM_REF_PICS];
+        let mut temp_l1 = [(-1i8, 0i32, false); MAX_NUM_REF_PICS];
         let mut temp_l1_count = 0usize;
 
         // StCurrAfter first
@@ -375,7 +407,7 @@ pub fn build_ref_pic_lists(
                 if let Some(dpb_idx) = find_dpb_by_poc(dpb_slots, ref_poc)
                     && temp_l1_count < MAX_NUM_REF_PICS
                 {
-                    temp_l1[temp_l1_count] = (dpb_idx as i8, ref_poc);
+                    temp_l1[temp_l1_count] = (dpb_idx as i8, ref_poc, false);
                     temp_l1_count += 1;
                 }
             }
@@ -389,10 +421,19 @@ pub fn build_ref_pic_lists(
             }
         }
 
+        // Then LtCurr
+        for &(dpb_idx, ref_poc) in lt_curr {
+            if temp_l1_count < MAX_NUM_REF_PICS {
+                temp_l1[temp_l1_count] = (dpb_idx as i8, ref_poc, true);
+                temp_l1_count += 1;
+            }
+        }
+
         let l1_active = num_ref_idx_active[1] as usize;
         apply_list(
             &mut lists.dpb_index[1],
             &mut lists.poc[1],
+            &mut lists.is_long_term[1],
             &temp_l1,
             temp_l1_count,
             l1_active,
@@ -459,7 +500,7 @@ mod tests {
 
     #[test]
     fn test_poc_derivation_irap() {
-        let (poc, lsb, msb) = derive_poc(0, 8, 0, 0, true, false);
+        let (poc, lsb, msb) = derive_poc(0, 8, 0, 0, true, true);
         assert_eq!(poc, 0);
         assert_eq!(lsb, 0);
         assert_eq!(msb, 0);

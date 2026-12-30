@@ -79,24 +79,26 @@ pub fn mc_luma(
     let frac_x = (mv.x as i32 & 3) as usize;
     let frac_y = (mv.y as i32 & 3) as usize;
 
-    // For uni-prediction: shift to final pixel value
-    // For bi-prediction: output at intermediate precision (pixel << 6) per H.265 8.5.3.3.3
-    let shift1 = blk.bit_depth as i32 - 8 + 6;
-    let offset1 = 1i32 << (shift1 - 1);
+    // H.265 8.5.3.3.3.2 shifts:
+    //   shift1 = Min(4, BitDepth - 8)        (0 for 8-bit, 2 for 10-bit)
+    //   shift2 = 6                           (2nd pass filter normalization)
+    //   shift3 = Max(2, 14 - BitDepth)       (6 for 8-bit, 4 for 10-bit)
+    // Intermediate precision is always 14-bit signed (pixel << shift3).
+    let shift1 = (blk.bit_depth as i32 - 8).min(4);
+    let shift2 = 6i32;
+    let shift3 = (14 - blk.bit_depth as i32).max(2);
+    let offset3 = 1i32 << (shift3 - 1);
     let max_val = (1i32 << blk.bit_depth) - 1;
 
-    // For bi-pred: shift3 = 14 - bit_depth (left-shift to intermediate)
-    let internal_shift = 14 - blk.bit_depth as i32; // = 6 for 8-bit
-
     if frac_x == 0 && frac_y == 0 {
-        // Integer position: direct copy (or shift up for bi-pred)
+        // Integer position: direct copy (or shift up to intermediate precision)
         for j in 0..h as i32 {
             for i in 0..w as i32 {
                 let sx = (int_x + i).clamp(0, pic_w - 1);
                 let sy = (int_y + j).clamp(0, pic_h - 1);
                 let val = ref_plane[(sy * stride + sx) as usize] as i32;
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    (val << internal_shift) as i16
+                    (val << shift3) as i16
                 } else {
                     val as i16
                 };
@@ -112,10 +114,11 @@ pub fn mc_luma(
                     let sx = (int_x + i + k - 3).clamp(0, pic_w - 1);
                     sum += ref_plane[(sy * stride + sx) as usize] as i32 * coeff[k as usize] as i32;
                 }
+                let inter = sum >> shift1;
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    sum as i16 // Keep at filter precision (value << shift1)
+                    inter as i16
                 } else {
-                    ((sum + offset1) >> shift1).clamp(0, max_val) as i16
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
                 };
             }
         }
@@ -129,10 +132,11 @@ pub fn mc_luma(
                     let sy = (int_y + j + k - 3).clamp(0, pic_h - 1);
                     sum += ref_plane[(sy * stride + sx) as usize] as i32 * coeff[k as usize] as i32;
                 }
+                let inter = sum >> shift1;
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    sum as i16
+                    inter as i16
                 } else {
-                    ((sum + offset1) >> shift1).clamp(0, max_val) as i16
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
                 };
             }
         }
@@ -155,40 +159,23 @@ pub fn mc_luma(
                     sum +=
                         ref_plane[(sy * stride + sx) as usize] as i32 * coeff_h[k as usize] as i32;
                 }
-                tmp[(j * tmp_w + i) as usize] = sum;
+                tmp[(j * tmp_w + i) as usize] = sum >> shift1;
             }
         }
 
         let coeff_v = &LUMA_FILTER[frac_y];
-        let shift2 = 6i32;
-        if bi_pred {
-            // For bi-pred: output at intermediate precision (shift by shift2 only)
-            // Per H.265 8.5.3.3.3.2: NO rounding offset at this stage.
-            // Rounding is applied later in the weighted prediction / averaging step.
-            for j in 0..h as i32 {
-                for i in 0..w as i32 {
-                    let mut sum = 0i64;
-                    for k in 0..8i32 {
-                        sum +=
-                            tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
-                    }
-                    pred[(j as u32 * w + i as u32) as usize] = (sum >> shift2) as i16;
+        for j in 0..h as i32 {
+            for i in 0..w as i32 {
+                let mut sum = 0i64;
+                for k in 0..8i32 {
+                    sum += tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
                 }
-            }
-        } else {
-            // For uni-pred: full shift to pixel values
-            let total_shift = shift1 + shift2;
-            let total_offset = 1i64 << (total_shift - 1);
-            for j in 0..h as i32 {
-                for i in 0..w as i32 {
-                    let mut sum = 0i64;
-                    for k in 0..8i32 {
-                        sum +=
-                            tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
-                    }
-                    pred[(j as u32 * w + i as u32) as usize] =
-                        (((sum + total_offset) >> total_shift) as i32).clamp(0, max_val) as i16;
-                }
+                let inter = (sum >> shift2) as i32;
+                pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
+                    inter as i16
+                } else {
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
+                };
             }
         }
     }
@@ -241,12 +228,12 @@ pub fn mc_chroma(
     let frac_x = (cmv_x & 7) as usize;
     let frac_y = (cmv_y & 7) as usize;
 
-    // Combined shift: spec shift1 (Min(4, BitDepthC-8)) + shift3 (14-BitDepthC)
-    // For 8-bit: 0 + 6 = 6. Same normalization as luma (coefficients sum to 64).
-    let shift1 = blk.bit_depth as i32 - 8 + 6;
-    let offset1 = 1i32 << (shift1 - 1);
+    // H.265 8.5.3.3.3.3 shifts (same as luma):
+    let shift1 = (blk.bit_depth as i32 - 8).min(4);
+    let shift2 = 6i32;
+    let shift3 = (14 - blk.bit_depth as i32).max(2);
+    let offset3 = 1i32 << (shift3 - 1);
     let max_val = (1i32 << blk.bit_depth) - 1;
-    let internal_shift = 14 - blk.bit_depth as i32;
 
     let fetch = |sx: i32, sy: i32| -> i32 {
         let sx = sx.clamp(0, c_w - 1);
@@ -264,7 +251,7 @@ pub fn mc_chroma(
             for i in 0..w as i32 {
                 let val = fetch(int_x + i, int_y + j);
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    (val << internal_shift) as i16
+                    (val << shift3) as i16
                 } else {
                     val as i16
                 };
@@ -278,10 +265,11 @@ pub fn mc_chroma(
                 for k in 0..4i32 {
                     sum += fetch(int_x + i + k - 1, int_y + j) * coeff[k as usize] as i32;
                 }
+                let inter = sum >> shift1;
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    sum as i16
+                    inter as i16
                 } else {
-                    ((sum + offset1) >> shift1).clamp(0, max_val) as i16
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
                 };
             }
         }
@@ -293,10 +281,11 @@ pub fn mc_chroma(
                 for k in 0..4i32 {
                     sum += fetch(int_x + i, int_y + j + k - 1) * coeff[k as usize] as i32;
                 }
+                let inter = sum >> shift1;
                 pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
-                    sum as i16
+                    inter as i16
                 } else {
-                    ((sum + offset1) >> shift1).clamp(0, max_val) as i16
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
                 };
             }
         }
@@ -316,37 +305,23 @@ pub fn mc_chroma(
                 for k in 0..4i32 {
                     sum += fetch(int_x + i + k - 1, int_y + j - 1) * coeff_h[k as usize] as i32;
                 }
-                tmp[(j * tmp_w + i) as usize] = sum;
+                tmp[(j * tmp_w + i) as usize] = sum >> shift1;
             }
         }
 
         let coeff_v = &CHROMA_FILTER[frac_y];
-        let shift2 = 6i32; // H.265 spec shift2 = 6 (normalize 2nd filter pass)
-        if bi_pred {
-            // Per H.265 8.5.3.3.3.2: NO rounding offset at this intermediate stage.
-            for j in 0..h as i32 {
-                for i in 0..w as i32 {
-                    let mut sum = 0i64;
-                    for k in 0..4i32 {
-                        sum +=
-                            tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
-                    }
-                    pred[(j as u32 * w + i as u32) as usize] = (sum >> shift2) as i16;
+        for j in 0..h as i32 {
+            for i in 0..w as i32 {
+                let mut sum = 0i64;
+                for k in 0..4i32 {
+                    sum += tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
                 }
-            }
-        } else {
-            let total_shift = shift1 + shift2;
-            let total_offset = 1i64 << (total_shift - 1);
-            for j in 0..h as i32 {
-                for i in 0..w as i32 {
-                    let mut sum = 0i64;
-                    for k in 0..4i32 {
-                        sum +=
-                            tmp[((j + k) * tmp_w + i) as usize] as i64 * coeff_v[k as usize] as i64;
-                    }
-                    pred[(j as u32 * w + i as u32) as usize] =
-                        (((sum + total_offset) >> total_shift) as i32).clamp(0, max_val) as i16;
-                }
+                let inter = (sum >> shift2) as i32;
+                pred[(j as u32 * w + i as u32) as usize] = if bi_pred {
+                    inter as i16
+                } else {
+                    ((inter + offset3) >> shift3).clamp(0, max_val) as i16
+                };
             }
         }
     }
@@ -367,9 +342,9 @@ pub fn blend_uni(pred: &[i16], plane: &mut [u16], plane_stride: usize, blk: &McB
 
 /// Blend bi-prediction samples from intermediate-precision inputs
 ///
-/// Inputs are at intermediate precision (pixel << (14 - bit_depth)).
+/// Inputs are at intermediate precision (pixel << Max(2, 14 - bit_depth)).
 /// Per H.265 8.5.3.3.4: output = Clip((pred0 + pred1 + offset) >> shift, bit_depth)
-/// where shift = 15 - bit_depth, offset = 1 << (shift - 1).
+/// where shift = Max(3, 15 - bit_depth), offset = 1 << (shift - 1).
 pub fn blend_bi(
     pred_l0: &[i16],
     pred_l1: &[i16],
@@ -378,8 +353,8 @@ pub fn blend_bi(
     blk: &McBlock,
 ) {
     let max_val = (1i32 << blk.bit_depth) - 1;
-    let shift = 15 - blk.bit_depth as i32; // 7 for 8-bit
-    let offset = 1i32 << (shift - 1); // 64 for 8-bit
+    let shift = (15 - blk.bit_depth as i32).max(3); // 7 for 8-bit, 5 for 10-bit
+    let offset = 1i32 << (shift - 1);
     for j in 0..blk.h {
         for i in 0..blk.w {
             let src_idx = (j * blk.w + i) as usize;
@@ -388,6 +363,90 @@ pub fn blend_bi(
                 let val = ((pred_l0[src_idx] as i32 + pred_l1[src_idx] as i32 + offset) >> shift)
                     .clamp(0, max_val);
                 plane[dst_idx] = val as u16;
+            }
+        }
+    }
+}
+
+/// Blend explicit weighted uni-prediction samples from intermediate-precision input (H.265 8.5.3.3.4)
+#[allow(clippy::too_many_arguments)]
+pub fn blend_weighted_uni(
+    pred: &[i16],
+    plane: &mut [u16],
+    plane_stride: usize,
+    blk: &McBlock,
+    log2_weight_denom: u8,
+    weight: i16,
+    offset: i16,
+    high_precision_offsets: bool,
+) {
+    let max_val = (1i32 << blk.bit_depth) - 1;
+    let shift1 = (14 - blk.bit_depth as i32).max(2);
+    let log2_wd = log2_weight_denom as i32 + shift1;
+    let w = weight as i64;
+    let o = if high_precision_offsets {
+        offset as i64
+    } else {
+        (offset as i64) << (blk.bit_depth as i32 - 8)
+    };
+    let round = if log2_wd >= 1 {
+        1i64 << (log2_wd - 1)
+    } else {
+        0
+    };
+    for j in 0..blk.h {
+        for i in 0..blk.w {
+            let src_idx = (j * blk.w + i) as usize;
+            let dst_idx = (blk.yp + j) as usize * plane_stride + (blk.xp + i) as usize;
+            if src_idx < pred.len() && dst_idx < plane.len() {
+                let val = if log2_wd >= 1 {
+                    ((pred[src_idx] as i64 * w + round) >> log2_wd) + o
+                } else {
+                    pred[src_idx] as i64 * w + o
+                };
+                plane[dst_idx] = val.clamp(0, max_val as i64) as u16;
+            }
+        }
+    }
+}
+
+/// Blend explicit weighted bi-prediction samples from intermediate-precision inputs (H.265 8.5.3.3.4)
+#[allow(clippy::too_many_arguments)]
+pub fn blend_weighted_bi(
+    pred_l0: &[i16],
+    pred_l1: &[i16],
+    plane: &mut [u16],
+    plane_stride: usize,
+    blk: &McBlock,
+    log2_weight_denom: u8,
+    w0: i16,
+    o0: i16,
+    w1: i16,
+    o1: i16,
+    high_precision_offsets: bool,
+) {
+    let max_val = (1i32 << blk.bit_depth) - 1;
+    let shift1 = (14 - blk.bit_depth as i32).max(2);
+    let log2_wd = log2_weight_denom as i32 + shift1;
+    let w0 = w0 as i64;
+    let w1 = w1 as i64;
+    let o_shift = if high_precision_offsets {
+        0
+    } else {
+        blk.bit_depth as i32 - 8
+    };
+    let o0 = (o0 as i64) << o_shift;
+    let o1 = (o1 as i64) << o_shift;
+    let add = (o0 + o1 + 1) << log2_wd;
+    let shift = log2_wd + 1;
+    for j in 0..blk.h {
+        for i in 0..blk.w {
+            let src_idx = (j * blk.w + i) as usize;
+            let dst_idx = (blk.yp + j) as usize * plane_stride + (blk.xp + i) as usize;
+            if src_idx < pred_l0.len() && src_idx < pred_l1.len() && dst_idx < plane.len() {
+                let val =
+                    (pred_l0[src_idx] as i64 * w0 + pred_l1[src_idx] as i64 * w1 + add) >> shift;
+                plane[dst_idx] = val.clamp(0, max_val as i64) as u16;
             }
         }
     }

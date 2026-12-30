@@ -233,7 +233,7 @@ pub use auxiliary::{
     DepthRepresentationType, SegmentationMatte,
 };
 pub use error::{HeicError, HevcError, ProbeError, Result};
-pub use hevc::{DecodedFrame, VideoDecoder};
+pub use hevc::{DecodedFrame, VideoDecoder, VideoFrame};
 
 /// Enable deblocking filter trace output (writes to /tmp/our_deblock_trace.txt)
 #[cfg(feature = "std")]

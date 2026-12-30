@@ -230,6 +230,8 @@ pub struct SliceHeader {
     pub short_term_ref_pic_set_idx: u8,
     /// Inline short-term RPS parsed from slice header (if not from SPS)
     pub inline_short_term_rps: Option<refpic::ShortTermRefPicSet>,
+    /// Long-term reference pictures signaled in this slice header
+    pub long_term_ref_pics: Vec<refpic::LongTermRefPicEntry>,
     /// Temporal MVP enabled flag (per-slice)
     pub slice_temporal_mvp_enabled_flag: bool,
 
@@ -268,6 +270,22 @@ pub struct SliceParseResult {
 }
 
 impl SliceHeader {
+    /// Peek `slice_pic_parameter_set_id` from a slice NAL unit before full parsing.
+    ///
+    /// Used by `VideoDecoder` to select the active PPS and SPS from ID-keyed maps.
+    pub fn peek_pps_id(nal: &NalUnit<'_>) -> Result<u8> {
+        let mut reader = BitstreamReader::new(&nal.payload);
+        let _first_slice = reader.read_bit()?;
+        if nal.nal_type.is_irap() {
+            let _no_output_of_prior = reader.read_bit()?;
+        }
+        let pps_id = reader.read_ue()?;
+        if pps_id >= 64 {
+            return Err(at!(HevcError::InvalidBitstream("PPS ID exceeds 63")));
+        }
+        Ok(pps_id as u8)
+    }
+
     /// Parse slice segment header from NAL unit
     /// Returns both the header and the byte offset where slice data begins
     pub fn parse(nal: &NalUnit<'_>, sps: &Sps, pps: &Pps) -> Result<SliceParseResult> {
@@ -352,6 +370,7 @@ impl SliceHeader {
         // Parse short-term and long-term reference picture sets
         let mut short_term_ref_pic_set_idx = 0u8;
         let mut inline_short_term_rps = None;
+        let mut long_term_ref_pics = Vec::new();
         let mut slice_temporal_mvp_enabled_flag = false;
 
         if !nal.nal_type.is_idr() {
@@ -372,21 +391,12 @@ impl SliceHeader {
                 short_term_ref_pic_set_idx = reader.read_bits(bits)? as u8;
             }
 
-            // Long-term ref pics
+            // Long-term ref pics (H.265 7.3.6.1, eq 7-38)
             if sps.long_term_ref_pics_present_flag {
                 let num_lt_sps = sps.long_term_ref_pics_sps.lt_ref_pic_poc_lsb.len();
                 let num_long_term_sps = if num_lt_sps > 0 { reader.read_ue()? } else { 0 };
                 let num_long_term_pics = reader.read_ue()?;
 
-                // H.265 7.4.7.1: num_long_term_sps ≤ num_long_term_ref_pics_sps,
-                // and the total long-term reference count is bounded by the DPB
-                // (≤ 16). Reject out-of-range rather than computing
-                // `num_long_term_sps + num_long_term_pics` below — both are
-                // unbounded ue(v) (up to ~4.29e9) whose sum overflow-panics in
-                // debug/fuzz builds, wraps in release, and drives a huge loop.
-                // Bound each operand to 16 BEFORE summing so the addition in the
-                // loop bound below cannot itself overflow (num_lt_sps can be
-                // large if the SPS LT list was long).
                 if num_long_term_sps as usize > num_lt_sps
                     || num_long_term_sps > 16
                     || num_long_term_pics > 16
@@ -398,22 +408,51 @@ impl SliceHeader {
                 }
 
                 let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
+                let total_lt = num_long_term_sps + num_long_term_pics;
+                long_term_ref_pics.reserve(total_lt as usize);
+                let mut prev_delta_msb_cycle = 0u32;
 
-                for i in 0..(num_long_term_sps + num_long_term_pics) {
-                    if i < num_long_term_sps {
-                        // lt_idx_sps
-                        if num_lt_sps > 1 {
+                for i in 0..total_lt {
+                    let (poc_lsb_lt, used_by_curr_pic_lt) = if i < num_long_term_sps {
+                        let lt_idx_sps = if num_lt_sps > 1 {
                             let bits = ceil_log2(num_lt_sps as u32);
-                            reader.read_bits(bits)?;
+                            reader.read_bits(bits)? as usize
+                        } else {
+                            0
+                        };
+                        if lt_idx_sps >= num_lt_sps {
+                            return Err(at!(HevcError::InvalidBitstream(
+                                "lt_idx_sps out of range",
+                            )));
                         }
+                        (
+                            sps.long_term_ref_pics_sps.lt_ref_pic_poc_lsb[lt_idx_sps],
+                            sps.long_term_ref_pics_sps.used_by_curr_pic_lt[lt_idx_sps],
+                        )
                     } else {
-                        reader.read_bits(poc_bits)?; // poc_lsb_lt
-                        reader.read_bit()?; // used_by_curr_pic_lt_flag
-                    }
+                        let poc_lsb = reader.read_bits(poc_bits)?;
+                        let used = reader.read_bit()? != 0;
+                        (poc_lsb, used)
+                    };
                     let delta_poc_msb_present = reader.read_bit()? != 0;
-                    if delta_poc_msb_present {
-                        reader.read_ue()?; // delta_poc_msb_cycle_lt
-                    }
+                    let delta_poc_msb_cycle_lt = if delta_poc_msb_present {
+                        let delta = reader.read_ue()?;
+                        let cycle = if i == 0 || i == num_long_term_sps {
+                            delta
+                        } else {
+                            prev_delta_msb_cycle.wrapping_add(delta)
+                        };
+                        prev_delta_msb_cycle = cycle;
+                        cycle
+                    } else {
+                        0
+                    };
+                    long_term_ref_pics.push(refpic::LongTermRefPicEntry {
+                        poc_lsb_lt,
+                        used_by_curr_pic_lt,
+                        delta_poc_msb_present,
+                        delta_poc_msb_cycle_lt,
+                    });
                 }
             }
 
@@ -477,8 +516,12 @@ impl SliceHeader {
 
             // ref_pic_list_modification (H.265 7.3.6.2)
             if pps.lists_modification_present_flag {
-                let total_curr_pics =
-                    count_curr_pics(sps, short_term_ref_pic_set_idx, &inline_short_term_rps);
+                let total_curr_pics = count_curr_pics(
+                    sps,
+                    short_term_ref_pic_set_idx,
+                    &inline_short_term_rps,
+                    &long_term_ref_pics,
+                );
                 if total_curr_pics > 1 {
                     let mut mod_table = [[0u8; super::inter::MAX_NUM_REF_PICS]; 2];
                     let bits = ceil_log2(total_curr_pics).max(1);
@@ -675,6 +718,7 @@ impl SliceHeader {
                 entry_point_offsets,
                 short_term_ref_pic_set_idx,
                 inline_short_term_rps,
+                long_term_ref_pics,
                 slice_temporal_mvp_enabled_flag,
                 num_ref_idx_l0_active,
                 num_ref_idx_l1_active,
@@ -695,31 +739,43 @@ impl SliceHeader {
 
 /// Count the total number of reference pictures used by the current picture (NumPocTotalCurr).
 /// Used to determine ref_pic_list_modification entry bit width.
-fn count_curr_pics(sps: &Sps, rps_idx: u8, inline_rps: &Option<refpic::ShortTermRefPicSet>) -> u32 {
-    let rps = if let Some(rps) = inline_rps {
-        rps
+fn count_curr_pics(
+    sps: &Sps,
+    rps_idx: u8,
+    inline_rps: &Option<refpic::ShortTermRefPicSet>,
+    lt_pics: &[refpic::LongTermRefPicEntry],
+) -> u32 {
+    let mut count = 0u32;
+    let rps_opt = if let Some(rps) = inline_rps {
+        Some(rps)
     } else if (rps_idx as usize) < sps.short_term_rps.len() {
-        &sps.short_term_rps[rps_idx as usize]
+        Some(&sps.short_term_rps[rps_idx as usize])
     } else {
-        return 0;
+        None
     };
 
-    let mut count = 0u32;
-    for &used in rps
-        .used_by_curr_pic_s0
-        .iter()
-        .take(rps.num_negative_pics as usize)
-    {
-        if used {
-            count += 1;
+    if let Some(rps) = rps_opt {
+        for &used in rps
+            .used_by_curr_pic_s0
+            .iter()
+            .take(rps.num_negative_pics as usize)
+        {
+            if used {
+                count += 1;
+            }
+        }
+        for &used in rps
+            .used_by_curr_pic_s1
+            .iter()
+            .take(rps.num_positive_pics as usize)
+        {
+            if used {
+                count += 1;
+            }
         }
     }
-    for &used in rps
-        .used_by_curr_pic_s1
-        .iter()
-        .take(rps.num_positive_pics as usize)
-    {
-        if used {
+    for lt in lt_pics {
+        if lt.used_by_curr_pic_lt {
             count += 1;
         }
     }

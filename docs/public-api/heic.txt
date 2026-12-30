@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic.txt 216 lines (supported surface) | heic.features.txt 56 added (features: av1,backend-d3d11va,backend-external,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 465 lines (766 hidden + 0 excluded-feature)
+# files: heic.txt 217 lines (supported surface) | heic.features.txt 56 added (features: av1,backend-d3d11va,backend-external,backend-mediacodec,backend-mediafoundation,backend-rust,backend-vaapi,backend-videotoolbox,depth-corpus,fallible-alloc,fast-transpose,image,inventory,parallel,std,unci,zencodec) | heic.internal.txt 484 lines (795 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -17,15 +17,15 @@
 #   inherent methods                           40
 #   struct fields                              59
 #   enum variants                              51
-#   re-exports                                  8
+#   re-exports                                  9
 #   trait roster entries (type × trait)       102
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                      12
 #
 # per-module pub lines:
-#   (root)                          184
+#   (root)                          185
 
-## items (184 lines)
+## items (185 lines)
 
 pub mod heic
 pub use At
@@ -34,6 +34,7 @@ pub use Stop
 pub use StopReason
 pub use Unstoppable
 pub use VideoDecoder
+pub use VideoFrame
 pub use at
 pub use at
 #[non_exhaustive] pub enum AuxiliaryImageType

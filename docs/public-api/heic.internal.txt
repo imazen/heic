@@ -10,23 +10,23 @@
 ## summary
 #
 #   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        30
+#   pub types (struct/enum/trait/alias)        32
 #   pub consts/statics                         48
 #   free functions                             12
-#   inherent methods                           92
-#   struct fields                             206
+#   inherent methods                          105
+#   struct fields                             209
 #   enum variants                              30
 #   re-exports                                  1
-#   trait roster entries (type × trait)       140
+#   trait roster entries (type × trait)       144
 #   auto-trait-complete types                  16
-#   auto-trait exceptions                      12
+#   auto-trait exceptions                      13
 #
 # per-module pub lines:
-#   (root)                           11
+#   (root)                           12
 #   heif                            239
-#   hevc                            172
+#   hevc                            189
 
-## items (420 lines)
+## items (437 lines)
 
 #[non_exhaustive] pub enum heif::ItemType
 pub const heif::FourCC::AUXC: Self
@@ -143,9 +143,19 @@ pub fn heif::parse<'a>(&'a [u8], &dyn enough::Stop) -> Result<heif::HeifContaine
 pub fn hevc::ImageInfo::clone(&self) -> Self
 pub fn hevc::ImageInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn hevc::VideoDecoder::decode_annex_b(&mut self, &[u8]) -> hevc::Result<alloc::vec::Vec<heic_core::frame::DecodedFrame>>
-pub fn hevc::VideoDecoder::decode_nal(&mut self, &hevc::bitstream::NalUnit<'_>) -> hevc::Result<core::option::Option<heic_core::frame::DecodedFrame>>
-pub fn hevc::VideoDecoder::flush(&mut self)
+pub fn hevc::VideoDecoder::decode_annex_b_stop(&mut self, &[u8], &dyn enough::Stop) -> hevc::Result<alloc::vec::Vec<heic_core::frame::DecodedFrame>>
+pub fn hevc::VideoDecoder::flush(&mut self) -> hevc::Result<alloc::vec::Vec<hevc::VideoFrame>>
 pub fn hevc::VideoDecoder::new(usize) -> Self
+pub fn hevc::VideoDecoder::next_frame(&mut self) -> core::option::Option<hevc::VideoFrame>
+pub fn hevc::VideoDecoder::push_access_unit(&mut self, &[u8], core::option::Option<u8>, u64, &dyn enough::Stop) -> hevc::Result<()>
+pub fn hevc::VideoDecoder::push_hvcc_config(&mut self, &heif::HevcDecoderConfig, &dyn enough::Stop) -> hevc::Result<()>
+pub fn hevc::VideoDecoder::push_nal(&mut self, &[u8], u64, &dyn enough::Stop) -> hevc::Result<()>
+pub fn hevc::VideoDecoder::reset(&mut self)
+pub fn hevc::VideoDecoder::set_disable_loop_filters(&mut self, bool)
+pub fn hevc::VideoDecoder::set_mv_trace_next_inter(&mut self, bool)
+pub fn hevc::VideoDecoder::set_mv_trace_poc(&mut self, i32)
+pub fn hevc::VideoFrame::clone(&self) -> Self
+pub fn hevc::VideoFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn hevc::decode(&[u8]) -> hevc::Result<heic_core::frame::DecodedFrame>
 pub fn hevc::decode_with_config(&heif::HevcDecoderConfig, &[u8]) -> hevc::Result<heic_core::frame::DecodedFrame>
 pub fn hevc::decode_with_config_stop(&heif::HevcDecoderConfig, &[u8], &dyn enough::Stop) -> hevc::Result<heic_core::frame::DecodedFrame>
@@ -174,6 +184,9 @@ pub fn hevc::params::Sps::log2_ctb_size(&self) -> u8
 pub fn hevc::params::Sps::log2_max_tb_size(&self) -> u8
 pub fn hevc::params::Sps::log2_min_cb_size(&self) -> u8
 pub fn hevc::params::Sps::log2_min_tb_size(&self) -> u8
+pub fn hevc::params::Sps::max_dec_pic_buffering(&self) -> usize
+pub fn hevc::params::Sps::max_latency_pictures(&self) -> core::option::Option<u32>
+pub fn hevc::params::Sps::max_num_reorder_pics(&self) -> usize
 pub fn hevc::params::Sps::pic_height_in_ctbs(&self) -> u32
 pub fn hevc::params::Sps::pic_width_in_ctbs(&self) -> u32
 pub fn hevc::params::TileInfo::clone(&self) -> Self
@@ -183,9 +196,9 @@ pub fn hevc::params::Vps::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt
 pub fn hevc::params::parse_pps(&[u8]) -> hevc::Result<hevc::params::Pps>
 pub fn hevc::params::parse_sps(&[u8]) -> hevc::Result<hevc::params::Sps>
 pub fn hevc::params::parse_vps(&[u8]) -> hevc::Result<hevc::params::Vps>
-pub VideoDecoder::disable_loop_filters: bool
-pub VideoDecoder::mv_trace_next_inter: bool
-pub VideoDecoder::mv_trace_poc: i32
+pub VideoFrame::frame: alloc::rcs::arc::Arc<heic_core::frame::DecodedFrame>
+pub VideoFrame::poc: i32
+pub VideoFrame::tag: u64
 pub heif::AuxiliaryTypeProperty::aux_type: alloc::string::String
 pub heif::AuxiliaryTypeProperty::subtype_data: alloc::vec::Vec<u8>
 pub heif::Av1DecoderConfig::chroma_subsampling_x: bool
@@ -306,9 +319,9 @@ pub heif::UncompressedConfig::sampling_type: u8
 pub heif::UncompressedConfig::tile_align_size: u32
 pub hevc::ImageInfo::height: u32
 pub hevc::ImageInfo::width: u32
-pub hevc::VideoDecoder::disable_loop_filters: bool
-pub hevc::VideoDecoder::mv_trace_next_inter: bool
-pub hevc::VideoDecoder::mv_trace_poc: i32
+pub hevc::VideoFrame::frame: alloc::rcs::arc::Arc<heic_core::frame::DecodedFrame>
+pub hevc::VideoFrame::poc: i32
+pub hevc::VideoFrame::tag: u64
 pub hevc::params::PcmParams::log2_diff_max_min_pcm_luma_coding_block_size: u8
 pub hevc::params::PcmParams::log2_min_pcm_luma_coding_block_size_minus3: u8
 pub hevc::params::PcmParams::pcm_loop_filter_disabled_flag: bool
@@ -396,6 +409,9 @@ pub hevc::params::Sps::scaling_list_enabled_flag: bool
 pub hevc::params::Sps::separate_colour_plane_flag: bool
 pub hevc::params::Sps::short_term_rps: alloc::vec::Vec<hevc::refpic::ShortTermRefPicSet>
 pub hevc::params::Sps::sps_id: u8
+pub hevc::params::Sps::sps_max_dec_pic_buffering_minus1: alloc::vec::Vec<u8>
+pub hevc::params::Sps::sps_max_latency_increase_plus1: alloc::vec::Vec<u32>
+pub hevc::params::Sps::sps_max_num_reorder_pics: alloc::vec::Vec<u8>
 pub hevc::params::Sps::sps_temporal_mvp_enabled_flag: bool
 pub hevc::params::Sps::strong_intra_smoothing_enabled_flag: bool
 pub hevc::params::Sps::sub_layer_ordering_info_present_flag: bool
@@ -423,6 +439,7 @@ pub mod heif
 pub mod hevc
 pub mod hevc::params
 pub struct VideoDecoder [also: hevc]
+pub struct VideoFrame [also: hevc]
 pub struct heif::AuxiliaryTypeProperty
 pub struct heif::Av1DecoderConfig
 pub struct heif::CleanAperture
@@ -449,7 +466,7 @@ pub struct hevc::params::Vps
 pub type hevc::Result<T> = core::result::Result<T, whereat::at::At<HevcError>>
 pub use hevc::DecodedFrame
 
-## trait impls (32 types)
+## trait impls (33 types)
 
 Backend: TrivialClone
 DepthRepresentationType: TrivialClone
@@ -476,6 +493,7 @@ heif::UncompressedComponent: Clone, Debug, Forget, Move
 heif::UncompressedConfig: Clone, Debug, Forget, Move
 hevc::ImageInfo: Clone, Copy, Debug, Forget, Move, TrivialClone
 hevc::VideoDecoder: Forget, Move
+hevc::VideoFrame: Clone, Debug, Forget, Move
 hevc::params::PcmParams: Clone, Debug, Forget, Move
 hevc::params::Pps: Clone, Debug, Forget, Move
 hevc::params::ProfileTierLevel: Clone, Debug, Default, Forget, Move
@@ -495,7 +513,8 @@ heif::HevcDecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::Item: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::ItemProperty: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::UncompressedConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
-hevc::VideoDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+hevc::VideoDecoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+hevc::VideoFrame: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 hevc::params::Pps: !Freeze !Send !Sync !Unpin !UnwindSafe
 hevc::params::Sps: !Freeze !Send !Sync !Unpin !UnwindSafe
 hevc::params::TileInfo: !Freeze !Send !Sync !Unpin !UnwindSafe

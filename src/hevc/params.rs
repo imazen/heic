@@ -74,6 +74,12 @@ pub struct Sps {
     pub log2_max_pic_order_cnt_lsb_minus4: u8,
     /// Sub-layer ordering info present flag
     pub sub_layer_ordering_info_present_flag: bool,
+    /// Per-sub-layer `sps_max_dec_pic_buffering_minus1[i]` (H.265 7.4.3.2.1)
+    pub sps_max_dec_pic_buffering_minus1: Vec<u8>,
+    /// Per-sub-layer `sps_max_num_reorder_pics[i]` (H.265 7.4.3.2.1)
+    pub sps_max_num_reorder_pics: Vec<u8>,
+    /// Per-sub-layer `sps_max_latency_increase_plus1[i]` (H.265 7.4.3.2.1)
+    pub sps_max_latency_increase_plus1: Vec<u32>,
     /// Log2 min luma coding block size minus 3
     pub log2_min_luma_coding_block_size_minus3: u8,
     /// Log2 diff max min luma coding block size
@@ -194,6 +200,43 @@ impl Sps {
     /// Get log2 of max transform block size
     pub fn log2_max_tb_size(&self) -> u8 {
         self.log2_min_tb_size() + self.log2_diff_max_min_luma_transform_block_size
+    }
+
+    /// Maximum DPB buffering size for the highest sub-layer (`sps_max_dec_pic_buffering_minus1 + 1`).
+    pub fn max_dec_pic_buffering(&self) -> usize {
+        self.sps_max_dec_pic_buffering_minus1
+            .last()
+            .map(|&v| (v as usize) + 1)
+            .unwrap_or(1)
+            .clamp(1, 16)
+    }
+
+    /// Maximum number of reordered pictures for the highest sub-layer.
+    pub fn max_num_reorder_pics(&self) -> usize {
+        self.sps_max_num_reorder_pics
+            .last()
+            .map(|&v| v as usize)
+            .unwrap_or(0)
+            .min(16)
+    }
+
+    /// `SpsMaxLatencyPictures` for the highest sub-layer, or `None` when
+    /// `sps_max_latency_increase_plus1 == 0` (H.265 7-9).
+    pub fn max_latency_pictures(&self) -> Option<u32> {
+        let plus1 = self
+            .sps_max_latency_increase_plus1
+            .last()
+            .copied()
+            .unwrap_or(0);
+        if plus1 == 0 {
+            None
+        } else {
+            Some(
+                (self.max_num_reorder_pics() as u32)
+                    .saturating_add(plus1)
+                    .saturating_sub(1),
+            )
+        }
     }
 }
 
@@ -681,16 +724,38 @@ pub fn parse_sps(data: &[u8]) -> Result<Sps> {
 
     let sub_layer_ordering_info_present_flag = reader.read_bit()? != 0;
 
-    // Skip sub-layer ordering info
     let start = if sub_layer_ordering_info_present_flag {
         0
     } else {
         max_sub_layers_minus1
     };
-    for _ in start..=max_sub_layers_minus1 {
-        let _max_dec_pic_buffering_minus1 = reader.read_ue()?;
-        let _max_num_reorder_pics = reader.read_ue()?;
-        let _max_latency_increase_plus1 = reader.read_ue()?;
+    let count = (max_sub_layers_minus1 as usize) + 1;
+    let mut sps_max_dec_pic_buffering_minus1 = alloc::vec![0u8; count];
+    let mut sps_max_num_reorder_pics = alloc::vec![0u8; count];
+    let mut sps_max_latency_increase_plus1 = alloc::vec![0u32; count];
+    for i in start..=max_sub_layers_minus1 {
+        let max_dec_pic_buffering_minus1 = reader.read_ue()?;
+        let max_num_reorder_pics = reader.read_ue()?;
+        let max_latency_increase_plus1 = reader.read_ue()?;
+        if max_dec_pic_buffering_minus1 > 15 {
+            return Err(at!(HevcError::InvalidParameterSet {
+                kind: "SPS",
+                msg: alloc::format!(
+                    "sps_max_dec_pic_buffering_minus1={max_dec_pic_buffering_minus1} exceeds 15"
+                ),
+            }));
+        }
+        sps_max_dec_pic_buffering_minus1[i as usize] = max_dec_pic_buffering_minus1 as u8;
+        sps_max_num_reorder_pics[i as usize] = max_num_reorder_pics.min(16) as u8;
+        sps_max_latency_increase_plus1[i as usize] = max_latency_increase_plus1;
+    }
+    if !sub_layer_ordering_info_present_flag && max_sub_layers_minus1 > 0 {
+        let last = max_sub_layers_minus1 as usize;
+        for i in 0..last {
+            sps_max_dec_pic_buffering_minus1[i] = sps_max_dec_pic_buffering_minus1[last];
+            sps_max_num_reorder_pics[i] = sps_max_num_reorder_pics[last];
+            sps_max_latency_increase_plus1[i] = sps_max_latency_increase_plus1[last];
+        }
     }
 
     // Validate log2 block sizes against HEVC spec ranges.
@@ -980,6 +1045,9 @@ pub fn parse_sps(data: &[u8]) -> Result<Sps> {
         bit_depth_chroma_minus8,
         log2_max_pic_order_cnt_lsb_minus4,
         sub_layer_ordering_info_present_flag,
+        sps_max_dec_pic_buffering_minus1,
+        sps_max_num_reorder_pics,
+        sps_max_latency_increase_plus1,
         log2_min_luma_coding_block_size_minus3,
         log2_diff_max_min_luma_coding_block_size,
         log2_min_luma_transform_block_size_minus2,

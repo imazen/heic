@@ -6,6 +6,7 @@
 //! - PU: Prediction Unit (for motion/intra prediction)
 //! - TU: Transform Unit (for residual coding)
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
@@ -331,9 +332,10 @@ pub struct SliceContext<'a> {
     /// Reference picture lists (constructed from slice header + DPB)
     pub ref_pic_lists: RefPicLists,
     /// Reference frames from DPB (indexed by DPB slot, not ref list index).
+    /// Shared via [`Arc`] so reference setup never clones pixel planes.
     /// Empty for I-slices. For P/B, populated by VideoDecoder before decode.
-    pub ref_frames: Vec<Option<DecodedFrame>>,
-    /// Collocated frame data for temporal MVP (owned copy from DPB)
+    pub ref_frames: Vec<Option<Arc<DecodedFrame>>>,
+    /// Collocated frame data for temporal MVP (Arc-shared from DPB)
     pub collocated_data: Option<OwnedCollocatedFrame>,
 
     /// First luma row of a row-aligned independent slice in an untiled picture.
@@ -348,12 +350,12 @@ pub struct SliceContext<'a> {
     tile_row_bd: Vec<u32>,
 }
 
-/// Owned collocated frame data for temporal MVP (copied from DPB entry)
+/// Shared collocated frame data for temporal MVP (Arc-shared from DPB entry)
 pub struct OwnedCollocatedFrame {
     /// Motion vectors
-    pub mv_info: Vec<PbMotion>,
+    pub mv_info: Arc<[PbMotion]>,
     /// Prediction modes
-    pub pred_mode: Vec<PredMode>,
+    pub pred_mode: Arc<[PredMode]>,
     /// PU stride
     pub pu_stride: u32,
     /// Min PU size
@@ -362,6 +364,8 @@ pub struct OwnedCollocatedFrame {
     pub poc: i32,
     /// Reference POCs from this frame's slice
     pub ref_poc: [[i32; inter::MAX_NUM_REF_PICS]; 2],
+    /// Whether each reference in `ref_poc` was a long-term reference
+    pub ref_is_long_term: [[bool; inter::MAX_NUM_REF_PICS]; 2],
 }
 
 /// Maps that persist across slices within the same picture.
@@ -1585,14 +1589,19 @@ impl<'a> SliceContext<'a> {
         if xu >= self.sps.pic_width_in_luma_samples || yu >= self.picture_height {
             return false;
         }
+        let ctb_size = self.sps.ctb_size();
+        let nb_ctb_x = xu / ctb_size;
+        let nb_ctb_y = yu / ctb_size;
         // Tile boundary check: neighbor must be in the same tile as current CTB
         if self.pps.tiles_enabled_flag {
-            let ctb_size = self.sps.ctb_size();
-            let nb_ctb_x = xu / ctb_size;
-            let nb_ctb_y = yu / ctb_size;
             if get_tile_id(&self.tile_col_bd, &self.tile_row_bd, nb_ctb_x, nb_ctb_y)
                 != get_tile_id(&self.tile_col_bd, &self.tile_row_bd, self.ctb_x, self.ctb_y)
             {
+                return false;
+            }
+        } else if self.header.slice_segment_address > 0 {
+            let nb_addr = nb_ctb_y * self.sps.pic_width_in_ctbs() + nb_ctb_x;
+            if nb_addr < self.header.slice_segment_address {
                 return false;
             }
         }
@@ -3206,6 +3215,7 @@ impl<'a> SliceContext<'a> {
             min_pu_size: data.min_pu_size,
             poc: data.poc,
             ref_poc: data.ref_poc,
+            ref_is_long_term: data.ref_is_long_term,
         })
     }
 
@@ -3224,6 +3234,18 @@ impl<'a> SliceContext<'a> {
             all_before
         };
 
+        let tile_bounds = if self.pps.tiles_enabled_flag {
+            let curr_tile_id =
+                get_tile_id(&self.tile_col_bd, &self.tile_row_bd, self.ctb_x, self.ctb_y);
+            Some((
+                self.tile_col_bd.as_slice(),
+                self.tile_row_bd.as_slice(),
+                curr_tile_id,
+            ))
+        } else {
+            None
+        };
+
         MvContext {
             mv_info: &self.mv_info,
             pred_mode: &self.pred_mode_map,
@@ -3237,6 +3259,9 @@ impl<'a> SliceContext<'a> {
             log2_parallel_merge_level: self.pps.log2_parallel_merge_level_minus2 + 2,
             collocated: col,
             ctb_size: self.sps.ctb_size(),
+            slice_start_ctb: self.header.slice_segment_address,
+            pic_width_in_ctbs: self.sps.pic_width_in_ctbs(),
+            tile_bounds,
             no_backward_pred_flag,
             collocated_from_l0_flag: self.header.collocated_from_l0_flag,
         }
@@ -3346,7 +3371,7 @@ impl<'a> SliceContext<'a> {
             if *dpb_idx < 0 {
                 return None;
             }
-            self.ref_frames.get(*dpb_idx as usize)?.as_ref()
+            self.ref_frames.get(*dpb_idx as usize)?.as_deref()
         };
 
         let ref_l0 = get_ref_frame(0);
@@ -3372,6 +3397,8 @@ impl<'a> SliceContext<'a> {
         }
 
         let is_bi = motion.pred_flag[0] && motion.pred_flag[1];
+        let wt = self.header.pred_weight_table.as_ref();
+        let hi_prec = self.sps.high_precision_offsets_enabled_flag;
 
         // Luma MC — use stack buffers (max 64x64 = 4096 samples)
         let mut pred_l0_buf = [0i16; 4096];
@@ -3385,16 +3412,49 @@ impl<'a> SliceContext<'a> {
         {
             mc::mc_luma(r0, motion.mv[0], &blk, pred0, true, scratch);
             mc::mc_luma(r1, motion.mv[1], &blk, pred1, true, scratch);
-            mc::blend_bi(pred0, pred1, &mut frame.y_plane, frame.width as usize, &blk);
-        } else {
-            let (ref_frame, mv) = if motion.pred_flag[0] {
-                (ref_l0, motion.mv[0])
+            if let Some(wt) = wt {
+                let i0 = motion.ref_idx[0] as usize;
+                let i1 = motion.ref_idx[1] as usize;
+                mc::blend_weighted_bi(
+                    pred0,
+                    pred1,
+                    &mut frame.y_plane,
+                    frame.width as usize,
+                    &blk,
+                    wt.luma_log2_weight_denom,
+                    wt.luma_weight[0][i0],
+                    wt.luma_offset[0][i0],
+                    wt.luma_weight[1][i1],
+                    wt.luma_offset[1][i1],
+                    hi_prec,
+                );
             } else {
-                (ref_l1, motion.mv[1])
+                mc::blend_bi(pred0, pred1, &mut frame.y_plane, frame.width as usize, &blk);
+            }
+        } else {
+            let (list, ref_frame, mv) = if motion.pred_flag[0] {
+                (0usize, ref_l0, motion.mv[0])
+            } else {
+                (1usize, ref_l1, motion.mv[1])
             };
             if let Some(rf) = ref_frame {
-                mc::mc_luma(rf, mv, &blk, pred0, false, scratch);
-                mc::blend_uni(pred0, &mut frame.y_plane, frame.width as usize, &blk);
+                if let Some(wt) = wt {
+                    let ri = motion.ref_idx[list] as usize;
+                    mc::mc_luma(rf, mv, &blk, pred0, true, scratch);
+                    mc::blend_weighted_uni(
+                        pred0,
+                        &mut frame.y_plane,
+                        frame.width as usize,
+                        &blk,
+                        wt.luma_log2_weight_denom,
+                        wt.luma_weight[list][ri],
+                        wt.luma_offset[list][ri],
+                        hi_prec,
+                    );
+                } else {
+                    mc::mc_luma(rf, mv, &blk, pred0, false, scratch);
+                    mc::blend_uni(pred0, &mut frame.y_plane, frame.width as usize, &blk);
+                }
             }
         }
 
@@ -3418,8 +3478,8 @@ impl<'a> SliceContext<'a> {
                 bit_depth: self.sps.bit_depth_c(),
             };
             let cbuf_size = (cpw * cph) as usize;
-            let mut cpred0 = [0i16; 1024];
-            let mut cpred1 = [0i16; 1024];
+            let mut cpred0 = [0i16; 4096];
+            let mut cpred1 = [0i16; 4096];
 
             for c_idx in 0..2u8 {
                 let mc_one = |rf: &DecodedFrame,
@@ -3445,23 +3505,58 @@ impl<'a> SliceContext<'a> {
                     if let (Some(r0), Some(r1)) = (ref_l0, ref_l1) {
                         mc_one(r0, motion.mv[0], &mut cpred0[..cbuf_size], true, scratch);
                         mc_one(r1, motion.mv[1], &mut cpred1[..cbuf_size], true, scratch);
-                        mc::blend_bi(
-                            &cpred0[..cbuf_size],
-                            &cpred1[..cbuf_size],
-                            plane_mut,
-                            plane_stride,
-                            &cblk,
-                        );
+                        if let Some(wt) = wt {
+                            let i0 = motion.ref_idx[0] as usize;
+                            let i1 = motion.ref_idx[1] as usize;
+                            let ci = c_idx as usize;
+                            mc::blend_weighted_bi(
+                                &cpred0[..cbuf_size],
+                                &cpred1[..cbuf_size],
+                                plane_mut,
+                                plane_stride,
+                                &cblk,
+                                wt.chroma_log2_weight_denom,
+                                wt.chroma_weight[0][i0][ci],
+                                wt.chroma_offset[0][i0][ci],
+                                wt.chroma_weight[1][i1][ci],
+                                wt.chroma_offset[1][i1][ci],
+                                hi_prec,
+                            );
+                        } else {
+                            mc::blend_bi(
+                                &cpred0[..cbuf_size],
+                                &cpred1[..cbuf_size],
+                                plane_mut,
+                                plane_stride,
+                                &cblk,
+                            );
+                        }
                     }
                 } else {
-                    let (rf, mv) = if motion.pred_flag[0] {
-                        (ref_l0, motion.mv[0])
+                    let (list, rf, mv) = if motion.pred_flag[0] {
+                        (0usize, ref_l0, motion.mv[0])
                     } else {
-                        (ref_l1, motion.mv[1])
+                        (1usize, ref_l1, motion.mv[1])
                     };
                     if let Some(rf) = rf {
-                        mc_one(rf, mv, &mut cpred0[..cbuf_size], false, scratch);
-                        mc::blend_uni(&cpred0[..cbuf_size], plane_mut, plane_stride, &cblk);
+                        if let Some(wt) = wt {
+                            let ri = motion.ref_idx[list] as usize;
+                            let ci = c_idx as usize;
+                            mc_one(rf, mv, &mut cpred0[..cbuf_size], true, scratch);
+                            mc::blend_weighted_uni(
+                                &cpred0[..cbuf_size],
+                                plane_mut,
+                                plane_stride,
+                                &cblk,
+                                wt.chroma_log2_weight_denom,
+                                wt.chroma_weight[list][ri][ci],
+                                wt.chroma_offset[list][ri][ci],
+                                hi_prec,
+                            );
+                        } else {
+                            mc_one(rf, mv, &mut cpred0[..cbuf_size], false, scratch);
+                            mc::blend_uni(&cpred0[..cbuf_size], plane_mut, plane_stride, &cblk);
+                        }
                     }
                 }
             }
