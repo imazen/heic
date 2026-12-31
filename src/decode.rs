@@ -1044,24 +1044,28 @@ fn decode_av1_item(
 
     check_stop(stop)?;
 
-    // Set rav1d frame_size_limit from user limits so the decoder rejects
-    // oversized frames during OBU parsing, before allocating pixel buffers.
-    // Set rav1d frame_size_limit from user limits
+    // Set rav1d frame_size_limit and max_picture_bytes from user limits so
+    // oversized frames are rejected during OBU parsing, before allocating
+    // pixel buffers.
     let mut settings = Settings::default();
     if let Some(max_pixels) = limits.max_pixels {
         settings.frame_size_limit = max_pixels.min(u32::MAX as u64) as u32;
     }
-    let mut decoder = Decoder::with_settings(settings).map_err(|e| {
-        at!(HeicError::InvalidData(match e.error() {
-            rav1d_safe::Error::OutOfMemory => "AV1 decoder init: out of memory",
-            _ => "AV1 decoder initialization failed",
-        }))
-    })?;
+    if let Some(max_mem) = limits.max_memory_bytes {
+        settings.max_picture_bytes = usize::try_from(max_mem).ok();
+    }
+    let map_av1_err = |e: whereat::At<rav1d_safe::Error>, fallback: &'static str| match e.error() {
+        rav1d_safe::Error::OutOfMemory => at!(HeicError::OutOfMemory),
+        rav1d_safe::Error::Cancelled(reason) => at!(HeicError::Cancelled(*reason)),
+        _ => at!(HeicError::InvalidData(fallback)),
+    };
+    let mut decoder = Decoder::with_settings(settings)
+        .map_err(|e| map_av1_err(e, "AV1 decoder initialization failed"))?;
 
     // Feed the OBU data
     let frame_opt = decoder
         .decode(&obu_data)
-        .map_err(|_| at!(HeicError::InvalidData("AV1 decode failed")))?;
+        .map_err(|e| map_av1_err(e, "AV1 decode failed"))?;
 
     // Get the frame — it may come from decode() or flush()
     let frame = if let Some(f) = frame_opt {
@@ -1070,7 +1074,7 @@ fn decode_av1_item(
         // Try flushing to get buffered frames
         let flushed = decoder
             .flush()
-            .map_err(|_| at!(HeicError::InvalidData("AV1 flush failed")))?;
+            .map_err(|e| map_av1_err(e, "AV1 flush failed"))?;
         flushed
             .into_iter()
             .next()
