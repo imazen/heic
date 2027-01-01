@@ -72,6 +72,8 @@ impl FourCC {
     pub const AV1C: Self = Self(*b"av1C");
     /// Uncompressed codec configuration (ISO 23001-17)
     pub const UNCC: Self = Self(*b"uncC");
+    /// Component definition box (ISO 23001-17)
+    pub(crate) const CMPD: Self = Self(*b"cmpd");
     /// Generic compression configuration (ISO 23001-17)
     pub const CMPC: Self = Self(*b"cmpC");
 

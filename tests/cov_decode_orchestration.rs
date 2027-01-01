@@ -560,18 +560,28 @@ fn uncompressed_heif_decodes_with_expected_dims() {
             w as usize * h as usize * 4,
             "{rel}: RGBA8 buffer length",
         );
-        // Synthesized uncompressed test images are opaque: alpha must be
-        // filled to 255 for every pixel (a real check on the alpha write,
-        // verified true for every fixture in `UNCI_FILES`).
-        assert!(
-            out.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
-            "{rel}: opaque source must have alpha == 255 everywhere",
-        );
-        // The monochrome `_M` fixtures are a single flat gray by design; the
-        // RGB / YUV fixtures carry a multi-color test pattern.
+        // Non-alpha uncompressed sources must fill alpha with 255; alpha-bearing
+        // sources (e.g. R8G8B8A8) must preserve real non-constant alpha values.
+        if info.has_alpha {
+            assert!(
+                out.data.as_chunks::<4>().0.iter().any(|px| px[3] != 255),
+                "{rel}: alpha-bearing source must preserve non-opaque alpha values",
+            );
+        } else {
+            assert!(
+                out.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                "{rel}: opaque source must have alpha == 255 everywhere",
+            );
+        }
+        // The monochrome `_M` fixtures carry 4 distinct grayscale levels (verified
+        // pixel-for-pixel against libheif `heif-dec`); the RGB/YUV fixtures carry
+        // multi-color bars.
         let distinct = distinct_pixels(&out.data, 4, out.data.len() / 4);
         if rel.contains("_M.heif") {
-            assert_eq!(distinct, 1, "{rel}: monochrome fixture is a flat fill");
+            assert_eq!(
+                distinct, 4,
+                "{rel}: monochrome fixture has 4 grayscale levels (verified against heif-dec)"
+            );
         } else {
             assert!(
                 distinct >= 2,

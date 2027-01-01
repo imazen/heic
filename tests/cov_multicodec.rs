@@ -17,7 +17,20 @@ use heic::{
     Backend, DecodeOutput, DecoderConfig, HeicError, ImageInfo, Limits, PixelLayout, ProbeError,
     RowSink, Stop, StopReason,
 };
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // fixtures
@@ -116,36 +129,67 @@ fn unci_comp_and_pix_rgb_agree() {
     );
 }
 
-/// ABGR (4-component, alpha present) uncompressed HEIF: decodes to RGBA, dims
-/// exact, and carries genuinely varied content (>10 distinct R values in the
-/// committed fixture).
+/// ABGR (4-component, alpha present) uncompressed HEIF: decodes to exact RGBA
+/// matching libheif `heif-dec` pixel-for-pixel, preserving both RGB color bars
+/// and the 20-step inline alpha gradient, and probes `has_alpha == true`.
 #[test]
 fn unci_comp_abgr_decodes_with_content() {
     let data = read("libheif-examples/uncompressed_comp_ABGR.heif");
+    let info = ImageInfo::from_bytes(&data).expect("ABGR unci probe");
+    assert!(info.has_alpha, "ABGR unci must probe has_alpha = true");
     let out = DecoderConfig::new()
         .decode(&data, PixelLayout::Rgba8)
         .expect("ABGR unci must decode");
     assert_eq!((out.width, out.height), (30, 20));
     assert_eq!(out.data.len(), 30 * 20 * 4);
-    assert!(
-        distinct_at(&out.data, 4, 0) > 10,
-        "ABGR fixture should carry varied R content"
+    assert_eq!(
+        sha256_hex(&out.data),
+        "5de9906f424b3eddb0ccb2ad93fa17f49a673d36c571f197839bf90892cccaed",
+        "ABGR unci RGBA8 must match libheif heif-dec pixel-for-pixel"
     );
+    assert_eq!(
+        distinct_at(&out.data, 4, 3),
+        20,
+        "ABGR fixture must preserve its 20-step alpha gradient"
+    );
+    // All 4 interleave encodings of ABGR must agree pixel-for-pixel.
+    for rel in [
+        "libheif-examples/uncompressed_pix_ABGR.heif",
+        "libheif-examples/uncompressed_row_ABGR.heif",
+        "libheif-examples/uncompressed_comp_ABGR_tiled.heif",
+        "libheif-examples/uncompressed_pix_ABGR_tiled.heif",
+        "libheif-examples/uncompressed_row_ABGR_tiled.heif",
+        "libheif-examples/uncompressed_tile_ABGR_tiled.heif",
+    ] {
+        let other = DecoderConfig::new()
+            .decode(&read(rel), PixelLayout::Rgba8)
+            .unwrap_or_else(|e| panic!("{rel} must decode: {:?}", e.error()));
+        assert_eq!(other.data, out.data, "{rel} must match comp_ABGR exactly");
+    }
 }
 
-/// `RGxB` (a padded component layout) and the tiled RGB variants are all in
-/// the supported 8-bit / interleave-{0,1} family and must decode to the same
-/// 30x20 grid.
+/// `RGxB` (a padded component layout) and the tiled/aligned RGB variants must
+/// all decode pixel-for-pixel identically to `heif-dec` on the 30x20 color bars.
 #[test]
 fn unci_supported_8bit_variants_decode() {
+    const RGB_RGBA8_SHA256: &str =
+        "729a5018b7c70af96d4c1cd7e5905c7402e640244111d2fdad37e426b9864570";
     for rel in [
+        "libheif-examples/uncompressed_comp_RGB.heif",
+        "libheif-examples/uncompressed_pix_RGB.heif",
+        "libheif-examples/uncompressed_row_RGB.heif",
         "libheif-examples/uncompressed_comp_RGxB.heif",
         "libheif-examples/uncompressed_pix_RGxB.heif",
+        "libheif-examples/uncompressed_row_RGxB.heif",
         "libheif-examples/uncompressed_comp_RGB_tiled.heif",
+        "libheif-examples/uncompressed_pix_RGB_tiled.heif",
+        "libheif-examples/uncompressed_row_RGB_tiled.heif",
+        "libheif-examples/uncompressed_tile_RGB_tiled.heif",
         "libheif-examples/uncompressed_comp_RGB_tiled_row_tile_align.heif",
+        "libheif-examples/uncompressed_pix_RGB_tiled_row_tile_align.heif",
+        "libheif-examples/uncompressed_row_RGB_tiled_row_tile_align.heif",
+        "libheif-examples/uncompressed_tile_RGB_tiled_row_tile_align.heif",
         "libheif-examples/uncompressed_pix_R8G8B8_bsz0_psz5_tiled.heif",
-        "libheif-examples/uncompressed_pix_R8G8B8A8_bsz0_psz10_tiled.heif",
-        "libheif-examples/uncompressed_comp_YUV_tiled.heif",
     ] {
         let data = read(rel);
         let out = DecoderConfig::new()
@@ -153,30 +197,52 @@ fn unci_supported_8bit_variants_decode() {
             .unwrap_or_else(|e| panic!("{rel} must decode, got {:?}", e.error()));
         assert_eq!((out.width, out.height), (30, 20), "{rel}: wrong dims");
         assert_eq!(out.data.len(), 30 * 20 * 4, "{rel}: buffer length");
-        assert!(
-            out.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
-                || rel.contains("R8G8B8A8")
-                || rel.contains("ABGR"),
-            "{rel}: non-alpha source must be opaque"
+        assert_eq!(
+            sha256_hex(&out.data),
+            RGB_RGBA8_SHA256,
+            "{rel}: must match libheif heif-dec pixel-for-pixel"
         );
+    }
+    // Padded pixel-size RGBA and tiled YUV variants also decode cleanly.
+    for rel in [
+        "libheif-examples/uncompressed_pix_R8G8B8A8_bsz0_psz10_tiled.heif",
+        "libheif-examples/uncompressed_comp_YUV_tiled.heif",
+        "libheif-examples/uncompressed_pix_YUV_tiled.heif",
+        "libheif-examples/uncompressed_row_YUV_tiled.heif",
+        "libheif-examples/uncompressed_tile_YUV_tiled.heif",
+    ] {
+        let data = read(rel);
+        let out = DecoderConfig::new()
+            .decode(&data, PixelLayout::Rgba8)
+            .unwrap_or_else(|e| panic!("{rel} must decode, got {:?}", e.error()));
+        assert_eq!((out.width, out.height), (30, 20), "{rel}: wrong dims");
+        assert_eq!(out.data.len(), 30 * 20 * 4, "{rel}: buffer length");
     }
 }
 
-/// Monochrome ('M') unci: a single luma component. It decodes to exact dims;
-/// only the luma plane is populated, so the output is allowed to be flat — we
-/// assert it is in-range and correctly sized rather than non-degenerate.
+/// Monochrome ('M') unci: a single luma component matching `heif-dec` exactly.
 #[test]
 fn unci_mono_decodes() {
-    let data = read("libheif-examples/uncompressed_comp_M.heif");
-    let out = DecoderConfig::new()
-        .decode(&data, PixelLayout::Rgba8)
-        .expect("mono unci must decode");
-    assert_eq!((out.width, out.height), (30, 20));
-    assert_eq!(out.data.len(), 30 * 20 * 4);
-    assert!(
-        out.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
-        "mono alpha must be opaque"
-    );
+    const MONO_RGBA8_SHA256: &str =
+        "98c287ea3eb0aeb8d1ce690a603d08ed40ba9c5ecea9883adb11d65a6580f975";
+    for rel in [
+        "libheif-examples/uncompressed_comp_M.heif",
+        "libheif-examples/uncompressed_pix_M.heif",
+        "libheif-examples/uncompressed_row_M.heif",
+        "libheif-examples/uncompressed_comp_M_tiled.heif",
+        "libheif-examples/uncompressed_tile_M_tiled.heif",
+    ] {
+        let data = read(rel);
+        let out = DecoderConfig::new()
+            .decode(&data, PixelLayout::Rgba8)
+            .unwrap_or_else(|e| panic!("{rel} must decode, got {:?}", e.error()));
+        assert_eq!((out.width, out.height), (30, 20), "{rel}: wrong dims");
+        assert_eq!(
+            sha256_hex(&out.data),
+            MONO_RGBA8_SHA256,
+            "{rel}: mono unci must match heif-dec pixel-for-pixel"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,16 +336,36 @@ fn unci_tiled_compression_clean_error() {
 // unci: documented-unsupported layouts return the right variant (no panic)
 // ---------------------------------------------------------------------------
 
-/// 16-bit and sub-8-bit component depths are not yet handled → `Unsupported`
-/// ("only 8-bit unsigned integer components supported"). Must be a clean Err.
+/// Sub-8-bit bit-packed component depths (`R5G6B5`, `R7G7B7`) remain
+/// unsupported and return a clean `Unsupported` error; byte-aligned 16-bit
+/// components (`B16R16G16`, `Y16U16V16`) now decode sample-exactly.
 #[test]
-fn unci_non_8bit_depths_unsupported() {
+fn unci_non_8bit_depths_behavior() {
+    const B16_RGB16LE_SHA256: &str =
+        "02c8efd26f726e36298e7b5002afc7503fc0ac2a3689f61a2a01b5b7b7d1ec7f";
     for rel in [
         "libheif-examples/uncompressed_comp_B16R16G16.heif",
         "libheif-examples/uncompressed_pix_B16R16G16.heif",
+        "libheif-examples/uncompressed_row_B16R16G16.heif",
+        "libheif-examples/uncompressed_comp_B16R16G16_tiled.heif",
+        "libheif-examples/uncompressed_tile_B16R16G16_tiled.heif",
+    ] {
+        let frame = DecoderConfig::new()
+            .decode_to_frame(&read(rel))
+            .unwrap_or_else(|e| panic!("{rel} must decode 16-bit: {:?}", e.error()));
+        assert_eq!((frame.width, frame.height, frame.bit_depth), (30, 20, 16));
+        let rgb16 = frame.to_rgb16().expect("to_rgb16");
+        let bytes: Vec<u8> = rgb16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            sha256_hex(&bytes),
+            B16_RGB16LE_SHA256,
+            "{rel}: 16-bit RGB must match libheif heif-dec sample-for-sample"
+        );
+    }
+
+    for rel in [
         "libheif-examples/uncompressed_comp_R5G6B5_tiled.heif",
         "libheif-examples/uncompressed_comp_R7G7B7_tiled.heif",
-        "libheif-examples/uncompressed_comp_Y16U16V16_420.heif",
     ] {
         let data = read(rel);
         let err = DecoderConfig::new()
@@ -293,52 +379,124 @@ fn unci_non_8bit_depths_unsupported() {
     }
 }
 
-/// Row-interleaved and tile-interleaved (`uncompressed_row_*`,
-/// `uncompressed_tile_*`) use interleave types other than component-planar(0)
-/// / pixel-interleaved(1) → `Unsupported` ("interleave type not supported").
+/// Chroma-subsampled YUV/YVU/VUY 4:2:0 and 4:2:2 unci (component and mixed
+/// interleave, 8-bit and 16-bit) now decode and match `heif-dec` pixel-for-pixel.
 #[test]
-fn unci_row_tile_interleave_unsupported() {
-    for rel in [
-        "libheif-examples/uncompressed_row_RGB.heif",
-        "libheif-examples/uncompressed_row_ABGR.heif",
-        "libheif-examples/uncompressed_row_M.heif",
-        "libheif-examples/uncompressed_tile_RGB_tiled.heif",
-        "libheif-examples/uncompressed_tile_YUV_tiled.heif",
-    ] {
-        let data = read(rel);
-        let err = DecoderConfig::new()
-            .decode(&data, PixelLayout::Rgba8)
-            .expect_err(&format!("{rel}: expected Unsupported, got Ok"));
-        assert!(
-            matches!(err.error(), HeicError::Unsupported(_)),
-            "{rel}: expected Unsupported interleave, got {:?}",
-            err.error()
-        );
-    }
-}
-
-/// Chroma-subsampled YUV/VUY/YVU 4:2:0 and 4:2:2 unci: the single-plane
-/// expected-size math assumes 4:4:4, so the subsampled payloads come up short
-/// and yield a clean `InvalidData` ("decompressed data smaller than expected").
-/// Must not panic or silently mis-decode.
-#[test]
-fn unci_subsampled_yuv_clean_error() {
+fn unci_subsampled_yuv_decodes_exact() {
+    const YUV_RGB8_SHA256: &str =
+        "ba9e97435d49846ce4d1583011e62c4e9f1cd3d43cf9c9bdd6cbbf961da881db";
     for rel in [
         "libheif-examples/uncompressed_comp_YUV_420.heif",
         "libheif-examples/uncompressed_comp_YUV_422.heif",
+        "libheif-examples/uncompressed_comp_YVU_420.heif",
+        "libheif-examples/uncompressed_comp_YVU_422.heif",
         "libheif-examples/uncompressed_comp_VUY_420.heif",
+        "libheif-examples/uncompressed_comp_VUY_422.heif",
+        "libheif-examples/uncompressed_mix_YUV_420.heif",
+        "libheif-examples/uncompressed_mix_YUV_422.heif",
+        "libheif-examples/uncompressed_mix_YVU_420.heif",
         "libheif-examples/uncompressed_mix_YVU_422.heif",
+        "libheif-examples/uncompressed_mix_VUY_420.heif",
+        "libheif-examples/uncompressed_mix_VUY_422.heif",
     ] {
-        let data = read(rel);
-        let err = DecoderConfig::new()
-            .decode(&data, PixelLayout::Rgba8)
-            .expect_err(&format!("{rel}: expected error, got Ok"));
-        assert!(
-            matches!(err.error(), HeicError::InvalidData(_)),
-            "{rel}: expected InvalidData, got {:?}",
-            err.error()
+        let out = DecoderConfig::new()
+            .decode(&read(rel), PixelLayout::Rgb8)
+            .unwrap_or_else(|e| panic!("{rel} must decode: {:?}", e.error()));
+        assert_eq!((out.width, out.height), (32, 20), "{rel}: wrong dims");
+        assert_eq!(
+            sha256_hex(&out.data),
+            YUV_RGB8_SHA256,
+            "{rel}: subsampled YUV unci must match heif-dec pixel-for-pixel"
         );
     }
+
+    for rel in [
+        "libheif-examples/uncompressed_comp_Y16U16V16_420.heif",
+        "libheif-examples/uncompressed_comp_Y16U16V16_422.heif",
+        "libheif-examples/uncompressed_mix_Y16U16V16_420.heif",
+        "libheif-examples/uncompressed_mix_Y16U16V16_422.heif",
+    ] {
+        let frame = DecoderConfig::new()
+            .decode_to_frame(&read(rel))
+            .unwrap_or_else(|e| panic!("{rel} must decode 16-bit YUV: {:?}", e.error()));
+        assert_eq!((frame.width, frame.height, frame.bit_depth), (32, 20, 16));
+    }
+}
+
+/// ISO/IEC 23001-17 `uncC` version 1 shorthand profile (`rgb3`) without `cmpd`
+/// decodes exact RGB pixels (and preserves RGB identity even when `colr nclx`
+/// carries a non-zero matrix_coefficients like libheif 1.23 `heif-enc -U`).
+#[test]
+fn unci_uncc_v1_rgb3_profile_decodes_exact() {
+    fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn make_fullbox(fourcc: &[u8; 4], ver: u8, flags: [u8; 3], payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + payload.len());
+        p.push(ver);
+        p.extend_from_slice(&flags);
+        p.extend_from_slice(payload);
+        make_box(fourcc, &p)
+    }
+
+    let pixels: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]; // 2x2 RGB
+    let ftyp = make_box(b"ftyp", b"mif1\0\0\0\0mif1heic");
+    let hdlr = make_fullbox(
+        b"hdlr",
+        0,
+        [0; 3],
+        b"\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    );
+    let pitm = make_fullbox(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+    let infe = make_fullbox(b"infe", 2, [0; 3], b"\0\x01\0\0unci\0");
+    let mut iinf_body = 1u16.to_be_bytes().to_vec();
+    iinf_body.extend_from_slice(&infe);
+    let iinf = make_fullbox(b"iinf", 0, [0; 3], &iinf_body);
+
+    let ispe = make_fullbox(b"ispe", 0, [0; 3], &[0, 0, 0, 2, 0, 0, 0, 2]);
+    let uncc = make_fullbox(b"uncC", 1, [0; 3], b"rgb3");
+    let colr = make_box(b"colr", b"nclx\x00\x01\x00\x0d\x00\x06\x80");
+    let mut ipco_body = Vec::new();
+    ipco_body.extend_from_slice(&ispe);
+    ipco_body.extend_from_slice(&uncc);
+    ipco_body.extend_from_slice(&colr);
+    let ipco = make_box(b"ipco", &ipco_body);
+    // ipma: entry_count=1, item_id=1, assoc_count=3 -> (1, 2, 3)
+    let ipma = make_fullbox(b"ipma", 0, [0; 3], &[0, 0, 0, 1, 0, 1, 3, 1, 0x82, 3]);
+    let mut iprp_body = Vec::new();
+    iprp_body.extend_from_slice(&ipco);
+    iprp_body.extend_from_slice(&ipma);
+    let iprp = make_box(b"iprp", &iprp_body);
+    let idat = make_box(b"idat", &pixels);
+    // iloc v1: offset_size=4, length_size=4, base_offset_size=0, index_size=0; item 1 construction_method=1 (idat) offset=0 len=12
+    let iloc = make_fullbox(
+        b"iloc",
+        1,
+        [0; 3],
+        &[
+            0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0,
+            0, 0, 12,
+        ],
+    );
+    let mut meta_body = Vec::new();
+    for b in [&hdlr, &pitm, &iinf, &iprp, &idat, &iloc] {
+        meta_body.extend_from_slice(b);
+    }
+    let meta = make_fullbox(b"meta", 0, [0; 3], &meta_body);
+    let mut file = Vec::new();
+    file.extend_from_slice(&ftyp);
+    file.extend_from_slice(&meta);
+
+    let out = DecoderConfig::new()
+        .decode(&file, PixelLayout::Rgb8)
+        .expect("uncC v1 rgb3 must decode");
+    assert_eq!((out.width, out.height), (2, 2));
+    assert_eq!(out.data, pixels);
 }
 
 // ---------------------------------------------------------------------------

@@ -506,7 +506,8 @@ fn decode_item(
             #[cfg(feature = "unci")]
             {
                 let image_data = container.get_item_data(item.id)?;
-                decode_unci_item(item, &image_data, limits, stop)?
+                let cmpd = container.item_cmpd(item.id);
+                decode_unci_item(item, cmpd, &image_data, limits, stop)?
             }
             #[cfg(not(feature = "unci"))]
             {
@@ -545,6 +546,8 @@ fn apply_rendition_color(
     frame: &mut crate::hevc::DecodedFrame,
 ) {
     // Set color conversion parameters from colr nclx box if present.
+    // For uncompressed RGB (`unci` items with direct GBR planes and matrix_coeffs == 0),
+    // preserve the identity matrix and full range while still propagating primaries/transfer.
     if item.item_type != ItemType::Tmap
         && let Some(ColorInfo::Nclx {
             full_range,
@@ -553,8 +556,10 @@ fn apply_rendition_color(
             transfer_characteristics,
         }) = container.rendition_nclx(item)
     {
-        frame.full_range = *full_range;
-        frame.matrix_coeffs = *matrix_coefficients as u8;
+        if !(item.item_type == ItemType::Unci && frame.matrix_coeffs == 0) {
+            frame.full_range = *full_range;
+            frame.matrix_coeffs = *matrix_coefficients as u8;
+        }
         frame.color_primaries = *color_primaries as u8;
         frame.transfer_characteristics = *transfer_characteristics as u8;
     }
@@ -1182,15 +1187,69 @@ fn decode_av1_item(
 /// Decode an uncompressed HEIF (unci) image item.
 ///
 /// Handles both compressed (deflate/zlib via zenflate) and raw uncompressed
-/// pixel data as defined in ISO 23001-17. Supports pixel-interleaved and
-/// component-planar layouts for 8-bit unsigned integer components.
+/// Decode an ISO/IEC 23001-17 uncompressed (`unci`) image item.
+///
+/// Resolves `uncC` component indices through `cmpd` (or `uncC` v1 shorthand
+/// profiles), supports byte-aligned 8-bit and 9–16-bit unsigned integer
+/// components (big- and little-endian), RGB/RGBA/ABGR/Mono/YCbCr (4:4:4,
+/// 4:2:2, 4:2:0) with inline alpha and padding, interleave modes 0–4
+/// (component, pixel, mixed, row, tile-component), tiling with row/tile
+/// alignment, and generic `defl`/`zlib` compression via `zenflate`.
 #[cfg(feature = "unci")]
 fn decode_unci_item(
     item: &heif::Item,
+    cmpd: Option<&[u16]>,
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
 ) -> Result<crate::hevc::DecodedFrame> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UnciPlane {
+        Y,     // Y, Monochrome, or Green (when matrix_coeffs == 0 GBR)
+        Cb,    // Cb or Blue (when matrix_coeffs == 0 GBR)
+        Cr,    // Cr or Red (when matrix_coeffs == 0 GBR)
+        Alpha, // Inline alpha plane
+        Skip,  // Padding or unused component
+    }
+
+    #[derive(Clone, Copy)]
+    struct ResolvedComp {
+        plane: UnciPlane,
+        subsampled: bool,
+        bit_depth: u8,
+        bytes_per_sample: usize,
+    }
+
+    #[inline]
+    fn align_up(val: usize, align: u32) -> Result<usize> {
+        if align <= 1 {
+            return Ok(val);
+        }
+        let a = usize::try_from(align)
+            .map_err(|_| at!(HeicError::LimitExceeded("unci alignment overflow")))?;
+        val.checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .ok_or_else(|| at!(HeicError::LimitExceeded("unci aligned size overflow")))
+    }
+
+    #[inline]
+    fn read_sample(data: &[u8], off: usize, bps: usize, bit_depth: u8, little_endian: bool) -> u16 {
+        if bps == 1 {
+            data[off] as u16
+        } else {
+            let raw = if little_endian {
+                u16::from_le_bytes([data[off], data[off + 1]])
+            } else {
+                u16::from_be_bytes([data[off], data[off + 1]])
+            };
+            if bit_depth < 16 {
+                raw & ((1u16 << bit_depth) - 1)
+            } else {
+                raw
+            }
+        }
+    }
+
     let unc_config = item
         .uncompressed_config
         .as_ref()
@@ -1209,55 +1268,372 @@ fn decode_unci_item(
     let estimated = DecoderConfig::estimate_memory(width, height, PixelLayout::Rgba8);
     limits.check_memory(estimated)?;
 
-    let num_components = unc_config.components.len();
-    if num_components == 0 {
-        return Err(at!(HeicError::InvalidData("unci item has no components")));
+    if unc_config.components.is_empty() {
+        return if unc_config.profile != 0 {
+            Err(at!(HeicError::Unsupported("unci v1 profile not supported")))
+        } else {
+            Err(at!(HeicError::InvalidData("unci item has no components")))
+        };
     }
 
-    // Calculate expected decompressed size with overflow checks
-    let bits_per_pixel: u32 = unc_config
-        .components
-        .iter()
-        .try_fold(0u32, |acc, c| {
-            acc.checked_add(c.component_bit_depth_minus_one as u32 + 1)
-        })
-        .ok_or_else(|| at!(HeicError::InvalidData("unci bit depth overflow")))?;
-
-    // For now, only support 8-bit unsigned integer components
-    let all_8bit = unc_config
-        .components
-        .iter()
-        .all(|c| c.component_bit_depth_minus_one == 7 && c.component_format == 0);
-    if !all_8bit {
+    if unc_config.block_size != 0 {
         return Err(at!(HeicError::Unsupported(
-            "unci: only 8-bit unsigned integer components supported"
+            "unci block packing not supported"
         )));
     }
 
-    let bytes_per_pixel = bits_per_pixel.div_ceil(8);
-    let expected_size = (width as u64)
-        .checked_mul(height as u64)
-        .and_then(|n| n.checked_mul(bytes_per_pixel as u64))
-        .ok_or_else(|| at!(HeicError::LimitExceeded("unci decompressed size overflow")))?;
+    // Validate byte-aligned 8-bit or 9..=16-bit unsigned integer components.
+    for c in &unc_config.components {
+        if c.component_format != 0 || c.component_align_size != 0 {
+            return Err(at!(HeicError::Unsupported(
+                "unci: only byte-aligned unsigned integer components supported"
+            )));
+        }
+        let bd = c.component_bit_depth_minus_one + 1;
+        if bd != 8 && !(9..=16).contains(&bd) {
+            return Err(at!(HeicError::Unsupported(
+                "unci: only 8-bit and 9-16-bit unsigned integer components supported"
+            )));
+        }
+    }
+
+    // Resolve each component's ISO 23001-17 component_type through cmpd.
+    let mut has_rgb = false;
+    let mut has_yuv = false;
+    let mut has_mono = false;
+    let mut has_alpha = false;
+    let mut color_bit_depth: Option<u8> = None;
+    let mut alpha_bit_depth: Option<u8> = None;
+
+    let mut comp_types = Vec::new();
+    comp_types
+        .try_reserve(unc_config.components.len())
+        .map_err(|_| at!(HeicError::OutOfMemory))?;
+    for c in &unc_config.components {
+        let ct = if let Some(defs) = cmpd {
+            *defs
+                .get(c.component_index as usize)
+                .ok_or_else(|| at!(HeicError::InvalidData("unci component_index out of bounds")))?
+        } else {
+            c.component_index
+        };
+        let bd = c.component_bit_depth_minus_one + 1;
+        match ct {
+            0 => {
+                has_mono = true;
+                if let Some(prev) = color_bit_depth
+                    && prev != bd
+                {
+                    return Err(at!(HeicError::Unsupported(
+                        "unci mixed component bit depths not supported"
+                    )));
+                }
+                color_bit_depth = Some(bd);
+            }
+            1..=3 => {
+                has_yuv = true;
+                if let Some(prev) = color_bit_depth
+                    && prev != bd
+                {
+                    return Err(at!(HeicError::Unsupported(
+                        "unci mixed component bit depths not supported"
+                    )));
+                }
+                color_bit_depth = Some(bd);
+            }
+            4..=6 => {
+                has_rgb = true;
+                if let Some(prev) = color_bit_depth
+                    && prev != bd
+                {
+                    return Err(at!(HeicError::Unsupported(
+                        "unci mixed component bit depths not supported"
+                    )));
+                }
+                color_bit_depth = Some(bd);
+            }
+            7 => {
+                has_alpha = true;
+                alpha_bit_depth = Some(bd);
+            }
+            12 => {} // Pad
+            _ => {}
+        }
+        comp_types.push(ct);
+    }
+
+    let bit_depth = color_bit_depth.ok_or_else(|| {
+        at!(HeicError::Unsupported(
+            "unci: no supported color or monochrome component"
+        ))
+    })?;
+
+    let (sub_x, sub_y, chroma_format, matrix_coeffs) = if has_rgb {
+        if unc_config.sampling_type != 0 {
+            return Err(at!(HeicError::Unsupported(
+                "unci subsampled RGB not supported"
+            )));
+        }
+        (1usize, 1usize, 3u8, 0u8)
+    } else if has_yuv {
+        match unc_config.sampling_type {
+            0 => (1usize, 1usize, 3u8, 2u8),
+            1 => (2usize, 1usize, 2u8, 2u8),
+            2 => (2usize, 2usize, 1u8, 2u8),
+            _ => {
+                return Err(at!(HeicError::Unsupported(
+                    "unci sampling type not supported"
+                )));
+            }
+        }
+    } else if has_mono {
+        if unc_config.sampling_type != 0 {
+            return Err(at!(HeicError::Unsupported(
+                "unci subsampled monochrome not supported"
+            )));
+        }
+        (1usize, 1usize, 0u8, 2u8)
+    } else {
+        return Err(at!(HeicError::Unsupported(
+            "unci: no supported color or monochrome component"
+        )));
+    };
+
+    // Map each component to its DecodedFrame plane.
+    // Note: for RGB (matrix_coeffs == 0, H.273 Identity / GBR):
+    //   y_plane = Green (5), cb_plane = Blue (6), cr_plane = Red (4).
+    let mut comps = Vec::new();
+    comps
+        .try_reserve(unc_config.components.len())
+        .map_err(|_| at!(HeicError::OutOfMemory))?;
+    for (c, &ct) in unc_config.components.iter().zip(comp_types.iter()) {
+        let bd = c.component_bit_depth_minus_one + 1;
+        let bps = if bd == 8 { 1usize } else { 2usize };
+        let (plane, subsampled) = match ct {
+            0 | 1 => (UnciPlane::Y, false),
+            2 => (UnciPlane::Cb, has_yuv && unc_config.sampling_type != 0),
+            3 => (UnciPlane::Cr, has_yuv && unc_config.sampling_type != 0),
+            4 => (UnciPlane::Cr, false), // Red -> Cr in H.273 GBR
+            5 => (UnciPlane::Y, false),  // Green -> Y in H.273 GBR
+            6 => (UnciPlane::Cb, false), // Blue -> Cb in H.273 GBR
+            7 => (UnciPlane::Alpha, false),
+            _ => (UnciPlane::Skip, false),
+        };
+        comps.push(ResolvedComp {
+            plane,
+            subsampled,
+            bit_depth: bd,
+            bytes_per_sample: bps,
+        });
+    }
+
+    let interleave = unc_config.interleave_type;
+    if !matches!(interleave, 0..=4) {
+        return Err(at!(HeicError::Unsupported(
+            "unci interleave type not supported"
+        )));
+    }
+    if matches!(interleave, 1 | 3) && unc_config.sampling_type != 0 {
+        return Err(at!(HeicError::Unsupported(
+            "unci subsampled pixel/row interleave not supported"
+        )));
+    }
+    if interleave == 2 && unc_config.sampling_type == 0 {
+        return Err(at!(HeicError::Unsupported(
+            "unci mixed interleave requires chroma subsampling"
+        )));
+    }
+
+    // Tile grid geometry.
+    let tile_cols = unc_config
+        .num_tile_cols_minus_one
+        .checked_add(1)
+        .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile_cols overflow")))?;
+    let tile_rows = unc_config
+        .num_tile_rows_minus_one
+        .checked_add(1)
+        .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile_rows overflow")))?;
+    let num_tiles = u64::from(tile_cols)
+        .checked_mul(u64::from(tile_rows))
+        .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile count overflow")))?;
+    if tile_cols > width || tile_rows > height || num_tiles > 65_536 {
+        return Err(at!(HeicError::LimitExceeded(
+            "unci tile grid exceeds image dimensions or limit"
+        )));
+    }
+    let tile_w = width.div_ceil(tile_cols) as usize;
+    let tile_h = height.div_ceil(tile_rows) as usize;
+    if sub_x > 1 && !tile_w.is_multiple_of(sub_x) {
+        return Err(at!(HeicError::Unsupported(
+            "unci odd subsampled tile width not supported"
+        )));
+    }
+    if sub_y > 1 && !tile_h.is_multiple_of(sub_y) {
+        return Err(at!(HeicError::Unsupported(
+            "unci odd subsampled tile height not supported"
+        )));
+    }
+
+    let row_align = unc_config.row_align_size;
+    let tile_align = unc_config.tile_align_size;
+    let num_tiles_usize = num_tiles as usize;
+
+    // Exact expected decompressed byte count for the active interleave + alignment + tile grid.
+    let expected_size: usize = match interleave {
+        0 => {
+            let mut per_tile = 0usize;
+            for c in &comps {
+                let cw = if c.subsampled { tile_w / sub_x } else { tile_w };
+                let ch = if c.subsampled { tile_h / sub_y } else { tile_h };
+                let rb = align_up(
+                    cw.checked_mul(c.bytes_per_sample)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?,
+                    row_align,
+                )?;
+                let pb = rb
+                    .checked_mul(ch)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci plane size overflow")))?;
+                per_tile = per_tile
+                    .checked_add(pb)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?;
+            }
+            let aligned_tile = align_up(per_tile, tile_align)?;
+            aligned_tile
+                .checked_mul(num_tiles_usize)
+                .ok_or_else(|| at!(HeicError::LimitExceeded("unci decompressed size overflow")))?
+        }
+        1 => {
+            let raw_px: usize = comps.iter().try_fold(0usize, |acc, c| {
+                acc.checked_add(c.bytes_per_sample)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci pixel size overflow")))
+            })?;
+            let px_stride = raw_px.max(unc_config.pixel_size as usize);
+            let rb = align_up(
+                tile_w
+                    .checked_mul(px_stride)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?,
+                row_align,
+            )?;
+            let per_tile = align_up(
+                rb.checked_mul(tile_h)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?,
+                tile_align,
+            )?;
+            per_tile
+                .checked_mul(num_tiles_usize)
+                .ok_or_else(|| at!(HeicError::LimitExceeded("unci decompressed size overflow")))?
+        }
+        2 => {
+            let mut per_tile = 0usize;
+            let mut chroma_px_bytes = 0usize;
+            for c in &comps {
+                if c.subsampled {
+                    chroma_px_bytes =
+                        chroma_px_bytes
+                            .checked_add(c.bytes_per_sample)
+                            .ok_or_else(|| {
+                                at!(HeicError::LimitExceeded("unci chroma size overflow"))
+                            })?;
+                } else {
+                    let rb = align_up(
+                        tile_w.checked_mul(c.bytes_per_sample).ok_or_else(|| {
+                            at!(HeicError::LimitExceeded("unci row size overflow"))
+                        })?,
+                        row_align,
+                    )?;
+                    let pb = rb
+                        .checked_mul(tile_h)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci plane size overflow")))?;
+                    per_tile = per_tile
+                        .checked_add(pb)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?;
+                }
+            }
+            if chroma_px_bytes > 0 {
+                let cw = tile_w / sub_x;
+                let ch = tile_h / sub_y;
+                let crb = align_up(
+                    cw.checked_mul(chroma_px_bytes)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?,
+                    row_align,
+                )?;
+                let cpb = crb
+                    .checked_mul(ch)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci plane size overflow")))?;
+                per_tile = per_tile
+                    .checked_add(cpb)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?;
+            }
+            let aligned_tile = align_up(per_tile, tile_align)?;
+            aligned_tile
+                .checked_mul(num_tiles_usize)
+                .ok_or_else(|| at!(HeicError::LimitExceeded("unci decompressed size overflow")))?
+        }
+        3 => {
+            let mut per_row = 0usize;
+            for c in &comps {
+                let rb = align_up(
+                    tile_w
+                        .checked_mul(c.bytes_per_sample)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?,
+                    row_align,
+                )?;
+                per_row = per_row
+                    .checked_add(rb)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?;
+            }
+            let per_tile = align_up(
+                per_row
+                    .checked_mul(tile_h)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?,
+                tile_align,
+            )?;
+            per_tile
+                .checked_mul(num_tiles_usize)
+                .ok_or_else(|| at!(HeicError::LimitExceeded("unci decompressed size overflow")))?
+        }
+        4 => {
+            let mut total = 0usize;
+            for c in &comps {
+                let cw = if c.subsampled { tile_w / sub_x } else { tile_w };
+                let ch = if c.subsampled { tile_h / sub_y } else { tile_h };
+                let rb = align_up(
+                    cw.checked_mul(c.bytes_per_sample)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci row size overflow")))?,
+                    row_align,
+                )?;
+                let tile_bytes = align_up(
+                    rb.checked_mul(ch)
+                        .ok_or_else(|| at!(HeicError::LimitExceeded("unci tile size overflow")))?,
+                    tile_align,
+                )?;
+                let comp_total = tile_bytes
+                    .checked_mul(num_tiles_usize)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci comp size overflow")))?;
+                total = total
+                    .checked_add(comp_total)
+                    .ok_or_else(|| at!(HeicError::LimitExceeded("unci total size overflow")))?;
+            }
+            total
+        }
+        _ => unreachable!(),
+    };
 
     // Security: limit decompressed size to min(512 MiB, limits.max_memory_bytes)
     let decompress_cap = limits
         .max_memory_bytes
         .map_or(512 * 1024 * 1024, |m| m.min(512 * 1024 * 1024));
-    if expected_size > decompress_cap {
+    if (expected_size as u64) > decompress_cap {
         return Err(at!(HeicError::LimitExceeded(
             "unci decompressed size exceeds limit"
         )));
     }
-    let expected_size = expected_size as usize;
 
     check_stop(stop)?;
 
     // Decompress if compression config is present
     let pixel_data: alloc::borrow::Cow<'_, [u8]> =
         if let Some(ref cmp_config) = item.compression_config {
-            // Full decompressed `unci` surface (size bounded above by
-            // min(512 MiB, max_memory_bytes)). Untrusted, so default fallible.
             let mut decompressed: Vec<u8> =
                 crate::alloc_util::alloc_zeroed(limits.alloc_pref, true, expected_size)?;
 
@@ -1279,7 +1655,6 @@ fn decode_unci_item(
             decompressed.truncate(result.output_written);
             alloc::borrow::Cow::Owned(decompressed)
         } else {
-            // No compression — use raw data
             alloc::borrow::Cow::Borrowed(image_data)
         };
 
@@ -1289,109 +1664,328 @@ fn decode_unci_item(
         )));
     }
 
-    // Create output frame — use RGB (chroma_format=3 = 4:4:4) for unci
-    let mut output = crate::hevc::DecodedFrame::with_params(width, height, 8, 3)
-        .map_err(crate::error::at_core)?;
-
-    // Set full-range since unci pixels are typically full-range
+    let mut output =
+        crate::hevc::DecodedFrame::with_params(width, height, bit_depth, chroma_format)
+            .map_err(crate::error::at_core)?;
+    output.matrix_coeffs = matrix_coeffs;
     output.full_range = true;
 
-    // Determine component layout → map component indices to R, G, B channels
-    // ISO 23001-17 component_index: 0=Y/R, 1=Cb/G, 2=Cr/B, 3=A, 4=R, 5=G, 6=B
-    let interleave = unc_config.interleave_type;
+    let mut alpha_plane: Option<Vec<u16>> = if has_alpha {
+        let total_px = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| at!(HeicError::LimitExceeded("unci alpha size overflow")))?;
+        let mut buf: Vec<u16> =
+            crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_px)?;
+        buf.resize(total_px, 0);
+        Some(buf)
+    } else {
+        None
+    };
 
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let y_stride = output.y_stride();
+    let c_stride = output.c_stride();
+    let c_w_total = w_usize.div_ceil(sub_x);
+    let c_h_total = h_usize.div_ceil(sub_y);
+    let le = unc_config.components_little_endian;
+
+    let write_sample = |output: &mut crate::hevc::DecodedFrame,
+                        alpha_plane: &mut Option<Vec<u16>>,
+                        plane: UnciPlane,
+                        dx: usize,
+                        dy: usize,
+                        val: u16| {
+        match plane {
+            UnciPlane::Y => {
+                if dx < w_usize && dy < h_usize {
+                    let idx = dy * y_stride + dx;
+                    if idx < output.y_plane.len() {
+                        output.y_plane[idx] = val;
+                    }
+                }
+            }
+            UnciPlane::Cb => {
+                if dx < c_w_total && dy < c_h_total {
+                    let idx = dy * c_stride + dx;
+                    if idx < output.cb_plane.len() {
+                        output.cb_plane[idx] = val;
+                    }
+                }
+            }
+            UnciPlane::Cr => {
+                if dx < c_w_total && dy < c_h_total {
+                    let idx = dy * c_stride + dx;
+                    if idx < output.cr_plane.len() {
+                        output.cr_plane[idx] = val;
+                    }
+                }
+            }
+            UnciPlane::Alpha => {
+                if dx < w_usize
+                    && dy < h_usize
+                    && let Some(ref mut ap) = *alpha_plane
+                {
+                    let idx = dy * w_usize + dx;
+                    if idx < ap.len() {
+                        ap[idx] = val;
+                    }
+                }
+            }
+            UnciPlane::Skip => {}
+        }
+    };
+
+    let mut pos = 0usize;
     match interleave {
         0 => {
-            // Component-planar: each component stored as a complete plane
-            let plane_size = (width as usize) * (height as usize);
-            for (comp_idx, comp) in unc_config.components.iter().enumerate() {
-                check_stop(stop)?;
-                let plane_offset = comp_idx * plane_size;
-                if plane_offset + plane_size > pixel_data.len() {
-                    return Err(at!(HeicError::InvalidData(
-                        "unci component plane extends past data"
-                    )));
-                }
-                let plane_data = &pixel_data[plane_offset..plane_offset + plane_size];
-
-                // Map component_index to Y/Cb/Cr plane
-                let target = match comp.component_index {
-                    0 | 4 => Some(&mut output.y_plane),  // Y or R
-                    1 | 5 => Some(&mut output.cb_plane), // Cb or G
-                    2 | 6 => Some(&mut output.cr_plane), // Cr or B
-                    _ => None,                           // alpha or unknown — skip
-                };
-
-                if let Some(target_plane) = target {
-                    for (i, &val) in plane_data.iter().enumerate() {
-                        if i < target_plane.len() {
-                            target_plane[i] = val as u16;
+            // Component interleave: tile-outer -> component-inner -> row -> col
+            for ty in 0..tile_rows as usize {
+                for tx in 0..tile_cols as usize {
+                    check_stop(stop)?;
+                    let tile_start = pos;
+                    for c in &comps {
+                        let cw = if c.subsampled { tile_w / sub_x } else { tile_w };
+                        let ch = if c.subsampled { tile_h / sub_y } else { tile_h };
+                        let base_x = tx * cw;
+                        let base_y = ty * ch;
+                        let rb = align_up(cw * c.bytes_per_sample, row_align)?;
+                        for y in 0..ch {
+                            let row_start = pos;
+                            if c.plane != UnciPlane::Skip {
+                                for x in 0..cw {
+                                    let val = read_sample(
+                                        &pixel_data,
+                                        row_start + x * c.bytes_per_sample,
+                                        c.bytes_per_sample,
+                                        c.bit_depth,
+                                        le,
+                                    );
+                                    write_sample(
+                                        &mut output,
+                                        &mut alpha_plane,
+                                        c.plane,
+                                        base_x + x,
+                                        base_y + y,
+                                        val,
+                                    );
+                                }
+                            }
+                            pos += rb;
                         }
                     }
+                    pos = tile_start + align_up(pos - tile_start, tile_align)?;
                 }
             }
         }
         1 => {
-            // Pixel-interleaved: R,G,B,R,G,B,...
-            let stride = num_components;
-            let mut comp_to_plane: [Option<u8>; 8] = [None; 8];
-            for (i, comp) in unc_config.components.iter().enumerate() {
-                if i < 8 {
-                    comp_to_plane[i] = match comp.component_index {
-                        0 | 4 => Some(0), // Y/R
-                        1 | 5 => Some(1), // Cb/G
-                        2 | 6 => Some(2), // Cr/B
-                        _ => None,
-                    };
+            // Pixel interleave: tile-outer -> row -> pixel -> component
+            let raw_px: usize = comps.iter().map(|c| c.bytes_per_sample).sum();
+            let px_stride = raw_px.max(unc_config.pixel_size as usize);
+            let rb = align_up(tile_w * px_stride, row_align)?;
+            for ty in 0..tile_rows as usize {
+                for tx in 0..tile_cols as usize {
+                    check_stop(stop)?;
+                    let tile_start = pos;
+                    let base_x = tx * tile_w;
+                    let base_y = ty * tile_h;
+                    for y in 0..tile_h {
+                        let row_start = pos;
+                        for x in 0..tile_w {
+                            let mut off = row_start + x * px_stride;
+                            for c in &comps {
+                                if c.plane != UnciPlane::Skip {
+                                    let val = read_sample(
+                                        &pixel_data,
+                                        off,
+                                        c.bytes_per_sample,
+                                        c.bit_depth,
+                                        le,
+                                    );
+                                    write_sample(
+                                        &mut output,
+                                        &mut alpha_plane,
+                                        c.plane,
+                                        base_x + x,
+                                        base_y + y,
+                                        val,
+                                    );
+                                }
+                                off += c.bytes_per_sample;
+                            }
+                        }
+                        pos += rb;
+                    }
+                    pos = tile_start + align_up(pos - tile_start, tile_align)?;
                 }
             }
-
-            for y in 0..height as usize {
-                check_stop(stop)?;
-                for x in 0..width as usize {
-                    let pixel_offset = (y * width as usize + x) * stride;
-                    if pixel_offset + stride > pixel_data.len() {
-                        return Err(at!(HeicError::InvalidData("unci pixel data truncated")));
-                    }
-                    let dst_idx = y * output.y_stride() + x;
-                    for (c, &mapping) in comp_to_plane.iter().enumerate().take(num_components) {
-                        if let Some(plane_id) = mapping {
-                            let val = pixel_data[pixel_offset + c] as u16;
-                            match plane_id {
-                                0 if dst_idx < output.y_plane.len() => {
-                                    output.y_plane[dst_idx] = val;
+        }
+        2 => {
+            // Mixed interleave (ISO 23001-17): components appear in uncC order,
+            // with subsampled chroma components grouped into one pixel-interleaved
+            // plane at the position of the first subsampled component.
+            let chroma_px_bytes: usize = comps
+                .iter()
+                .filter(|c| c.subsampled)
+                .map(|c| c.bytes_per_sample)
+                .sum();
+            for ty in 0..tile_rows as usize {
+                for tx in 0..tile_cols as usize {
+                    check_stop(stop)?;
+                    let tile_start = pos;
+                    let mut chroma_done = false;
+                    for c in &comps {
+                        if !c.subsampled {
+                            let base_x = tx * tile_w;
+                            let base_y = ty * tile_h;
+                            let rb = align_up(tile_w * c.bytes_per_sample, row_align)?;
+                            for y in 0..tile_h {
+                                let row_start = pos;
+                                if c.plane != UnciPlane::Skip {
+                                    for x in 0..tile_w {
+                                        let val = read_sample(
+                                            &pixel_data,
+                                            row_start + x * c.bytes_per_sample,
+                                            c.bytes_per_sample,
+                                            c.bit_depth,
+                                            le,
+                                        );
+                                        write_sample(
+                                            &mut output,
+                                            &mut alpha_plane,
+                                            c.plane,
+                                            base_x + x,
+                                            base_y + y,
+                                            val,
+                                        );
+                                    }
                                 }
-                                1 if dst_idx < output.cb_plane.len() => {
-                                    output.cb_plane[dst_idx] = val;
+                                pos += rb;
+                            }
+                        } else if !chroma_done && chroma_px_bytes > 0 {
+                            chroma_done = true;
+                            let cw = tile_w / sub_x;
+                            let ch = tile_h / sub_y;
+                            let base_x = tx * cw;
+                            let base_y = ty * ch;
+                            let crb = align_up(cw * chroma_px_bytes, row_align)?;
+                            for y in 0..ch {
+                                let row_start = pos;
+                                for x in 0..cw {
+                                    let mut off = row_start + x * chroma_px_bytes;
+                                    for sc in comps.iter().filter(|sc| sc.subsampled) {
+                                        if sc.plane != UnciPlane::Skip {
+                                            let val = read_sample(
+                                                &pixel_data,
+                                                off,
+                                                sc.bytes_per_sample,
+                                                sc.bit_depth,
+                                                le,
+                                            );
+                                            write_sample(
+                                                &mut output,
+                                                &mut alpha_plane,
+                                                sc.plane,
+                                                base_x + x,
+                                                base_y + y,
+                                                val,
+                                            );
+                                        }
+                                        off += sc.bytes_per_sample;
+                                    }
                                 }
-                                2 if dst_idx < output.cr_plane.len() => {
-                                    output.cr_plane[dst_idx] = val;
-                                }
-                                _ => {}
+                                pos += crb;
                             }
                         }
                     }
+                    pos = tile_start + align_up(pos - tile_start, tile_align)?;
                 }
             }
         }
-        _ => {
-            return Err(at!(HeicError::Unsupported(
-                "unci interleave type not supported (only component-planar and pixel-interleaved)"
-            )));
+        3 => {
+            // Row interleave: tile-outer -> row -> component -> col
+            for ty in 0..tile_rows as usize {
+                for tx in 0..tile_cols as usize {
+                    check_stop(stop)?;
+                    let tile_start = pos;
+                    let base_x = tx * tile_w;
+                    let base_y = ty * tile_h;
+                    for y in 0..tile_h {
+                        for c in &comps {
+                            let row_start = pos;
+                            let rb = align_up(tile_w * c.bytes_per_sample, row_align)?;
+                            if c.plane != UnciPlane::Skip {
+                                for x in 0..tile_w {
+                                    let val = read_sample(
+                                        &pixel_data,
+                                        row_start + x * c.bytes_per_sample,
+                                        c.bytes_per_sample,
+                                        c.bit_depth,
+                                        le,
+                                    );
+                                    write_sample(
+                                        &mut output,
+                                        &mut alpha_plane,
+                                        c.plane,
+                                        base_x + x,
+                                        base_y + y,
+                                        val,
+                                    );
+                                }
+                            }
+                            pos += rb;
+                        }
+                    }
+                    pos = tile_start + align_up(pos - tile_start, tile_align)?;
+                }
+            }
         }
+        4 => {
+            // Tile-component interleave: component-outer -> tile-inner -> row -> col
+            for c in &comps {
+                let cw = if c.subsampled { tile_w / sub_x } else { tile_w };
+                let ch = if c.subsampled { tile_h / sub_y } else { tile_h };
+                let rb = align_up(cw * c.bytes_per_sample, row_align)?;
+                for ty in 0..tile_rows as usize {
+                    for tx in 0..tile_cols as usize {
+                        check_stop(stop)?;
+                        let tile_start = pos;
+                        let base_x = tx * cw;
+                        let base_y = ty * ch;
+                        for y in 0..ch {
+                            let row_start = pos;
+                            if c.plane != UnciPlane::Skip {
+                                for x in 0..cw {
+                                    let val = read_sample(
+                                        &pixel_data,
+                                        row_start + x * c.bytes_per_sample,
+                                        c.bytes_per_sample,
+                                        c.bit_depth,
+                                        le,
+                                    );
+                                    write_sample(
+                                        &mut output,
+                                        &mut alpha_plane,
+                                        c.plane,
+                                        base_x + x,
+                                        base_y + y,
+                                        val,
+                                    );
+                                }
+                            }
+                            pos += rb;
+                        }
+                        pos = tile_start + align_up(pos - tile_start, tile_align)?;
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
-    // For unci RGB data, set identity matrix (no YCbCr conversion needed)
-    // The output planes contain R, G, B directly when component indices are 4, 5, 6
-    // or Y, Cb, Cr when indices are 0, 1, 2
-    let has_rgb_indices = unc_config
-        .components
-        .iter()
-        .any(|c| c.component_index >= 4 && c.component_index <= 6);
-
-    if has_rgb_indices {
-        // Direct RGB in Y/Cb/Cr planes — use identity matrix (0)
-        output.matrix_coeffs = 0;
+    if let Some(ap) = alpha_plane {
+        output.alpha_plane = Some(ap);
+        output.alpha_bit_depth = alpha_bit_depth.or(Some(bit_depth));
     }
 
     Ok(output)

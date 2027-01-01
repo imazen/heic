@@ -738,22 +738,46 @@ impl ImageInfo {
             });
         }
 
-        if primary_item.uncompressed_config.is_some()
+        if let Some(ref unc_config) = primary_item.uncompressed_config
             && let Some((w, h)) = primary_item.dimensions
         {
-            let bit_depth = primary_item
-                .uncompressed_config
-                .as_ref()
-                .and_then(|c| c.components.first())
+            let cmpd = container.item_cmpd(primary_item.id);
+            let resolve_type = |idx: u16| -> u16 {
+                cmpd.and_then(|defs| defs.get(idx as usize).copied())
+                    .unwrap_or(idx)
+            };
+            let unci_has_alpha = unc_config
+                .components
+                .iter()
+                .any(|c| resolve_type(c.component_index) == 7);
+            let is_mono = !unc_config.components.is_empty()
+                && unc_config
+                    .components
+                    .iter()
+                    .all(|c| matches!(resolve_type(c.component_index), 0 | 7 | 12));
+            let bit_depth = unc_config
+                .components
+                .iter()
+                .find(|c| resolve_type(c.component_index) != 12)
+                .or_else(|| unc_config.components.first())
                 .map(|c| c.component_bit_depth_minus_one + 1)
                 .unwrap_or(8);
+            let chroma_format = if is_mono {
+                0
+            } else {
+                match unc_config.sampling_type {
+                    1 => 2,
+                    2 => 1,
+                    _ => 3,
+                }
+            };
             let (width, height) = apply_transform_dimensions(w, h, &primary_item.transforms);
             return Ok(ImageInfo {
                 width,
                 height,
-                has_alpha,
+                has_alpha: has_alpha || unci_has_alpha,
                 bit_depth,
-                chroma_format: 3, // unci is typically RGB = 4:4:4
+                chroma_format,
                 has_exif,
                 has_xmp,
                 has_thumbnail,

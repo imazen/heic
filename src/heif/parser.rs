@@ -51,6 +51,8 @@ pub struct HeifContainer<'a> {
     pub item_infos: Vec<ItemInfo>,
     /// Item properties in order (1-based indexing in ipma, 0-based here)
     pub properties: Vec<ItemProperty>,
+    /// ISO 23001-17 `cmpd` component definitions parallel to `properties`.
+    component_definitions: Vec<Option<Vec<u16>>>,
     /// Property associations
     pub property_associations: Vec<PropertyAssociation>,
     /// Item references (from iref box)
@@ -171,6 +173,23 @@ impl<'a> HeifContainer<'a> {
             ColorInfo::IccProfile(icc) => Some(icc.as_slice()),
             _ => None,
         })
+    }
+
+    /// The item's ISO 23001-17 `cmpd` component-type table, if associated.
+    pub(crate) fn item_cmpd(&self, item_id: u32) -> Option<&[u16]> {
+        let assoc = self
+            .property_associations
+            .iter()
+            .find(|a| a.item_id == item_id)?;
+        for &(prop_idx, _) in &assoc.properties {
+            if let Some(Some(defs)) = prop_idx
+                .checked_sub(1)
+                .and_then(|i| self.component_definitions.get(i as usize))
+            {
+                return Some(defs.as_slice());
+            }
+        }
+        None
     }
 
     /// Color of a rendition, using matching tile declarations for a grid
@@ -655,6 +674,7 @@ pub(crate) fn parse_traced<'a>(
         item_locations: Vec::new(),
         item_infos: Vec::new(),
         properties: Vec::new(),
+        component_definitions: Vec::new(),
         property_associations: Vec::new(),
         item_references: Vec::new(),
         idat_data: None,
@@ -1037,6 +1057,7 @@ pub(crate) fn iloc_entries(iloc: &Box<'_>, stop: &dyn Stop) -> Result<(Vec<ItemL
         item_locations: Vec::new(),
         item_infos: Vec::new(),
         properties: Vec::new(),
+        component_definitions: Vec::new(),
         property_associations: Vec::new(),
         item_references: Vec::new(),
         idat_data: None,
@@ -1244,7 +1265,13 @@ fn parse_ipco(ipco: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
             )));
         }
         let prop = parse_property(&child);
+        let cmpd = if child.box_type() == FourCC::CMPD {
+            parse_cmpd(&child).ok()
+        } else {
+            None
+        };
         container.properties.push(prop);
+        container.component_definitions.push(cmpd);
     }
 
     Ok(())
@@ -1910,17 +1937,63 @@ fn parse_av1c(av1c: &Box<'_>) -> Result<Av1DecoderConfig> {
 /// Maximum number of components in an uncompressed codec configuration.
 const MAX_UNCI_COMPONENTS: u32 = 256;
 
+/// Parse a Component Definition Box (`cmpd`, ISO/IEC 23001-17).
+///
+/// Box layout: `component_count: u32`, followed by `component_count` entries of
+/// `component_type: u16` (plus a null-terminated UTF-8 URI when `component_type >= 0x8000`).
+fn parse_cmpd(cmpd: &Box<'_>) -> Result<Vec<u16>> {
+    let content = cmpd.content;
+    if content.len() < 4 {
+        return Err(at!(HeicError::InvalidContainer("cmpd too short")));
+    }
+    let component_count = u32::from_be_bytes([content[0], content[1], content[2], content[3]]);
+    if component_count > MAX_UNCI_COMPONENTS {
+        return Err(at!(HeicError::LimitExceeded(
+            "cmpd component count exceeds limit"
+        )));
+    }
+    let mut defs = Vec::new();
+    defs.try_reserve(component_count as usize)
+        .map_err(|_| at!(HeicError::OutOfMemory))?;
+
+    let mut pos = 4usize;
+    for _ in 0..component_count {
+        if pos + 2 > content.len() {
+            return Err(at!(HeicError::InvalidContainer(
+                "cmpd truncated at component_type"
+            )));
+        }
+        let component_type = u16::from_be_bytes([content[pos], content[pos + 1]]);
+        pos += 2;
+        if component_type >= 0x8000 {
+            let max_end = content.len().min(pos.saturating_add(MAX_STRING_LENGTH));
+            let nul_rel = content[pos..max_end]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| {
+                    at!(HeicError::InvalidContainer(
+                        "cmpd component_type_uri missing terminator"
+                    ))
+                })?;
+            pos += nul_rel + 1;
+        }
+        defs.push(component_type);
+    }
+    Ok(defs)
+}
+
 /// Parse an Uncompressed Codec Configuration Box (uncC, ISO 23001-17).
 ///
-/// This is a FullBox: version(1) + flags(3) + profile(4) + component_count(2) + ...
+/// FullBox:
+/// - Version 0: `profile(4) + component_count(4) + components[5*N] + sampling(1) + interleave(1) + block_size(1) + flags(1) + pixel_size(4) + row_align(4) + tile_align(4) + tile_cols_m1(4) + tile_rows_m1(4)`
+/// - Version 1: `profile(4)` shorthand (e.g. `rgb3`, `rgba`, `abgr`, `mono`)
 fn parse_uncc(uncc: &Box<'_>) -> Result<UncompressedConfig> {
     let content = uncc.content;
-    // Minimum: 4 (ver/flags) + 4 (profile) + 4 (component_count as u32 for v1, or u16)
-    if content.len() < 10 {
+    if content.len() < 8 {
         return Err(at!(HeicError::InvalidContainer("uncC too short")));
     }
 
-    let _version = content[0];
+    let version = content[0];
     let mut pos = 4; // skip version + flags
 
     let profile = u32::from_be_bytes([
@@ -1931,13 +2004,56 @@ fn parse_uncc(uncc: &Box<'_>) -> Result<UncompressedConfig> {
     ]);
     pos += 4;
 
+    if version == 1 {
+        let make_comp = |component_index: u16| UncompressedComponent {
+            component_index,
+            component_bit_depth_minus_one: 7,
+            component_format: 0,
+            component_align_size: 0,
+        };
+        let (components, interleave_type) = match &profile.to_be_bytes() {
+            b"rgb3" => (alloc::vec![make_comp(4), make_comp(5), make_comp(6)], 1),
+            b"rgba" => (
+                alloc::vec![make_comp(4), make_comp(5), make_comp(6), make_comp(7)],
+                1,
+            ),
+            b"abgr" => (
+                alloc::vec![make_comp(7), make_comp(6), make_comp(5), make_comp(4)],
+                1,
+            ),
+            b"mono" => (alloc::vec![make_comp(0)], 0),
+            _ => (Vec::new(), 0),
+        };
+        return Ok(UncompressedConfig {
+            profile,
+            components,
+            sampling_type: 0,
+            interleave_type,
+            block_size: 0,
+            components_little_endian: false,
+            block_pad_lsb: false,
+            block_little_endian: false,
+            block_reversed: false,
+            pad_unknown: false,
+            pixel_size: 0,
+            row_align_size: 0,
+            tile_align_size: 0,
+            num_tile_cols_minus_one: 0,
+            num_tile_rows_minus_one: 0,
+        });
+    }
+
+    if version > 1 {
+        return Err(at!(HeicError::Unsupported("uncC version > 1")));
+    }
+
     if pos + 4 > content.len() {
         return Err(at!(HeicError::InvalidContainer(
             "uncC truncated at component_count"
         )));
     }
 
-    // ISO 23001-17 uncC uses a u32 component count for all versions
+    // ISO 23001-17 uncC v0 uses a u32 component count
     let component_count = u32::from_be_bytes([
         content[pos],
         content[pos + 1],
@@ -1986,7 +2102,7 @@ fn parse_uncc(uncc: &Box<'_>) -> Result<UncompressedConfig> {
         });
     }
 
-    // Remaining fixed fields
+    // Remaining fixed fields: sampling(1) + interleave(1) + block_size(1) + flags(1) + pixel_size(4) = 8 bytes
     if pos + 8 > content.len() {
         // If remaining data is short, return defaults for optional fields
         return Ok(UncompressedConfig {
@@ -2024,8 +2140,18 @@ fn parse_uncc(uncc: &Box<'_>) -> Result<UncompressedConfig> {
     let block_reversed = (flags_byte >> 4) & 1 != 0;
     let pad_unknown = (flags_byte >> 3) & 1 != 0;
 
-    let pixel_size = content[pos];
-    pos += 1;
+    // ISO 23001-17 pixel_size is u32 (4 bytes). Clamp into u8 to keep UncompressedConfig semver-compatible.
+    let pixel_size_u32 = u32::from_be_bytes([
+        content[pos],
+        content[pos + 1],
+        content[pos + 2],
+        content[pos + 3],
+    ]);
+    pos += 4;
+    if pixel_size_u32 > u32::from(u8::MAX) {
+        return Err(at!(HeicError::Unsupported("uncC pixel_size exceeds 255")));
+    }
+    let pixel_size = pixel_size_u32 as u8;
 
     let row_align_size = if pos + 4 <= content.len() {
         let val = u32::from_be_bytes([
@@ -3063,6 +3189,7 @@ mod colr_tests {
             item_locations: Vec::new(),
             item_infos: Vec::new(),
             properties,
+            component_definitions: Vec::new(),
             property_associations: vec![PropertyAssociation {
                 item_id: 1,
                 properties: (1..=n).map(|i| (i, false)).collect(),
