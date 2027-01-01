@@ -427,6 +427,8 @@ pub struct Pps {
     pub slice_segment_header_extension_present_flag: bool,
     /// Luma and chroma SAO offset shifts from the PPS range extension.
     pub(crate) sao_offset_scale: [u8; 2],
+    /// Maximum transform-skip block size (log2, 2..=5) from the PPS range extension.
+    pub(crate) log2_max_transform_skip_block_size: u8,
 }
 
 /// Tile configuration
@@ -1148,7 +1150,8 @@ pub fn parse_pps(data: &[u8]) -> Result<Pps> {
     let lists_modification_present_flag = reader.read_bit()? != 0;
     let log2_parallel_merge_level_minus2 = reader.read_ue()? as u8;
     let slice_segment_header_extension_present_flag = reader.read_bit()? != 0;
-    let sao_offset_scale = parse_pps_sao_scales(&mut reader, transform_skip_enabled_flag)?;
+    let (sao_offset_scale, log2_max_transform_skip_block_size) =
+        parse_pps_range_extension(&mut reader, transform_skip_enabled_flag)?;
 
     Ok(Pps {
         pps_id,
@@ -1186,26 +1189,35 @@ pub fn parse_pps(data: &[u8]) -> Result<Pps> {
         log2_parallel_merge_level_minus2,
         slice_segment_header_extension_present_flag,
         sao_offset_scale,
+        log2_max_transform_skip_block_size,
     })
 }
 
-fn parse_pps_sao_scales(
+fn parse_pps_range_extension(
     reader: &mut BitstreamReader<'_>,
     transform_skip_enabled: bool,
-) -> Result<[u8; 2]> {
+) -> Result<([u8; 2], u8)> {
     if !reader.more_rbsp_data() || reader.read_bit()? == 0 {
-        return Ok([0; 2]);
+        return Ok(([0; 2], 2));
     }
 
     let range_extension_present = reader.read_bit()? != 0;
     // Multilayer, 3D, SCC, and extension_4bits.
     reader.read_bits(7)?;
     if !range_extension_present {
-        return Ok([0; 2]);
+        return Ok(([0; 2], 2));
     }
 
+    let mut log2_max_transform_skip_block_size = 2u8;
     if transform_skip_enabled {
-        reader.read_ue()?; // log2_max_transform_skip_block_size_minus2
+        let minus2 = reader.read_ue()?;
+        if minus2 > 3 {
+            return Err(at!(HevcError::InvalidParameterSet {
+                kind: "PPS",
+                msg: "log2_max_transform_skip_block_size_minus2 exceeds 3".into(),
+            }));
+        }
+        log2_max_transform_skip_block_size = (minus2 as u8) + 2;
     }
     reader.read_bit()?; // cross_component_prediction_enabled_flag
     if reader.read_bit()? != 0 {
@@ -1232,7 +1244,10 @@ fn parse_pps_sao_scales(
             msg: "SAO offset scale exceeds the maximum of 6".into(),
         }));
     }
-    Ok([luma as u8, chroma as u8])
+    Ok((
+        [luma as u8, chroma as u8],
+        log2_max_transform_skip_block_size,
+    ))
 }
 
 fn parse_profile_tier_level(
@@ -1348,4 +1363,39 @@ fn parse_scaling_list_data(reader: &mut BitstreamReader<'_>) -> Result<ScalingLi
         }
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod rext_tests {
+    use super::*;
+
+    #[test]
+    fn pps_range_extension_parses_max_transform_skip_and_sao_scales() {
+        // Bits:
+        // pps_extension_present_flag = 1
+        // pps_range_extension_flag = 1, 7 other ext bits = 0
+        // log2_max_transform_skip_block_size_minus2 = 3 (ue: 00100 -> 5 bits; 3 + 2 = 5 -> 32x32)
+        // cross_component_prediction_enabled_flag = 0
+        // chroma_qp_offset_list_enabled_flag = 0
+        // log2_sao_offset_scale_luma = 2 (ue: 011)
+        // log2_sao_offset_scale_chroma = 1 (ue: 010)
+        // trailing stop bit 1 + zero pad
+        // Bit string: 1 1 0000000 00100 0 0 011 010 1 -> 23 bits -> 3 bytes
+        // Byte 0: 1100_0000 = 0xC0
+        // Byte 1: 0001_0000 = 0x10
+        // Byte 2: 0110_1010 = 0x6A
+        let rbsp = [0xC0u8, 0x10, 0x6A];
+        let mut reader = BitstreamReader::new(&rbsp);
+        let (sao, max_ts) = parse_pps_range_extension(&mut reader, true).unwrap();
+        assert_eq!(sao, [2, 1]);
+        assert_eq!(max_ts, 5);
+
+        // Invalid minus2 = 4 (ue: 00101) -> rejected
+        // Byte 0: 1100_0000 = 0xC0
+        // Byte 1: 0001_0100 = 0x14
+        // Byte 2: 0110_1010 = 0x6A
+        let bad_rbsp = [0xC0u8, 0x14, 0x6A];
+        let mut bad_reader = BitstreamReader::new(&bad_rbsp);
+        assert!(parse_pps_range_extension(&mut bad_reader, true).is_err());
+    }
 }

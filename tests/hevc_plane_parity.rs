@@ -36,6 +36,72 @@ fn independent_slice_rows_match_hm() {
     );
 }
 
+/// Main 4:4:4 12-bit RGB (`matrix_coefficients = 0` GBR) lossy and lossless
+/// streams encoded by `libx265` 12-bit match `ffmpeg` sample-for-sample in both
+/// native 12-bit GBR planes and widened `to_rgb16()` output.
+#[test]
+fn rgb444_12bit_matches_ffmpeg() {
+    for (fixture, encoded, expected_planes, expected_rgb16) in [
+        (
+            "12-bit RGB 4:4:4 lossy (qp=22)",
+            include_str!("support/hevc_plane_parity/gbr12_lossy.hex"),
+            "6e67987c90dd438d7dbf015b52063da0f88c04f0fc8612c401f796cbac747e8c",
+            "2166d6be35f70f07fc787ed37c5bdc2dc77fe8fa74b7f782d0b919d1ec393584",
+        ),
+        (
+            "12-bit RGB 4:4:4 lossless",
+            include_str!("support/hevc_plane_parity/gbr12_lossless.hex"),
+            "a48d3a5136248ea9d648724d815cbc60ae90f86d200b21a09c5c6695e16007ed",
+            "c1ccd61bfaff939b9ace42a75ec15938c1339272662d649a26fad32243d9582f",
+        ),
+    ] {
+        let data: Vec<u8> = encoded
+            .lines()
+            .flat_map(|line| (0..line.len()).step_by(2).map(move |i| &line[i..i + 2]))
+            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
+            .collect();
+        let frame = heic::hevc::decode(&data).unwrap();
+        assert_eq!(
+            (
+                frame.width,
+                frame.height,
+                frame.bit_depth,
+                frame.chroma_format,
+                frame.matrix_coeffs
+            ),
+            (32, 32, 12, 3, 0),
+            "{fixture}"
+        );
+        let mut plane_hash = Sha256::new();
+        for sample in frame
+            .y_plane
+            .iter()
+            .chain(&frame.cb_plane)
+            .chain(&frame.cr_plane)
+        {
+            plane_hash.update(sample.to_le_bytes());
+        }
+        let actual_planes: String = plane_hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(actual_planes, expected_planes, "{fixture} (native planes)");
+
+        let rgb16 = frame.to_rgb16().unwrap();
+        let mut rgb16_hash = Sha256::new();
+        for sample in &rgb16 {
+            rgb16_hash.update(sample.to_le_bytes());
+        }
+        let actual_rgb16: String = rgb16_hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(actual_rgb16, expected_rgb16, "{fixture} (to_rgb16)");
+    }
+}
+
 fn assert_native_planes(fixture: &str, encoded: &str, geometry: (u32, u32, u8), expected: &str) {
     let data: Vec<u8> = encoded
         .lines()

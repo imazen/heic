@@ -238,6 +238,7 @@ pub fn decode_residual(
     sign_data_hiding_enabled: bool,
     cu_transquant_bypass: bool,
     transform_skip_enabled: bool,
+    max_transform_skip_log2_size: u8,
     _x0: u32,
     _y0: u32,
     buffer: &mut CoeffBuffer,
@@ -263,8 +264,10 @@ pub fn decode_residual(
     // Decode transform_skip_flag (H.265 7.3.8.11)
     // Per spec: if transform_skip_enabled_flag && !cu_transquant_bypass_flag
     //           && log2TrafoSize <= Log2MaxTransformSkipSize
-    // Log2MaxTransformSkipSize defaults to 2 (4x4 blocks only)
-    let transform_skip = if transform_skip_enabled && !cu_transquant_bypass && log2_size <= 2 {
+    let transform_skip = if transform_skip_enabled
+        && !cu_transquant_bypass
+        && log2_size <= max_transform_skip_log2_size
+    {
         let ctx_idx = context::TRANSFORM_SKIP_FLAG + if c_idx > 0 { 1 } else { 0 };
         let flag = cabac.decode_bin(&mut ctx[ctx_idx])? != 0;
         if rc_trace {

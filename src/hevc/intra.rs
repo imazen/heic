@@ -46,6 +46,7 @@ fn get_inv_angle(mode: u8) -> i32 {
 }
 
 /// Perform intra prediction for a block
+#[allow(clippy::too_many_arguments)]
 pub fn predict_intra(
     frame: &mut DecodedFrame,
     (x, y): (u32, u32),
@@ -53,6 +54,7 @@ pub fn predict_intra(
     mode: IntraPredMode,
     c_idx: u8, // 0=Y, 1=Cb, 2=Cr
     strong_intra_smoothing_enabled: bool,
+    intra_smoothing_disabled: bool,
     slice_top_luma: u32,
 ) -> super::Result<()> {
     if log2_size > 5 {
@@ -99,8 +101,9 @@ pub fn predict_intra(
     );
 
     // Reference sample filtering (H.265 8.4.4.2.3)
-    // Only applied for luma, or for chroma in 4:4:4 format
-    if c_idx == 0 || chroma_format == 3 {
+    // Only applied for luma, or for chroma in 4:4:4 format, and suppressed
+    // when SPS RExt `intra_smoothing_disabled_flag` is set.
+    if !intra_smoothing_disabled && (c_idx == 0 || chroma_format == 3) {
         intra_prediction_sample_filtering(
             &mut border,
             border_center,
@@ -1034,5 +1037,58 @@ mod tests {
         assert_eq!(INTRA_PRED_ANGLE[2], 32);
         // Mode 34 should have positive angle
         assert_eq!(INTRA_PRED_ANGLE[34], 32);
+    }
+
+    #[test]
+    fn intra_smoothing_disabled_skips_reference_filter() {
+        // Construct an 8x8 block at (8, 8) with a sharp step in top/left
+        // reference samples; Planar mode (mode 0) filters reference samples on
+        // 8x8 blocks when intra_smoothing_disabled == false and skips filtering
+        // when intra_smoothing_disabled == true (H.265 8.4.4.2.3).
+        let make_frame = || {
+            let mut f = DecodedFrame::with_params(16, 16, 8, 3).unwrap();
+            let stride = f.y_stride();
+            for x in 0..16 {
+                f.y_plane[7 * stride + x] = if x == 8 { 240 } else { 16 };
+            }
+            for y in 0..16 {
+                f.y_plane[y * stride + 7] = if y == 8 { 240 } else { 16 };
+            }
+            f
+        };
+
+        let mut smoothed = make_frame();
+        predict_intra(
+            &mut smoothed,
+            (8, 8),
+            3,
+            IntraPredMode::Planar,
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+
+        let mut unsmoothed = make_frame();
+        predict_intra(
+            &mut unsmoothed,
+            (8, 8),
+            3,
+            IntraPredMode::Planar,
+            0,
+            false,
+            true,
+            0,
+        )
+        .unwrap();
+
+        let stride = smoothed.y_stride();
+        // Top-left sample (8, 8) reflects the unfiltered sharp spike (240) when
+        // smoothing is disabled, vs the [1,2,1]/4 smoothed value when enabled.
+        assert!(
+            unsmoothed.y_plane[8 * stride + 8] > smoothed.y_plane[8 * stride + 8],
+            "intra_smoothing_disabled must skip [1,2,1]/4 reference filtering"
+        );
     }
 }

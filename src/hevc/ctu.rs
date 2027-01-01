@@ -2238,6 +2238,7 @@ impl<'a> SliceContext<'a> {
                                 intra_chroma_mode,
                                 c_idx,
                                 sis,
+                                self.sps.intra_smoothing_disabled_flag,
                                 self.intra_slice_top,
                             )?;
                         }
@@ -2364,6 +2365,7 @@ impl<'a> SliceContext<'a> {
                 actual_luma_mode,
                 0,
                 sis,
+                self.sps.intra_smoothing_disabled_flag,
                 self.intra_slice_top,
             )?;
         }
@@ -2445,6 +2447,7 @@ impl<'a> SliceContext<'a> {
                             chroma_mode_here,
                             c_idx,
                             sis,
+                            self.sps.intra_smoothing_disabled_flag,
                             self.intra_slice_top,
                         )?;
                     }
@@ -2521,6 +2524,7 @@ impl<'a> SliceContext<'a> {
             self.pps.sign_data_hiding_enabled_flag,
             self.cu_transquant_bypass_flag,
             self.pps.transform_skip_enabled_flag,
+            self.pps.log2_max_transform_skip_block_size,
             x0,
             y0,
             &mut self.coeff_buf,
@@ -2564,6 +2568,10 @@ impl<'a> SliceContext<'a> {
             };
             let residual = &mut self.residual_buf;
             residual[..num_coeffs].copy_from_slice(&self.coeff_buf.coeffs[..num_coeffs]);
+            // H.265 8.6.5: 180-degree rotation for 4x4 intra transform-bypass blocks.
+            if is_intra_cu && size == 4 && self.sps.transform_skip_rotation_enabled_flag {
+                residual[..16].reverse();
+            }
             match rdpcm {
                 1 => {
                     for py in 0..size {
@@ -2695,6 +2703,10 @@ impl<'a> SliceContext<'a> {
             for i in 0..num_coeffs {
                 let c = (coeffs[i] as i32) << ts_shift;
                 residual[i] = ((c + rnd) >> bd_shift) as i16;
+            }
+            // H.265 8.6.5: 180-degree rotation for 4x4 intra transform-skip blocks.
+            if is_intra_cu && size == 4 && self.sps.transform_skip_rotation_enabled_flag {
+                residual[..16].reverse();
             }
         } else {
             let is_intra_4x4_luma = log2_size == 2 && c_idx == 0 && is_intra_cu;
