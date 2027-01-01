@@ -1,5 +1,5 @@
 # heic public API — doc(hidden) items and excluded-feature surface
-# excluded features: _dev
+# excluded features: _dev,forbid-software-backend
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -18,8 +18,8 @@
 #   enum variants                              30
 #   re-exports                                  1
 #   trait roster entries (type × trait)       140
-#   auto-trait-complete types                  16
-#   auto-trait exceptions                      12
+#   auto-trait-complete types                  17
+#   auto-trait exceptions                      11
 #
 # per-module pub lines:
 #   (root)                           11
@@ -486,7 +486,7 @@ hevc::params::Vps: Clone, Debug, Forget, Move
 
 ## auto traits
 
-16 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+17 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 heif::AuxiliaryTypeProperty: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::Av1DecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::ColorInfo: !Freeze !Send !Sync !Unpin !UnwindSafe
@@ -495,7 +495,6 @@ heif::HevcDecoderConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::Item: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::ItemProperty: !Freeze !Send !Sync !Unpin !UnwindSafe
 heif::UncompressedConfig: !Freeze !Send !Sync !Unpin !UnwindSafe
-hevc::VideoDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 hevc::params::Pps: !Freeze !Send !Sync !Unpin !UnwindSafe
 hevc::params::Sps: !Freeze !Send !Sync !Unpin !UnwindSafe
 hevc::params::TileInfo: !Freeze !Send !Sync !Unpin !UnwindSafe

@@ -6,6 +6,21 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Added
+- **Compile-time software-backend exclusion (`forbid-software-backend` feature):** Compiles out the bundled pure safe-Rust HEVC software decoder completely (`cabac`, `ctu`, `deblock`, `dpb`, `inter`, `intra`, `mc`, `residual`, `sao`, `slice`, `transform*`) even when another crate in the Cargo workspace enables `backend-rust` via feature unification. Guarantees zero software HEVC decoder symbols are compiled or linked regardless of runtime `DecoderConfig`, removes `Backend::Rust` from `recommended_backends()`, and requires at least one native or external backend to be active for the target OS.
+- **HEIF image collections via `zencodec` (`HeicCollectionFactory`, #91):** Register `HeicCollectionFactory::new(DecoderConfig::new())` with `zencodec::CodecSet::with_collection` (behind the `zencodec` feature) to enumerate and decode visible still images in resident HEIF collections. Primary images precede other visible items, thumbnails and auxiliary items are exposed through `children`, reference cycles are rejected, and resource limits are enforced.
+- **Uncompressed HEIF (`unci`, ISO/IEC 23001-17) format coverage:** Parse `cmpd` component definitions and `uncC` version 1 shorthand profiles (`rgb3`, `rgba`, `abgr`, `mono`), preserve inline alpha components (including reporting `ImageInfo::has_alpha`), and support monochrome, padding components, byte-aligned 8-bit and 9–16-bit unsigned integer samples (big- and little-endian), YCbCr 4:2:2 / 4:2:0 subsampling, all five interleave modes (component, pixel, mixed, row, tile-component), and tiling with row/tile alignment and fixed `pixel_size` strides. Verified pixel-for-pixel against `libheif` `heif-dec`.
+- **HEVC 12-bit RGB 4:4:4 verification & RExt coding tools:** Verified Main 4:4:4 12-bit RGB (`matrix_coefficients = 0` GBR, lossy and lossless) sample-for-sample against `ffmpeg` (native 12-bit planes and `to_rgb16()`), and implemented SPS/PPS range-extension `intra_smoothing_disabled_flag`, `log2_max_transform_skip_block_size_minus2` (4×4–32×32 transform skip), and `transform_skip_rotation_enabled_flag` (4×4 intra 180° residual rotation).
+
+### Changed
+- **Optional `av1` dependency (`rav1d-safe` `0.6.0` -> `0.8.1`):** Removes the unmaintained `paste` crate from the production dependency tree (replaced upstream by `pastey`), wires `Limits::max_memory_bytes` into `rav1d_safe::Settings::max_picture_bytes`, and maps AV1 `OutOfMemory` and `Cancelled` errors directly to `HeicError::OutOfMemory` and `HeicError::Cancelled`.
+
+### Fixed
+- **`zencodec` probe & memory estimate (#92):** Preserve ICC profiles and color authority in `HeicDecodeJob::probe` while honoring `DecodePolicy`, and report `peak_memory_bytes_max` from `estimate_decode_resources`.
+- **`unci` RGB channel order, `colr nclx` handling, and `uncC` field alignment:** Map ISO 23001-17 Red/Green/Blue components to `DecodedFrame`'s H.273 GBR planes (`Cr`/`Y`/`Cb`) instead of `Y`/`Cb`/`Cr`, preserve `matrix_coeffs = 0` on uncompressed RGB items even when `colr nclx` specifies a non-zero matrix, and parse `uncC`'s 4-byte `pixel_size` field at its exact ISO 23001-17 offset (fixing misaligned `row_align_size`, `tile_align_size`, and tile grid counts).
+
 ## [0.2.1] - 2026-12-09
 
 - Drop `ultrahdr-core` in favor of `zenpixels 0.6`, `zenpixels-convert 0.6.1`, `linear-srgb 0.7.1`, `zencodec 0.2`, and `zenmeta 0.1` from crates.io, removing all production `[patch.crates-io]` git pins.

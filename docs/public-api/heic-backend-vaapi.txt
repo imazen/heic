@@ -16,7 +16,7 @@
 #   free functions                              1
 #   inherent methods                            2
 #   struct fields                              42
-#   trait roster entries (type × trait)        12
+#   trait roster entries (type × trait)        18
 #   auto-trait-complete types                   2
 #   auto-trait exceptions                       1
 #
@@ -118,11 +118,11 @@ pub fn VaApiBackend::new() -> Self
 
 ## trait impls (3 types)
 
-VaApiBackend: Default, heic_core::HevcBackend
-va_hevc::VaPictureHevc: Clone, Copy, Debug, Default, Eq, PartialEq
-va_hevc::VaPictureParameterBufferHevc: Clone, Copy, Debug, Default
+VaApiBackend: Default, Forget, Move, heic_core::HevcBackend
+va_hevc::VaPictureHevc: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+va_hevc::VaPictureParameterBufferHevc: Clone, Copy, Debug, Default, Forget, Move
 
 ## auto traits
 
 2 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-VaApiBackend: !Sync
+VaApiBackend: !Freeze !RefUnwindSafe !Sync !Unpin !UnwindSafe

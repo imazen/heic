@@ -106,7 +106,7 @@ cargo test --workspace --features "backend-rust,std" --doc
 # ── 4. Supply chain ──────────────────────────────────────────────────────
 
 step "Running cargo audit + cargo deny"
-cargo audit --deny warnings --ignore RUSTSEC-2024-0436
+cargo audit --deny warnings
 cargo deny check
 
 # ── 5. CI green on HEAD ──────────────────────────────────────────────────

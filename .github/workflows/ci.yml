@@ -155,6 +155,21 @@ jobs:
       - name: Test (backend-rust + av1 + unci)
         run: cargo test --lib --features "backend-rust,std,av1,unci"
 
+      - name: forbid-software-backend gates
+        run: |
+          set -o pipefail
+          if cargo check --features "backend-rust,forbid-software-backend" 2>&1 | tee build-forbid.log; then
+            echo "::error::forbid-software-backend with only backend-rust must fail to compile."
+            exit 1
+          fi
+          if ! grep -q "forbid-software-backend" build-forbid.log; then
+            echo "::error::compile_error message missing forbid-software-backend explanation."
+            cat build-forbid.log
+            exit 1
+          fi
+          cargo clippy --lib --features "backend-rust,backend-vaapi,forbid-software-backend,parallel,fallible-alloc,zencodec,av1,unci" -- -D warnings
+          cargo test --test backend_dispatch --features "backend-rust,backend-external,forbid-software-backend,parallel,zencodec"
+
   # Decode the corpus + run every fuzz-regression seed with integer overflow
   # checks forced ON in release. The HEVC parameter-set overflow bugs
   # (scaling-list DC, long-term-RPS sum, derived transform size) only panic
@@ -239,11 +254,8 @@ jobs:
         run: cargo install --locked cargo-deny
       - name: cargo audit
         # Scans Cargo.lock against the RustSec advisory database for
-        # known security vulnerabilities. The `paste` unmaintained
-        # advisory is suppressed in deny.toml's ignore list — it has
-        # no safe upgrade path until upstream rav1e migrates, and
-        # carries no CVE.
-        run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436
+        # known security vulnerabilities and unmaintained crates.
+        run: cargo audit --deny warnings
       - name: cargo deny
         run: cargo deny check
 

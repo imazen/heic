@@ -11,9 +11,9 @@
   </picture>
 </a>
 
-HEIC/HEIF image decoder for Rust with a portable Rust HEVC backend and optional native backends for Windows, Apple platforms, Android, and Linux. Select one or more backends at build time and set their preference order at runtime.
+HEIC/HEIF image decoder for Rust with a pure safe-Rust HEVC backend and optional native backends for Windows, Apple platforms, Android, and Linux. Select one or more backends at build time and set their preference order at runtime.
 
-- `#![forbid(unsafe_code)]` in `heic` and `heic-core`
+- Pure safe-Rust (`#![forbid(unsafe_code)]`) in `heic` and `heic-core`
 - `no_std + alloc` compatible (compiles for wasm32-unknown-unknown)
 - Multi-codec: HEVC (built-in), AV1 via [rav1d-safe] (`av1` feature), uncompressed HEIF via [zenflate] (`unci` feature)
 - AVX2/SSE4.1/NEON SIMD acceleration with automatic scalar fallback
@@ -25,7 +25,7 @@ HEIC/HEIF image decoder for Rust with a portable Rust HEVC backend and optional 
 
 ```toml
 [dependencies]
-heic = { version = "0.2.1", features = ["backend-rust"] }
+heic = { version = "0.2.2", features = ["backend-rust"] }
 ```
 
 ```rust
@@ -58,11 +58,11 @@ The bundled corpus exercises grids, derived images, HDR gain maps, metadata, and
 - Multi-codec dispatch: HEVC, AV1 (`av1` feature), uncompressed HEIF (`unci` feature)
 - Full HEVC I-frame decoding (VPS/SPS/PPS, CABAC, intra prediction, transforms)
 - AV1 still image decoding via rav1d-safe (`av1` feature)
-- Uncompressed HEIF with deflate/zlib decompression via zenflate (`unci` feature)
+- Uncompressed HEIF (`unci`, ISO/IEC 23001-17) with `cmpd`/`uncC` v0 & v1, 8/9–16-bit byte-aligned unsigned RGB/RGBA/ABGR/Mono/YCbCr (4:4:4, 4:2:2, 4:2:0), inline alpha, interleave modes 0–4, tiling, and deflate/zlib via zenflate (`unci` feature)
 - Deblocking filter and SAO (Sample Adaptive Offset)
 - YCbCr→RGB with BT.601/BT.709/BT.2020 matrices (full + limited range)
 - CICP color info from HEVC VUI and HEIF colr nclx (container overrides codec)
-- 10-bit HEVC with transparent 8-bit downconvert or 16-bit output preservation
+- 10-bit and 12-bit HEVC (including 12-bit RGB 4:4:4) with 8-bit downconvert or 16-bit output preservation
 - Alpha plane decoding from auxiliary images (HEVC and AV1)
 - HDR gain map extraction (Apple `urn:com:apple:photo:2020:aux:hdrgainmap`)
 - EXIF, XMP, and ICC profile extraction (zero-copy where possible)
@@ -83,10 +83,10 @@ inputs are available through `children`. Each `ImageId` selects one item for
 full-image decode, preserving its rotation and mirror as orientation metadata.
 
 ### Known limitations
-- HEVC range-extension (RExt) *coding tools* beyond the chroma formats and bit depths — e.g. the PPS `chroma_qp_offset_list` (`cu_chroma_qp_offset_flag`) — are not implemented; a stream using one fails with a CABAC desync error rather than decoding. 4:0:0 / 4:2:0 / 4:2:2 / 4:4:4 at 8 and 10 bit all decode (4:2:2 since #48).
+- HEVC range-extension (RExt): 4:0:0 / 4:2:0 / 4:2:2 / 4:4:4 at 8, 10, and 12 bit (including 12-bit RGB 4:4:4), `cu_transquant_bypass` + `implicit_rdpcm`, PPS `sao_offset_scale`, `intra_smoothing_disabled_flag`, `log2_max_transform_skip_block_size`, and `transform_skip_rotation_enabled_flag` are implemented. Other RExt coding tools (such as `chroma_qp_offset_list`, `cross_component_prediction`, `explicit_rdpcm`, `extended_precision_processing`, `persistent_rice_adaptation`, `transform_skip_context`, and `cabac_bypass_alignment`) are not yet implemented and streams using them will fail.
 - The raw `VideoDecoder` supports P and B slices. Some inter-picture conformance streams still differ from the reference output.
-- JPEG and H.264/AVC codecs in HEIF: detected but not decoded
-- Brotli-compressed uncompressed HEIF: not yet supported (deflate/zlib only)
+- JPEG and H.264/AVC codecs in HEIF, and `mski` mask items: not decoded
+- Uncompressed HEIF (`unci`): Brotli compression, per-tile/per-row compressed streams, floating-point components, and sub-byte bit-packed layouts (such as R5G6B5 / R7G7B7) are not yet supported
 - PQ/HLG transfer functions: parsed and exposed via `ImageInfo`, but no EOTF applied — callers handle tone-mapping
 
 ## Backends
@@ -96,13 +96,13 @@ full-image decode, preserving its rotation and mirror as orientation metadata.
 For `no_std + alloc`, disable the default features and select the Rust backend.
 
 ```toml
-heic = { version = "0.2.1", default-features = false, features = ["backend-rust"] }
+heic = { version = "0.2.2", default-features = false, features = ["backend-rust"] }
 ```
 
 | Backend | Cargo feature | Targets | Status |
 |---|---|---|---|
 | Application-provided HEVC | `backend-external` | `std` targets | Supply an `ExternalHevcBackend` with `DecoderConfig::with_external_backend`. Enable `backend-rust` for software fallback. |
-| Pure-Rust HEVC | `backend-rust` | all | Runs in the portable corpus and HEVC conformance suites. |
+| Pure safe-Rust HEVC | `backend-rust` | all | Runs in the portable corpus and HEVC conformance suites. |
 | Media Foundation | `backend-mediafoundation` | Windows | Production. Runtime-CI verified on `windows-11-arm` with HEVC Video Extensions side-loaded. |
 | VideoToolbox | `backend-videotoolbox` | macOS, iOS, tvOS, visionOS | Runtime tests on Apple Silicon macOS cover the bundled corpus and exact Main10 sample readback. |
 | MediaCodec | `backend-mediacodec` | Android | Runtime CI decodes a still image and a grid in an x86-64 Android emulator. |
@@ -130,11 +130,20 @@ let output = DecoderConfig::new()
 
 `BackendError::Unavailable` (driver / DLL / OS support missing) and `BackendError::Decode` (bitstream rejected) both fall through to the next backend; `LimitsExceeded` and `Cancelled` short-circuit.
 
+To guarantee that the bundled software HEVC decoder is completely compiled out and never linked into your binary—even if another dependency in your workspace enables `backend-rust` via Cargo feature unification—enable `forbid-software-backend` alongside at least one native or external backend:
+
+```toml
+heic = { version = "0.2.2", features = ["backend-videotoolbox", "forbid-software-backend"] }
+```
+
+With `forbid-software-backend` enabled, `recommended_backends()` omits `Backend::Rust`, no software HEVC decoder modules are compiled or referenced regardless of runtime `DecoderConfig`, and builds without an active native or external backend for the target fail at compile time.
+
 ## Features
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `backend-rust` | no | Pure-Rust HEVC decoder. Always available; runs on every target. |
+| `backend-rust` | no | Pure safe-Rust HEVC decoder. Always available; runs on every target. |
+| `forbid-software-backend` | no | Compile-time override that compiles out and strips the bundled software HEVC decoder completely (even if `backend-rust` is enabled elsewhere in the Cargo dependency graph), regardless of runtime config. Requires a native or external backend for the target OS. |
 | `backend-external` | no | Application-provided HEVC backend. Implies `std`. |
 | `backend-mediafoundation` | no | Windows Media Foundation HEVC MFT (requires HEVC Video Extensions). |
 | `backend-videotoolbox` | no | Apple VideoToolbox HEVC decoder (macOS / iOS / tvOS / visionOS). |

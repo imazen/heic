@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)         1
 #   pub consts/statics                          1
 #   inherent methods                            3
-#   trait roster entries (type × trait)         2
+#   trait roster entries (type × trait)         4
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
@@ -31,7 +31,7 @@ pub fn MediaCodecBackend::new() -> Self
 
 ## trait impls (1 types)
 
-MediaCodecBackend: Default, heic_core::HevcBackend
+MediaCodecBackend: Default, Forget, Move, heic_core::HevcBackend
 
 ## auto traits
 

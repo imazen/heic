@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: heic-core.txt 211 lines (supported surface) | heic-core.features.txt 4 added (features: fallible-alloc,std,zenpixels) | heic-core.internal.txt 25 lines (25 hidden + 0 excluded-feature)
+# files: heic-core.txt 217 lines (supported surface) | heic-core.features.txt 4 added (features: fallible-alloc,std,zenpixels) | heic-core.internal.txt 25 lines (25 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -17,8 +17,9 @@
 #   inherent methods                           42
 #   struct fields                             133
 #   enum variants                               7
-#   trait roster entries (type × trait)        23
-#   auto-trait-complete types                   8
+#   trait roster entries (type × trait)        39
+#   auto-trait-complete types                   3
+#   auto-trait exceptions                       5
 #
 # per-module pub lines:
 #   (root)                           53
@@ -234,16 +235,22 @@ pub fn HevcBackend::decode_hevc(&mut self, &HvccParams<'_>, &[u8], &dyn enough::
 pub fn HevcBackend::is_available(&self) -> bool
 pub fn HevcBackend::name(&self) -> &'static str
 
-## trait impls (7 types)
+## trait impls (8 types)
 
-BackendError: Debug, Display
-error::HevcError: Clone, Copy, Debug, Display, Eq, PartialEq
-frame::DecodedFrame: Clone, Debug
-sps::HevcScalingListData: Clone, Debug, Eq, PartialEq
-sps::ParsedPps: Clone, Debug, Default
-sps::ParsedSps: Clone, Debug, Default
-sps::SpsRangeExtension: Clone, Debug, Default
+BackendError: Debug, Display, Forget, Move
+HvccParams<'a>: Forget, Move
+error::HevcError: Clone, Copy, Debug, Display, Eq, Forget, Move, PartialEq
+frame::DecodedFrame: Clone, Debug, Forget, Move
+sps::HevcScalingListData: Clone, Debug, Eq, Forget, Move, PartialEq
+sps::ParsedPps: Clone, Debug, Default, Forget, Move
+sps::ParsedSps: Clone, Debug, Default, Forget, Move
+sps::SpsRangeExtension: Clone, Debug, Default, Forget, Move
 
 ## auto traits
 
-8 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+3 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+BackendError: !Freeze !Send !Sync !Unpin !UnwindSafe
+HvccParams<'a>: !Freeze !Send !Sync !Unpin !UnwindSafe
+frame::DecodedFrame: !Freeze !Send !Sync !Unpin !UnwindSafe
+sps::ParsedPps: !Freeze !Send !Sync !Unpin !UnwindSafe
+sps::ParsedSps: !Freeze !Send !Sync !Unpin !UnwindSafe
