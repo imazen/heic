@@ -10,11 +10,15 @@
 use alloc::vec::Vec;
 
 use super::bitstream::BitstreamReader;
-use super::inter::{MAX_NUM_REF_PICS, RefPicLists};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+use super::inter::RefPicLists;
 use crate::error::HevcError;
 
 use super::Result;
 use whereat::at;
+
+/// Maximum number of reference pictures per list
+pub const MAX_NUM_REF_PICS: usize = 16;
 
 /// Maximum number of short-term reference picture sets in SPS
 pub const MAX_SHORT_TERM_RPS_COUNT: usize = 64;
@@ -240,6 +244,7 @@ pub fn parse_short_term_rps(
 /// Derive Picture Order Count for the current picture (H.265 8.3.1)
 ///
 /// Returns the full 32-bit POC value.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub fn derive_poc(
     slice_pic_order_cnt_lsb: u32,
     log2_max_poc_lsb: u8,
@@ -274,6 +279,7 @@ pub fn derive_poc(
 /// `num_ref_idx_active`: \[L0, L1\] active reference counts from slice header
 /// `ref_pic_list_modification`: optional reordering tables \[L0\]\[L1\]
 /// `slice_type_is_b`: true if B-slice (L1 is constructed differently)
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub fn build_ref_pic_lists(
     curr_poc: i32,
     rps: &ShortTermRefPicSet,
@@ -405,6 +411,7 @@ pub fn build_ref_pic_lists(
 }
 
 /// Find a DPB entry by POC value. Returns the DPB slot index.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn find_dpb_by_poc(dpb_slots: &[(usize, i32)], poc: i32) -> Option<usize> {
     dpb_slots
         .iter()
@@ -457,6 +464,7 @@ fn sort_delta_pocs_increasing(
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn test_poc_derivation_irap() {
         let (poc, lsb, msb) = derive_poc(0, 8, 0, 0, true, false);
@@ -465,12 +473,14 @@ mod tests {
         assert_eq!(msb, 0);
     }
 
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn test_poc_derivation_increment() {
         let (poc, _, _) = derive_poc(1, 8, 0, 0, false, false);
         assert_eq!(poc, 1);
     }
 
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn test_poc_derivation_wrap() {
         // POC LSB wraps around: prev_lsb=250, curr_lsb=5, max=256

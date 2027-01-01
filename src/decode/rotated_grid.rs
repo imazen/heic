@@ -11,7 +11,9 @@ use crate::heif::HevcDecoderConfig;
 use crate::hevc::{DecodedFrame, transforms::orient_plane_into};
 use crate::{HeicError, Limits, Result};
 
-use super::parallel::{for_each_rust_tile, grid_tile_workers};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+use super::parallel::for_each_rust_tile;
+use super::parallel::grid_tile_workers;
 
 pub(super) struct Grid {
     width: u32,
@@ -90,6 +92,7 @@ impl Grid {
 
         let mut decoder = TileDecoder::new(backends, data.len() > 1);
         self.assemble(config.bit_depth_luma_minus8 + 8, |place| {
+            #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
             if decoder.uses_rust() {
                 return for_each_rust_tile::<false>(data, config, workers, stop, place);
             }
@@ -240,7 +243,11 @@ impl Band<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 #[test]
 fn rotating_grid_tiles_matches_rotating_the_assembled_frame() {
     use crate::heif::{self, FourCC};
@@ -322,6 +329,7 @@ fn rotating_grid_tiles_matches_rotating_the_assembled_frame() {
 #[cfg(all(
     test,
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     target_arch = "x86_64",
     target_os = "linux"
 ))]

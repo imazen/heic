@@ -395,7 +395,11 @@ fn publish(
     ImageOutput::packed(buffer, Vec::new(), interpretation).map_err(located)
 }
 
-#[cfg(all(test, feature = "backend-rust"))]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 mod tests {
     use super::*;
     use zencodec::source::{ReadAtShim, SliceReadAt};

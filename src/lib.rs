@@ -111,7 +111,35 @@ extern crate alloc;
 // As new native backends land (mediafoundation, videotoolbox, mediacodec,
 // vaapi, d3d11va), they get added to the cfg-any list below paired with the
 // target_os they support.
+#[cfg(all(
+    feature = "forbid-software-backend",
+    not(any(
+        feature = "backend-external",
+        all(feature = "backend-mediafoundation", target_os = "windows"),
+        all(
+            feature = "backend-videotoolbox",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        ),
+        all(feature = "backend-mediacodec", target_os = "android"),
+        all(feature = "backend-vaapi", target_os = "linux"),
+        all(feature = "backend-d3d11va", target_os = "windows"),
+    ))
+))]
+compile_error!(
+    "heic: `forbid-software-backend` disables `backend-rust`, and no native or \
+     external HEVC backend is enabled for this target. Enable at least one of: \
+     `backend-mediafoundation` (windows), `backend-videotoolbox` (apple), \
+     `backend-mediacodec` (android), `backend-vaapi` (linux), \
+     `backend-d3d11va` (windows), or `backend-external`."
+);
+
 #[cfg(not(any(
+    feature = "forbid-software-backend",
     feature = "backend-rust",
     feature = "backend-external",
     all(feature = "backend-mediafoundation", target_os = "windows"),
@@ -178,6 +206,7 @@ pub(crate) fn alloc_hevc_zeroed<T: bytemuck::Zeroable>(
 
 /// Fallible vec allocation — called by `try_vec!` when `fallible-alloc` is enabled.
 #[cfg(feature = "fallible-alloc")]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn alloc_vec_fallible<T: Clone>(
     len: usize,
@@ -239,6 +268,7 @@ pub use hevc::{DecodedFrame, VideoDecoder};
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn enable_deblock_trace() {
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     hevc::enable_deblock_trace();
 }
 
@@ -246,8 +276,15 @@ pub fn enable_deblock_trace() {
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn cabac_bin_trace(limit: u32) {
-    hevc::cabac::BIN_TRACE_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
-    hevc::cabac::BIN_TRACE_COUNTER.store(0, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+    {
+        hevc::cabac::BIN_TRACE_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+        hevc::cabac::BIN_TRACE_COUNTER.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+    {
+        let _ = limit;
+    }
 }
 
 // Re-export Stop and Unstoppable for ergonomics

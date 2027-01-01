@@ -1,12 +1,18 @@
 //! Worker allocation, tile scheduling, and packed RGB output.
 
-use alloc::{borrow::Cow, vec::Vec};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 use enough::Stop;
 use rayon::prelude::*;
-use whereat::{ResultAtExt, at};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+use whereat::ResultAtExt;
+use whereat::at;
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 use super::grid_chroma_subsampling;
 use crate::{DecoderConfig, HeicError, PixelLayout, Result};
 
@@ -475,6 +481,7 @@ pub(super) fn tile_worker_limit(max_threads: Option<usize>) -> usize {
         .map_or(available, |count| count.min(available))
 }
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn decode_rust_tile(
     config: &crate::heif::HevcDecoderConfig,
     data: &[u8],
@@ -498,6 +505,7 @@ pub(super) fn grid_tile_workers(
 
 /// Deliver decoded tiles in raster order while bounding the number of
 /// decoded frames waiting for the stream's consumer.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(super) fn for_each_rust_tile_in_order(
     tiles: &[Cow<'_, [u8]>],
     config: &crate::heif::HevcDecoderConfig,
@@ -528,6 +536,7 @@ pub(super) fn for_each_rust_tile_in_order(
 /// the consumer finishes with its last one, including when decode times differ.
 /// A rejected tile lets the caller retry through its raster-ordered path.
 /// Prioritize compressed tile sizes on Android when output rows are disjoint.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(super) fn for_each_rust_tile<const PRIORITIZE: bool>(
     data: &[Cow<'_, [u8]>],
     config: &crate::heif::HevcDecoderConfig,
@@ -546,6 +555,7 @@ pub(super) fn for_each_rust_tile<const PRIORITIZE: bool>(
 }
 
 /// Give each tile worker its own scratch state for the lifetime of the job.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
     data: &[Cow<'_, [u8]>],
     config: &crate::heif::HevcDecoderConfig,
@@ -639,6 +649,7 @@ pub(super) fn for_each_rust_tile_with<S, const PRIORITIZE: bool>(
     Ok(!rejected.into_inner())
 }
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(super) fn assemble_rust_grid(
     output: &mut crate::hevc::DecodedFrame,
     data: &[Cow<'_, [u8]>],
@@ -718,7 +729,11 @@ fn medium_rgba_conversion_matches_serial_with_crop() {
     }
 }
 
-#[cfg(all(test, feature = "backend-rust"))]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 #[test]
 fn overlapping_grid_tiles_keep_raster_order() {
     use super::blit_tile_to_grid;

@@ -9,7 +9,7 @@
 pub const MAX_NUM_MERGE_CAND: usize = 5;
 
 /// Maximum number of reference pictures per list
-pub const MAX_NUM_REF_PICS: usize = 16;
+pub use super::refpic::MAX_NUM_REF_PICS;
 
 /// Motion vector in quarter-pel luma sample units
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -2769,6 +2769,7 @@ mod tests {
         assert_eq!(policy_to_threads(ThreadingPolicy::Parallel), 0);
     }
 
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn single_thread_decode_via_adapter() {
         use zencodec::decode::{Decode, DecodeJob as _, DecoderConfig as _};
@@ -2795,6 +2796,7 @@ mod tests {
     }
 
     /// Verify SingleThread native decode via with_max_threads on DecodeRequest.
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn single_thread_native_decode() {
         let data = read_example_fixture();

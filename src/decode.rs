@@ -24,7 +24,11 @@ mod packed_grid;
 mod parallel;
 #[cfg(all(feature = "parallel", feature = "fast-transpose"))]
 mod rotated_grid;
-#[cfg(feature = "parallel")]
+#[cfg(all(
+    feature = "parallel",
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 use parallel::{assemble_rust_grid, for_each_rust_tile_in_order, grid_tile_workers};
 #[cfg(feature = "parallel")]
 pub(crate) use parallel::{in_decode_pool, to_pixels_parallel};
@@ -185,11 +189,21 @@ impl DecodedPrimary {
 }
 
 fn supports_serial_rust_rotation(backends: crate::backend::BackendSet<'_>) -> bool {
-    #[cfg(all(feature = "backend-rust", target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend"),
+        target_arch = "x86_64",
+        target_os = "linux"
+    ))]
     {
         backends.first() == Some(&crate::Backend::Rust)
     }
-    #[cfg(not(all(feature = "backend-rust", target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend"),
+        target_arch = "x86_64",
+        target_os = "linux"
+    )))]
     {
         let _ = backends;
         false
@@ -449,6 +463,7 @@ fn decode_item(
             if let Some(ref config) = item.hevc_config {
                 #[cfg(all(
                     feature = "backend-rust",
+                    not(feature = "forbid-software-backend"),
                     feature = "parallel",
                     any(not(target_family = "wasm"), heic_wasi_threads),
                 ))]
@@ -467,6 +482,7 @@ fn decode_item(
                 };
                 #[cfg(not(all(
                     feature = "backend-rust",
+                    not(feature = "forbid-software-backend"),
                     feature = "parallel",
                     any(not(target_family = "wasm"), heic_wasi_threads),
                 )))]
@@ -2163,7 +2179,11 @@ fn decode_grid(
             .max_memory_bytes
             .unwrap_or(u64::MAX)
             .saturating_sub(resident_bytes);
-        #[cfg(feature = "parallel")]
+        #[cfg(all(
+            feature = "parallel",
+            feature = "backend-rust",
+            not(feature = "forbid-software-backend")
+        ))]
         if decoder.uses_rust() {
             let workers = grid_tile_workers((tile_width, tile_height), scratch_budget, max_threads)
                 .min(tile_data_list.len());
@@ -2445,7 +2465,11 @@ pub(crate) fn try_decode_grid_streaming(
         pulse.advance(1);
         check_stop(stop)
     };
-    #[cfg(feature = "parallel")]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend")
+    ))]
     if decoder.uses_rust() {
         for_each_rust_tile_in_order(
             &tile_data_list,
@@ -2457,7 +2481,11 @@ pub(crate) fn try_decode_grid_streaming(
         return Ok(Some((output_width, output_height)));
     }
 
-    #[cfg(not(feature = "parallel"))]
+    #[cfg(not(all(
+        feature = "parallel",
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend")
+    )))]
     let _ = max_threads;
     decoder.for_each_tile(
         tile_config,
@@ -2486,6 +2514,12 @@ pub(crate) fn try_decode_grid_to_sink(
     max_threads: Option<usize>,
     backends: BackendSet<'_>,
 ) -> Result<Option<(u32, u32)>> {
+    #[cfg(not(all(
+        feature = "parallel",
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend")
+    )))]
+    let _ = max_threads;
     let stop: &dyn Stop = pulse;
     let limits = limits.unwrap_or(&DEFAULT_LIMITS);
 
@@ -2640,7 +2674,11 @@ pub(crate) fn try_decode_grid_to_sink(
             );
             Ok(())
         };
-        #[cfg(feature = "parallel")]
+        #[cfg(all(
+            feature = "parallel",
+            feature = "backend-rust",
+            not(feature = "forbid-software-backend")
+        ))]
         if decoder.uses_rust() {
             for_each_rust_tile_in_order(
                 row_data,

@@ -105,4 +105,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run regression seeds
-        run: cargo test --all-features --test fuzz_regression
+        run: cargo test --features "backend-rust,std,av1,unci,zencodec,inventory,parallel,fallible-alloc,image" --test fuzz_regression

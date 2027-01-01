@@ -110,7 +110,7 @@ fn windows_backends_via_host() {
     );
 }
 
-#[cfg(feature = "backend-rust")]
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 #[test]
 fn rust_backend_decodes_example() {
     let data = read_example();
@@ -129,6 +129,7 @@ fn rust_backend_decodes_example() {
 /// and the decode still succeeds.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-mediafoundation",
     target_os = "windows"
 ))]
@@ -182,6 +183,7 @@ fn mediafoundation_alone_decodes_when_required() {
 /// (including example.heic) hits 0 bad pixels.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-mediafoundation",
     target_os = "windows"
 ))]
@@ -237,6 +239,7 @@ fn videotoolbox_decodes_example() {
 
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-videotoolbox",
     target_os = "macos",
     target_arch = "aarch64"
@@ -273,6 +276,7 @@ fn videotoolbox_reused_still_sessions_match_rust() {
 /// genuine regressions (silent failures land below 0).
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-videotoolbox",
     any(
         target_os = "macos",
@@ -308,6 +312,7 @@ fn videotoolbox_vs_rust_corpus_diff() {
 /// future CI runners with `windows-2025-gpu` runner type can set it.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-d3d11va",
     target_os = "windows"
 ))]
@@ -363,6 +368,7 @@ fn d3d11va_decodes_example_on_hardware() {
 /// apple-hdr/hdr-sample.heic.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-d3d11va",
     target_os = "windows"
 ))]
@@ -409,6 +415,7 @@ fn d3d11va_vs_rust_synthetic_corpus() {
 /// crate regardless — this test adds the missing *runtime decode* coverage.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-vaapi",
     target_os = "linux"
 ))]
@@ -434,6 +441,7 @@ fn vaapi_decodes_example_on_hardware() {
 /// Exercise Main10/P010 readback and compare samples at their native depth.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-vaapi",
     target_os = "linux"
 ))]
@@ -462,6 +470,7 @@ fn vaapi_main10_samples_match_rust() {
 /// All native grid entry points must produce the same pixels.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-vaapi",
     target_os = "linux"
 ))]
@@ -551,6 +560,7 @@ fn vaapi_grid_streaming_matches_full_decode() {
 /// similarity, not bit-exactness. Gated on `HEIC_VAAPI_HW=1`.
 #[cfg(all(
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     feature = "backend-vaapi",
     target_os = "linux"
 ))]
@@ -594,7 +604,11 @@ fn vaapi_vs_rust_corpus_diff() {
 /// failing to decode are reported but don't fail the test (we want a
 /// survey, not a hard gate). The test skips cleanly when the env
 /// variable is unset.
-#[cfg(all(feature = "backend-rust", feature = "std",))]
+#[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
+    feature = "std"
+))]
 #[test]
 fn extended_corpus_survey() {
     let Ok(corpus_dir) = std::env::var("HEIC_EXTENDED_CORPUS") else {
@@ -673,7 +687,6 @@ fn extended_corpus_survey() {
 }
 
 /// Empty allowlist must produce `HeicError::NoBackendSelected`.
-#[cfg(feature = "backend-rust")]
 #[test]
 fn empty_allowlist_errors_cleanly() {
     let data = read_example();
@@ -686,4 +699,140 @@ fn empty_allowlist_errors_cleanly() {
         msg.contains("no HEVC backend selected"),
         "unexpected error: {msg}"
     );
+}
+
+#[cfg(feature = "forbid-software-backend")]
+#[test]
+fn forbid_software_backend_blocks_software_decode_and_keeps_probing() {
+    let data = read_example();
+
+    // Probing container + SPS headers still works with software HEVC stripped.
+    let info = heic::ImageInfo::from_bytes(&data).expect("ImageInfo probe must succeed");
+    assert_eq!((info.width, info.height), (1280, 854));
+
+    // Direct raw HEVC decode entry points and VideoDecoder must all reject.
+    let dummy = [0u8, 0, 0, 1, 0x02, 0x01, 0x00];
+    assert!(matches!(
+        heic::hevc::decode(&dummy).unwrap_err().error(),
+        heic::HevcError::Unsupported(_)
+    ));
+    let container = heic::heif::parse(&data, &heic::Unstoppable).unwrap();
+    let primary = container.primary_item().unwrap();
+    let ids = container.get_item_references(primary.id, heic::heif::FourCC::DIMG);
+    let tile_id = ids.first().copied().unwrap_or(primary.id);
+    let tile_item = container.get_item(tile_id).unwrap();
+    let tile_cfg = tile_item.hevc_config.as_ref().unwrap();
+    let tile_bytes = container.get_item_data(tile_id).unwrap();
+    assert!(matches!(
+        heic::hevc::decode_with_config(tile_cfg, &tile_bytes)
+            .unwrap_err()
+            .error(),
+        heic::HevcError::Unsupported(_)
+    ));
+    assert!(matches!(
+        heic::hevc::decode_with_config_stop(tile_cfg, &tile_bytes, &heic::Unstoppable)
+            .unwrap_err()
+            .error(),
+        heic::HevcError::Unsupported(_)
+    ));
+    let mut vd = heic::VideoDecoder::new(4);
+    assert!(matches!(
+        vd.decode_annex_b(&dummy).unwrap_err().error(),
+        heic::HevcError::Unsupported(_)
+    ));
+
+    // Even when `backend-rust` is also enabled via Cargo feature unification,
+    // `recommended_backends()` omits `Backend::Rust` and explicit runtime
+    // selection of `Backend::Rust` refuses to decode.
+    #[cfg(feature = "backend-rust")]
+    {
+        assert!(!heic::recommended_backends().contains(&Backend::Rust));
+        let err = DecoderConfig::new()
+            .with_backend(Backend::Rust)
+            .decode(&data, PixelLayout::Rgba8)
+            .expect_err("Backend::Rust must be unavailable when forbid-software-backend is set");
+        match err.error() {
+            heic::HeicError::AllBackendsFailed {
+                detail,
+                rejected_bitstream,
+            } => {
+                assert!(!rejected_bitstream);
+                assert!(
+                    detail.contains("forbid-software-backend"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected AllBackendsFailed, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(all(feature = "forbid-software-backend", feature = "backend-external"))]
+#[test]
+fn forbid_software_backend_allows_external_and_blocks_rust_fallthrough() {
+    #[derive(Debug)]
+    struct SyntheticExternal {
+        available: bool,
+    }
+
+    impl heic::ExternalHevcBackend for SyntheticExternal {
+        fn decode_hevc(
+            &self,
+            _config: &heic::heif::HevcDecoderConfig,
+            params: &heic::HvccParams<'_>,
+            _image_data: &[u8],
+            _stop: &dyn heic::Stop,
+        ) -> Result<heic::DecodedFrame, heic::BackendError> {
+            if !self.available {
+                return Err(heic::BackendError::Unavailable("synthetic unavailable"));
+            }
+            let mut frame = heic::DecodedFrame::with_params(
+                params.coded_width,
+                params.coded_height,
+                params.bit_depth_luma,
+                params.chroma_format_idc,
+            )
+            .map_err(|e| heic::BackendError::Decode(e.to_string()))?;
+            frame.set_crop(
+                params.crop_left,
+                params.crop_right,
+                params.crop_top,
+                params.crop_bottom,
+            );
+            frame.y_plane.fill(128);
+            frame.cb_plane.fill(128);
+            frame.cr_plane.fill(128);
+            Ok(frame)
+        }
+    }
+
+    let data = std::fs::read("testdata/features/bt709.heic").expect("bt709.heic exists");
+
+    // External backend succeeds end-to-end with software HEVC stripped.
+    let ok_cfg = DecoderConfig::new()
+        .with_external_backend(SyntheticExternal { available: true })
+        .with_backend(Backend::External);
+    let out = ok_cfg
+        .decode(&data, PixelLayout::Rgba8)
+        .expect("external backend must decode with forbid-software-backend");
+    assert!(out.width > 0 && out.height > 0);
+    assert_eq!(out.data.len(), (out.width * out.height * 4) as usize);
+
+    // When external reports unavailable, allowlist [External, Rust] must NOT
+    // fall through to software HEVC.
+    #[cfg(feature = "backend-rust")]
+    {
+        let err = DecoderConfig::new()
+            .with_external_backend(SyntheticExternal { available: false })
+            .with_backends(&[Backend::External, Backend::Rust])
+            .decode(&data, PixelLayout::Rgba8)
+            .expect_err("must not fall back to software backend");
+        assert!(matches!(
+            err.error(),
+            heic::HeicError::AllBackendsFailed {
+                rejected_bitstream: false,
+                ..
+            }
+        ));
+    }
 }

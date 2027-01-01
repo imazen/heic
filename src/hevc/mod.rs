@@ -4,47 +4,88 @@
 //! for decoding HEIC still images.
 
 pub(crate) mod bitstream;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) mod cabac;
 pub(crate) mod color_convert;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod ctu;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod deblock;
 #[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     target_arch = "aarch64",
     any(target_vendor = "apple", target_os = "android")
 ))]
 mod deblock_neon;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
+    target_arch = "wasm32"
+))]
 mod deblock_wasm;
-#[cfg(all(target_arch = "x86_64", target_os = "android"))]
+#[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
+    target_arch = "x86_64",
+    target_os = "android"
+))]
 mod deblock_x86;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) mod debug;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) mod dpb;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) mod inter;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod intra;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) mod mc;
 pub mod params;
 mod picture;
 pub(crate) mod refpic;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod residual;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod sao;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod slice;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod transform;
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 mod transform_simd;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
+    target_arch = "aarch64"
+))]
 mod transform_simd_neon;
 pub(crate) mod transforms;
 
 pub use picture::DecodedFrame;
 
-#[cfg(feature = "std")]
+#[cfg(all(
+    feature = "std",
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 pub use deblock::enable_deblock_trace;
+
+/// No-op when the software HEVC backend is compiled out.
+#[cfg(all(
+    feature = "std",
+    not(all(feature = "backend-rust", not(feature = "forbid-software-backend")))
+))]
+pub fn enable_deblock_trace() {}
 
 use crate::error::HevcError;
 use crate::heif::HevcDecoderConfig;
 use alloc::vec::Vec;
 use whereat::{At, at};
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 use dpb::{Dpb, DpbEntry};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 use inter::RefPicLists;
 
 /// Result of every HEVC decoder entry point: a [`whereat`]-located
@@ -65,10 +106,18 @@ pub fn decode(data: &[u8]) -> Result<DecodedFrame> {
     decode_with_stop(data, &enough::Unstoppable)
 }
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) fn decode_with_stop(data: &[u8], stop: &dyn enough::Stop) -> Result<DecodedFrame> {
     // Parse NAL units
     let nal_units = bitstream::parse_nal_units(data)?;
     decode_nal_units(&nal_units, stop, None, None)
+}
+
+#[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+pub(crate) fn decode_with_stop(_data: &[u8], _stop: &dyn enough::Stop) -> Result<DecodedFrame> {
+    Err(at!(HevcError::Unsupported(
+        "software HEVC backend is disabled at compile time",
+    )))
 }
 
 /// Decode HEVC from HEIC container (config + image data)
@@ -95,6 +144,7 @@ pub fn decode_with_config_stop(
 }
 
 /// Reuse an owned still-image frame only when it matches the next coded geometry.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) fn decode_with_config_reusing(
     config: &HevcDecoderConfig,
     image_data: &[u8],
@@ -104,22 +154,37 @@ pub(crate) fn decode_with_config_reusing(
     decode_configured(config, image_data, stop, recycled, None)
 }
 
+#[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+pub(crate) fn decode_with_config_reusing(
+    _config: &HevcDecoderConfig,
+    _image_data: &[u8],
+    _stop: &dyn enough::Stop,
+    _recycled: Option<DecodedFrame>,
+) -> Result<DecodedFrame> {
+    Err(at!(HevcError::Unsupported(
+        "software HEVC backend is disabled at compile time",
+    )))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct WavefrontBudget {
     #[cfg(all(
         feature = "backend-rust",
+        not(feature = "forbid-software-backend"),
         feature = "parallel",
         any(not(target_family = "wasm"), heic_wasi_threads)
     ))]
     pub(crate) workers: usize,
     #[cfg(all(
         feature = "backend-rust",
+        not(feature = "forbid-software-backend"),
         feature = "parallel",
         any(not(target_family = "wasm"), heic_wasi_threads)
     ))]
     pub(crate) memory: Option<u64>,
 }
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub(crate) fn decode_configured(
     config: &HevcDecoderConfig,
     image_data: &[u8],
@@ -165,6 +230,7 @@ pub fn get_info_from_config(config: &HevcDecoderConfig) -> Result<ImageInfo> {
 /// `stop` is forwarded into the per-slice CTU loop so cancellation is observed
 /// mid-frame, not only at slice entry. Pass [`enough::Unstoppable`] when
 /// cancellation is not needed.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn decode_nal_units(
     nal_units: &[bitstream::NalUnit<'_>],
     stop: &dyn enough::Stop,
@@ -322,6 +388,7 @@ pub fn get_info(data: &[u8]) -> Result<ImageInfo> {
 /// This list is what `SliceContext` needs to convert WPP/tile entry point
 /// offsets (per H.265 spec 7.4.7.1, expressed in EBSP byte space) into RBSP
 /// offsets within `slice_data` before seeking.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn compute_ep_positions_in_slice_data(
     payload_ep_positions: &[usize],
     data_offset_rbsp: usize,
@@ -397,6 +464,7 @@ pub struct ImageInfo {
 /// For multi-frame decoding (P/B slices), create a `VideoDecoder` and
 /// feed NAL units sequentially. For single I-frame HEIC still images,
 /// use the simpler `decode()` or `decode_with_config()` functions.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 pub struct VideoDecoder {
     /// Current SPS
     sps: Option<params::Sps>,
@@ -420,7 +488,48 @@ pub struct VideoDecoder {
     pub disable_loop_filters: bool,
 }
 
+/// Stub HEVC video decoder when the software HEVC backend is compiled out.
+#[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+pub struct VideoDecoder {
+    /// Enable MV tracing for the next inter frame
+    pub mv_trace_next_inter: bool,
+    /// Enable MV tracing for a specific POC (-1 = disabled)
+    pub mv_trace_poc: i32,
+    /// Disable deblocking and SAO for all frames (for debugging)
+    pub disable_loop_filters: bool,
+}
+
+#[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+impl VideoDecoder {
+    /// Create a new video decoder (software HEVC decoding is disabled in this build).
+    pub fn new(_max_dpb_size: usize) -> Self {
+        Self {
+            mv_trace_next_inter: false,
+            mv_trace_poc: -1,
+            disable_loop_filters: false,
+        }
+    }
+
+    /// Decode a single NAL unit. Returns `Unsupported` when the software backend is disabled.
+    pub fn decode_nal(&mut self, _nal: &bitstream::NalUnit<'_>) -> Result<Option<DecodedFrame>> {
+        Err(at!(HevcError::Unsupported(
+            "software HEVC backend is disabled at compile time",
+        )))
+    }
+
+    /// Decode an entire Annex B bitstream. Returns `Unsupported` when the software backend is disabled.
+    pub fn decode_annex_b(&mut self, _data: &[u8]) -> Result<Vec<DecodedFrame>> {
+        Err(at!(HevcError::Unsupported(
+            "software HEVC backend is disabled at compile time",
+        )))
+    }
+
+    /// Flush: no-op when the software backend is disabled.
+    pub fn flush(&mut self) {}
+}
+
 /// State for a picture being decoded across multiple slices
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 struct CurrentPicture {
     frame: DecodedFrame,
     poc: i32,
@@ -434,6 +543,7 @@ struct CurrentPicture {
 }
 
 /// Parameters needed to apply loop filters after all slices are decoded
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 struct LoopFilterParams {
     deblocking_disabled: bool,
     beta_offset: i32,
@@ -448,6 +558,7 @@ struct LoopFilterParams {
     ref_poc: [[i32; inter::MAX_NUM_REF_PICS]; 2],
 }
 
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 impl VideoDecoder {
     /// Create a new video decoder
     pub fn new(max_dpb_size: usize) -> Self {
@@ -890,6 +1001,7 @@ impl VideoDecoder {
 }
 
 /// Clone a DecodedFrame's planes for use as a reference (no deblock/qp metadata needed).
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn clone_frame_for_ref(f: &DecodedFrame) -> DecodedFrame {
     // Clone everything, then drop the transient decode-time metadata that
     // reference frames don't need (saves memory across the DPB).
@@ -903,6 +1015,7 @@ fn clone_frame_for_ref(f: &DecodedFrame) -> DecodedFrame {
 }
 
 /// Create a frame from SPS parameters
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn create_frame(sps: &params::Sps) -> Result<DecodedFrame> {
     let mut frame = DecodedFrame::with_params(
         sps.pic_width_in_luma_samples,
@@ -935,6 +1048,7 @@ fn create_frame(sps: &params::Sps) -> Result<DecodedFrame> {
 }
 
 /// Apply deblocking + SAO loop filters
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn apply_loop_filters(
     slice_header: &slice::SliceHeader,
     sps: &params::Sps,
@@ -968,6 +1082,7 @@ fn apply_loop_filters(
 ///
 /// `stop` is checked periodically inside the CTU loop so a large single-tile
 /// frame can be cancelled mid-decode.
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 fn decode_slice(
     nal: &bitstream::NalUnit<'_>,
     sps: &params::Sps,
@@ -991,6 +1106,7 @@ fn decode_slice(
 
     #[cfg(all(
         feature = "backend-rust",
+        not(feature = "forbid-software-backend"),
         feature = "parallel",
         any(not(target_family = "wasm"), heic_wasi_threads)
     ))]
@@ -1039,7 +1155,11 @@ fn decode_slice(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 mod tests {
     use super::*;
 
@@ -1157,5 +1277,57 @@ mod tests {
         // An offset that lands before both EPs is unchanged.
         let count = positions.iter().filter(|&&p| p < 50u32).count() as u32;
         assert_eq!(50 - count, 50);
+    }
+}
+
+#[cfg(all(
+    test,
+    not(all(feature = "backend-rust", not(feature = "forbid-software-backend")))
+))]
+mod disabled_software_tests {
+    use super::*;
+
+    #[test]
+    fn software_decode_entry_points_report_unsupported() {
+        let dummy = [0u8, 0, 0, 1, 0x02, 0x01, 0x00];
+        assert!(matches!(
+            decode(&dummy).unwrap_err().error(),
+            HevcError::Unsupported(_)
+        ));
+        let cfg = HevcDecoderConfig {
+            config_version: 1,
+            general_profile_space: 0,
+            general_tier_flag: false,
+            general_profile_idc: 1,
+            general_profile_compatibility_flags: 0,
+            general_constraint_indicator_flags: 0,
+            general_level_idc: 0,
+            chroma_format: 1,
+            bit_depth_luma_minus8: 0,
+            bit_depth_chroma_minus8: 0,
+            length_size_minus_one: 3,
+            nal_units: alloc::vec::Vec::new(),
+        };
+        assert!(matches!(
+            decode_with_config(&cfg, &dummy).unwrap_err().error(),
+            HevcError::Unsupported(_)
+        ));
+        assert!(matches!(
+            decode_with_config_stop(&cfg, &dummy, &enough::Unstoppable)
+                .unwrap_err()
+                .error(),
+            HevcError::Unsupported(_)
+        ));
+        let mut vd = VideoDecoder::new(4);
+        assert!(matches!(
+            vd.decode_annex_b(&dummy).unwrap_err().error(),
+            HevcError::Unsupported(_)
+        ));
+        let nal = bitstream::parse_single_nal(&[0x02, 0x01, 0x00]).unwrap();
+        assert!(matches!(
+            vd.decode_nal(&nal).unwrap_err().error(),
+            HevcError::Unsupported(_)
+        ));
+        vd.flush();
     }
 }

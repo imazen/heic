@@ -45,25 +45,29 @@ use self::x86::{RotationToken, rotate_strip};
 #[cfg(target_arch = "wasm32")]
 use {self::wasm::rotate_strip, archmage::Wasm128Token as RotationToken};
 
-#[cfg(any(
-    target_arch = "wasm32",
-    all(target_arch = "aarch64", target_os = "android"),
-    all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows", target_os = "android")
+#[cfg(all(
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
+    any(
+        target_arch = "wasm32",
+        all(target_arch = "aarch64", target_os = "android"),
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows", target_os = "android")
+        )
     )
 ))]
 use super::parallel::convert_420_rgba_rows;
-use super::parallel::{
-    convert_420_to_rgba, for_each_rust_tile, for_each_rust_tile_with, grid_tile_workers,
-};
+use super::parallel::{convert_420_to_rgba, grid_tile_workers};
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+use super::parallel::{for_each_rust_tile, for_each_rust_tile_with};
 use crate::heif::{ColorInfo, HevcDecoderConfig, Transform};
 use crate::hevc::{bitstream, params};
 use crate::{Backend, DecodeOutput, HeicError, Limits, PixelLayout, Result};
 
 pub(super) fn supports_backend(backend: Option<&Backend>) -> bool {
     match backend {
-        #[cfg(feature = "backend-rust")]
+        #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
         Some(Backend::Rust) => true,
         _ => supports_native_backend(backend),
     }
@@ -128,6 +132,7 @@ fn has_packed_transpose() -> bool {
         any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
+#[allow(dead_code)]
 fn convert_rotated_tile(
     token: RotationToken,
     tile: &crate::hevc::DecodedFrame,
@@ -206,6 +211,7 @@ pub(super) fn supports_serial_grid(orientation: Orientation) -> bool {
         any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
+#[allow(dead_code)]
 type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
 
 #[cfg(any(
@@ -216,6 +222,7 @@ type TileRows<'a> = Mutex<Vec<&'a mut [u8]>>;
         any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
+#[allow(dead_code)]
 enum RowPlacement {
     Identity,
     #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
@@ -230,6 +237,7 @@ enum RowPlacement {
         any(target_os = "linux", target_os = "windows", target_os = "android")
     )
 ))]
+#[allow(dead_code)]
 impl RowPlacement {
     fn for_grid(orientation: Orientation, workers: usize) -> Option<(Self, usize)> {
         // Wasm benefits from disjoint output rows only at high worker counts.
@@ -412,12 +420,16 @@ impl Grid {
             return Ok(None);
         }
 
-        #[cfg(any(
-            target_arch = "wasm32",
-            all(target_arch = "aarch64", target_os = "android"),
-            all(
-                target_arch = "x86_64",
-                any(target_os = "linux", target_os = "windows", target_os = "android")
+        #[cfg(all(
+            feature = "backend-rust",
+            not(feature = "forbid-software-backend"),
+            any(
+                target_arch = "wasm32",
+                all(target_arch = "aarch64", target_os = "android"),
+                all(
+                    target_arch = "x86_64",
+                    any(target_os = "linux", target_os = "windows", target_os = "android")
+                )
             )
         ))]
         let row_placement = if use_native {
@@ -450,11 +462,15 @@ impl Grid {
                 (fits && row_workers >= minimum).then_some((placement, row_workers))
             })
         };
-        #[cfg(any(
-            target_arch = "wasm32",
-            all(
-                target_arch = "x86_64",
-                any(target_os = "linux", target_os = "windows", target_os = "android")
+        #[cfg(all(
+            feature = "backend-rust",
+            not(feature = "forbid-software-backend"),
+            any(
+                target_arch = "wasm32",
+                all(
+                    target_arch = "x86_64",
+                    any(target_os = "linux", target_os = "windows", target_os = "android")
+                )
             )
         ))]
         if workers == 1 && row_placement.is_none() {
@@ -482,12 +498,16 @@ impl Grid {
                     || rendition.is_some()
                     || (tile.full_range, tile.matrix_coeffs) == (full_range, matrix))
         };
-        #[cfg(any(
-            target_arch = "wasm32",
-            all(target_arch = "aarch64", target_os = "android"),
-            all(
-                target_arch = "x86_64",
-                any(target_os = "linux", target_os = "windows", target_os = "android")
+        #[cfg(all(
+            feature = "backend-rust",
+            not(feature = "forbid-software-backend"),
+            any(
+                target_arch = "wasm32",
+                all(target_arch = "aarch64", target_os = "android"),
+                all(
+                    target_arch = "x86_64",
+                    any(target_os = "linux", target_os = "windows", target_os = "android")
+                )
             )
         ))]
         if let Some((placement, row_workers)) = row_placement {
@@ -592,7 +612,8 @@ impl Grid {
 
         let place_tile = |scratch: Option<&mut Vec<u8>>,
                           index: usize,
-                          tile: &crate::hevc::DecodedFrame| {
+                          tile: &crate::hevc::DecodedFrame|
+         -> Result<bool> {
             let (col, row) = (index as u32 % self.columns, index as u32 / self.columns);
             let x = col * self.tile_width;
             let y = row * self.tile_height;
@@ -863,23 +884,31 @@ impl Grid {
             )
         )))]
         let native = None;
-        let reuse_packed_tile =
-            use_rotation_strips || cfg!(all(target_arch = "x86_64", target_os = "windows"));
-        let complete = if let Some(complete) = native {
-            complete
-        } else if reuse_packed_tile {
-            for_each_rust_tile_with::<_, false>(
-                tiles,
-                config,
-                workers,
-                stop,
-                Vec::new,
-                |scratch, index, tile| place_tile(Some(scratch), index, tile),
-            )?
-        } else {
-            for_each_rust_tile::<false>(tiles, config, workers, stop, |index, tile| {
-                place_tile(None, index, tile)
-            })?
+        #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
+        let complete = {
+            let reuse_packed_tile =
+                use_rotation_strips || cfg!(all(target_arch = "x86_64", target_os = "windows"));
+            if let Some(complete) = native {
+                complete
+            } else if reuse_packed_tile {
+                for_each_rust_tile_with::<_, false>(
+                    tiles,
+                    config,
+                    workers,
+                    stop,
+                    Vec::new,
+                    |scratch, index, tile| place_tile(Some(scratch), index, tile),
+                )?
+            } else {
+                for_each_rust_tile::<false>(tiles, config, workers, stop, |index, tile| {
+                    place_tile(None, index, tile)
+                })?
+            }
+        };
+        #[cfg(not(all(feature = "backend-rust", not(feature = "forbid-software-backend"))))]
+        let complete = {
+            let _ = (&place_tile, use_rotation_strips, workers, stop);
+            matches!(native, Some(true))
         };
         drop(bands);
         Ok(complete.then_some(DecodeOutput {
@@ -1064,6 +1093,7 @@ impl Grid {
             any(target_os = "linux", target_os = "windows", target_os = "android")
         )
     ))]
+    #[allow(dead_code)]
     fn split_tile_rows<'a>(
         &self,
         output: &'a mut [u8],
@@ -1375,7 +1405,11 @@ fn sps_color(config: &HevcDecoderConfig) -> Option<(bool, u8)> {
     Some((sps.video_full_range_flag, sps.matrix_coeffs))
 }
 
-#[cfg(all(test, feature = "backend-rust"))]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 #[test]
 fn packed_grid_matches_full_frame_in_each_orientation() {
     #[cfg(all(
@@ -1396,7 +1430,11 @@ fn packed_grid_matches_full_frame_in_each_orientation() {
     assert_packed_grid_matches_full_frame(6, 4, 24);
 }
 
-#[cfg(all(test, feature = "backend-rust"))]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize) {
     use crate::heif::{self, FourCC};
     use crate::hevc::{self, transforms::DecodedFrameTransformExt};
@@ -1536,7 +1574,11 @@ fn assert_packed_grid_matches_full_frame(columns: u32, rows: u32, workers: usize
     }
 }
 
-#[cfg(all(test, feature = "backend-rust"))]
+#[cfg(all(
+    test,
+    feature = "backend-rust",
+    not(feature = "forbid-software-backend")
+))]
 #[test]
 fn primary_rgba_request_uses_packed_grid() {
     assert_packed_grid_matches_frame(Backend::Rust);
@@ -1545,6 +1587,7 @@ fn primary_rgba_request_uses_packed_grid() {
 #[cfg(all(
     test,
     feature = "backend-rust",
+    not(feature = "forbid-software-backend"),
     target_arch = "wasm32",
     target_feature = "simd128"
 ))]
@@ -1715,7 +1758,7 @@ fn d3d11va_primary_rgba_request_uses_packed_grid() {
 #[cfg(all(
     test,
     any(
-        feature = "backend-rust",
+        all(feature = "backend-rust", not(feature = "forbid-software-backend")),
         all(
             target_os = "macos",
             target_arch = "aarch64",

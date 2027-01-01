@@ -74,6 +74,12 @@ _dev = ["archmage/testable_dispatch"]
 # `BackendError::Decode` falling through to the next.
 #
 backend-rust = []
+# Compile-time override that strips the bundled pure safe-Rust HEVC software
+# decoder completely, even if another crate in the Cargo dependency graph
+# activates `backend-rust` via feature unification. Guarantees zero software
+# HEVC decoder code is compiled or linked, regardless of runtime config.
+# Requires at least one native or external backend for the target OS.
+forbid-software-backend = []
 backend-external = ["std"]
 backend-mediafoundation = ["std", "dep:heic-backend-mediafoundation"]
 backend-videotoolbox = ["std", "dep:heic-backend-videotoolbox"]

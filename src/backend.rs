@@ -33,7 +33,7 @@ use core::cell::OnceCell;
 
 use enough::Stop;
 use heic_core::{BackendError, DecodedFrame, HevcBackend, HvccParams};
-#[cfg(feature = "backend-rust")]
+#[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
 use whereat::ResultAtExt;
 use whereat::at;
 
@@ -162,7 +162,7 @@ pub fn recommended_backends() -> Vec<Backend> {
         Backend::MediaCodec,
         #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
         Backend::Vaapi,
-        #[cfg(feature = "backend-rust")]
+        #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
         Backend::Rust,
     ])
 }
@@ -248,7 +248,7 @@ impl HevcBackend for RustBackend {
     }
 
     fn is_available(&self) -> bool {
-        true
+        cfg!(not(feature = "forbid-software-backend"))
     }
 
     fn decode_hevc(
@@ -257,17 +257,26 @@ impl HevcBackend for RustBackend {
         image_data: &[u8],
         _stop: &dyn Stop,
     ) -> core::result::Result<DecodedFrame, BackendError> {
-        // Reconstruct the parent's HevcDecoderConfig view from HvccParams.
-        // For PR2 we have only one consumer of decode_one_tile (the rust
-        // path), so we can call directly without going through the
-        // HvccParams round-trip.
         let _ = (config, image_data);
-        unreachable!(
-            "RustBackend::decode_hevc is only reachable when decode_one_tile \
-             is called through the trait — the parent crate currently calls \
-             crate::hevc::decode_with_config directly via the fast-path \
-             shortcut in `decode_one_tile`."
-        )
+        #[cfg(feature = "forbid-software-backend")]
+        {
+            Err(BackendError::Unavailable(
+                "software HEVC backend forbidden by forbid-software-backend feature",
+            ))
+        }
+        #[cfg(not(feature = "forbid-software-backend"))]
+        {
+            // Reconstruct the parent's HevcDecoderConfig view from HvccParams.
+            // For PR2 we have only one consumer of decode_one_tile (the rust
+            // path), so we can call directly without going through the
+            // HvccParams round-trip.
+            unreachable!(
+                "RustBackend::decode_hevc is only reachable when decode_one_tile \
+                 is called through the trait — the parent crate currently calls \
+                 crate::hevc::decode_with_config directly via the fast-path \
+                 shortcut in `decode_one_tile`."
+            )
+        }
     }
 }
 
@@ -510,16 +519,13 @@ impl<'a> TileDecoder<'a> {
         self
     }
 
-    #[cfg(feature = "parallel")]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "backend-rust",
+        not(feature = "forbid-software-backend")
+    ))]
     pub(crate) fn uses_rust(&self) -> bool {
-        #[cfg(feature = "backend-rust")]
-        {
-            self.backends.first() == Some(&Backend::Rust)
-        }
-        #[cfg(not(feature = "backend-rust"))]
-        {
-            false
-        }
+        self.backends.first() == Some(&Backend::Rust)
     }
 
     /// Decode grid tiles in raster order with bounded hardware readback.
@@ -692,7 +698,7 @@ impl<'a> TileDecoder<'a> {
 
         // Fast path: single-Rust-backend selection skips the trait dispatch +
         // HvccParams construction entirely.
-        #[cfg(feature = "backend-rust")]
+        #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
         if backends.len() == 1 && backends[0] == Backend::Rust {
             // Convert the located decoder error to `At<HeicError>` at this
             // boundary, appending this frame (`.at()`) so the trace reads
@@ -724,12 +730,19 @@ impl<'a> TileDecoder<'a> {
             self.instances.resize_with(backends.len(), || None);
         }
         for (&b, instance) in backends.iter().zip(&mut self.instances) {
-            #[cfg(feature = "backend-rust")]
+            #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
             if b == Backend::Rust {
                 // Fast path even when Rust is mid-allowlist — bypass trait.
                 return crate::hevc::decode_configured(config, image_data, stop, None, _wavefront)
                     .map_err(crate::error::hevc_at)
                     .at();
+            }
+            #[cfg(all(feature = "backend-rust", feature = "forbid-software-backend"))]
+            if b == Backend::Rust {
+                last_err = Some(truncate_backend_msg(
+                    "rust: software HEVC backend forbidden by forbid-software-backend feature",
+                ));
+                continue;
             }
             #[cfg(feature = "backend-external")]
             let external_result = if b == Backend::External {
@@ -891,7 +904,7 @@ pub(crate) fn decode_without_config(
         return Err(at!(HeicError::NoBackendSelected));
     }
     crate::error::check_stop(stop)?;
-    #[cfg(feature = "backend-rust")]
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     if backends.contains(&Backend::Rust) {
         return crate::hevc::decode_with_stop(image_data, stop)
             .map_err(crate::error::hevc_at)
@@ -1468,7 +1481,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "backend-rust")]
+    #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
     #[test]
     fn in_band_parameter_sets_respect_backend_selection() {
         let data = include_bytes!("../testdata/features/bt709.heic");
@@ -1525,10 +1538,32 @@ mod tests {
             Backend::MediaCodec,
             #[cfg(all(feature = "backend-vaapi", target_os = "linux"))]
             Backend::Vaapi,
-            #[cfg(feature = "backend-rust")]
+            #[cfg(all(feature = "backend-rust", not(feature = "forbid-software-backend")))]
             Backend::Rust,
         ];
         assert_eq!(recommended_backends(), expected);
+    }
+
+    #[cfg(feature = "forbid-software-backend")]
+    #[test]
+    fn forbid_software_backend_excludes_rust_and_rejects_in_band_decode() {
+        #[cfg(feature = "backend-rust")]
+        {
+            assert!(!recommended_backends().contains(&Backend::Rust));
+            let err = decode_without_config(
+                BackendSet::new(&[Backend::Rust]),
+                &[0, 0, 0, 1, 0x02, 0x01, 0x00],
+                &enough::Unstoppable,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err.error(),
+                HeicError::AllBackendsFailed {
+                    rejected_bitstream: false,
+                    ..
+                }
+            ));
+        }
     }
 
     /// `extract_sps_metadata` falls through to defaults when given a config

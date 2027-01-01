@@ -12,6 +12,7 @@ pub(super) use rotate_strip_v2_t as rotate_strip;
 #[cfg(not(target_os = "android"))]
 pub(super) use rotate_strip_v3_t as rotate_strip;
 
+#[allow(dead_code)]
 #[cfg_attr(target_os = "android", attune(_v2_t, import_intrinsics))]
 #[cfg_attr(not(target_os = "android"), attune(_v3_t, import_intrinsics))]
 pub(super) fn rotate_strip<const CLOCKWISE: bool>(

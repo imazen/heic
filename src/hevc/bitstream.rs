@@ -455,6 +455,7 @@ impl<'a> BitstreamReader<'a> {
     }
 
     /// Skip to next byte boundary
+    #[allow(dead_code)]
     pub fn byte_align(&mut self) {
         if self.bit_offset != 0 {
             self.bit_offset = 0;
@@ -545,6 +546,7 @@ impl<'a> BitstreamReader<'a> {
     }
 
     /// Get current byte position (only valid if byte-aligned)
+    #[allow(dead_code)]
     pub fn byte_position(&self) -> usize {
         self.byte_offset
     }
