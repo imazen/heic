@@ -6,7 +6,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ## [Unreleased]
 
-## [0.2.2] - 2026-12-31
+## [0.2.2] - 2027-01-02
 
 ### Added
 - **Compile-time software-backend exclusion (`forbid-software-backend` feature):** Compiles out the bundled pure safe-Rust HEVC software decoder completely (`cabac`, `ctu`, `deblock`, `dpb`, `inter`, `intra`, `mc`, `residual`, `sao`, `slice`, `transform*`) even when another crate in the Cargo workspace enables `backend-rust` via feature unification. Guarantees zero software HEVC decoder symbols are compiled or linked regardless of runtime `DecoderConfig`, removes `Backend::Rust` from `recommended_backends()`, and requires at least one native or external backend to be active for the target OS.
@@ -15,7 +15,7 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 - **HEVC 12-bit RGB 4:4:4 verification & RExt coding tools:** Verified Main 4:4:4 12-bit RGB (`matrix_coefficients = 0` GBR, lossy and lossless) sample-for-sample against `ffmpeg` (native 12-bit planes and `to_rgb16()`), and implemented SPS/PPS range-extension `intra_smoothing_disabled_flag`, `log2_max_transform_skip_block_size_minus2` (4×4–32×32 transform skip), and `transform_skip_rotation_enabled_flag` (4×4 intra 180° residual rotation).
 
 ### Changed
-- **Optional `av1` dependency (`rav1d-safe` `0.6.0` -> `0.8.2`):** Removes the unmaintained `paste` crate (replaced upstream by `pastey`) and the default `cc`/`nasm-rs` build dependencies (via upstream `rav1d-asm` split) from the production dependency tree, wires `Limits::max_memory_bytes` into `rav1d_safe::Settings::max_picture_bytes`, and maps AV1 `OutOfMemory` and `Cancelled` errors directly to `HeicError::OutOfMemory` and `HeicError::Cancelled`.
+- **Optional `av1` dependency (`rav1d-safe` `0.6.0` -> `0.8.3`):** Removes `paste` (and default `pastey`), `cc`/`nasm-rs` build dependencies (via upstream `rav1d-asm` split), `zerocopy`/`syn v2`, `parking_lot`, `strum`, `cfg-if`, `aligned`, and `spin` from default production builds. Wires `Limits::max_memory_bytes` into `rav1d_safe::Settings::max_picture_bytes`, honors `Limits::max_pixels = None` in `Settings::frame_size_limit`, sets `max_frame_delay = 1` and `threads` from `max_threads` (strictly `1` without `parallel`), forwards shareable `how-far` pulses into `Decoder::share_pulse`, preserves raw CICP codes via `Frame::raw_color_info()`, and maps AV1 `EPICLIMIT`/`ERANGE` limit refusals, `OutOfMemory`, and `Cancelled` directly to `HeicError::LimitExceeded`, `HeicError::OutOfMemory`, and `HeicError::Cancelled`.
 
 ### Fixed
 - **`zencodec` probe & memory estimate (#92):** Preserve ICC profiles and color authority in `HeicDecodeJob::probe` while honoring `DecodePolicy`, and report `peak_memory_bytes_max` from `estimate_decode_resources`.

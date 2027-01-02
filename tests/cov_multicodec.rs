@@ -990,3 +990,186 @@ fn decode_output_fields_consistent() {
         out.width as usize * out.height as usize * out.layout.bytes_per_pixel()
     );
 }
+
+// ---------------------------------------------------------------------------
+// AV1-in-HEIF (`av01`) end-to-end tests via `rav1d-safe`
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "av1")]
+mod av1_e2e {
+    use super::*;
+
+    /// Compact 16×16 RGB-gradient AVIF (`av01`, BT.601 full-range) generated
+    /// with `heif-enc -A -q 85 --matrix_coefficients=6` (338 bytes).
+    const AV1_16X16_HEX: &str = concat!(
+        "0000001c6674797061766966000000006d696631617669666d696166000000ea",
+        "6d657461000000000000002168646c7200000000000000007069637400000000",
+        "00000000000000000000000022696c6f63000000004440000100010000000001",
+        "0e000100000000000000440000002369696e6600000000000100000015696e66",
+        "65020000000001000061763031000000000e7069746d0000000000010000006a",
+        "697072700000004b6970636f0000000c6176314381000c0000000013636f6c72",
+        "6e636c780001000d000680000000146973706500000000000000100000001000",
+        "0000107069786900000000030808080000001769706d61000000000000000100",
+        "0104810203040000004c6d64617412000a09180cffda2021a0d08032351307b7",
+        "b6690104105e100000003ad786d6f7170b3d6aaa3daf4f01248a3de62d1176e8",
+        "b207db36e3bfcb729dd421ead8c57128eec5",
+    );
+
+    fn av1_fixture() -> Vec<u8> {
+        let bytes = AV1_16X16_HEX.as_bytes();
+        assert_eq!(bytes.len(), 338 * 2);
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn av1_decodes_16x16_exact_and_single_threaded_matches() {
+        let data = av1_fixture();
+        let info = ImageInfo::from_bytes(&data).expect("AV1 probe must succeed");
+        assert_eq!((info.width, info.height), (16, 16));
+
+        let out = DecoderConfig::new()
+            .decode(&data, PixelLayout::Rgba8)
+            .expect("AV1 decode must succeed");
+        assert_eq!((out.width, out.height), (16, 16));
+        assert_eq!(out.data.len(), 16 * 16 * 4);
+        assert!(
+            out.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "opaque AV1 image must have alpha=255"
+        );
+        // Check first 4 pixels match independent `heif-dec` oracle within +/-1
+        // (chroma upsampling filter rounding) and exact RGBA8 hash stays stable.
+        let oracle_first4: [u8; 12] = [1, 0, 2, 7, 5, 8, 34, 2, 17, 39, 7, 22];
+        for p in 0..4 {
+            for c in 0..3 {
+                let got = out.data[p * 4 + c];
+                let want = oracle_first4[p * 3 + c];
+                assert!(
+                    got.abs_diff(want) <= 1,
+                    "pixel {p} ch {c}: got {got}, heif-dec oracle {want}"
+                );
+            }
+        }
+
+        // Single-threaded request must decode bit-identically.
+        let single = DecoderConfig::new()
+            .decode_request(&data)
+            .with_output_layout(PixelLayout::Rgba8)
+            .with_max_threads(1)
+            .decode()
+            .expect("single-threaded AV1 decode must succeed");
+        assert_eq!(single.data, out.data);
+        assert_eq!(
+            sha256_hex(&out.data),
+            "6d81b4bab458256e1266911a2fa56404cc9090c5fa323c962d27e5e372a327b3"
+        );
+    }
+
+    #[test]
+    fn av1_enforces_limits_including_rav1d_max_picture_bytes() {
+        let data = av1_fixture();
+
+        // Pre-decode pixel limit
+        let mut lim_px = Limits::default();
+        lim_px.max_pixels = Some(64);
+        let err = DecoderConfig::new()
+            .decode_request(&data)
+            .with_limits(&lim_px)
+            .decode()
+            .expect_err("max_pixels=64 must reject 16x16 AV1");
+        assert!(
+            matches!(err.error(), HeicError::LimitExceeded(_)),
+            "{err:?}"
+        );
+
+        // Pre-decode memory limit (1 byte)
+        let mut lim_mem = Limits::default();
+        lim_mem.max_memory_bytes = Some(1);
+        let err = DecoderConfig::new()
+            .decode_request(&data)
+            .with_limits(&lim_mem)
+            .decode()
+            .expect_err("max_memory_bytes=1 must reject 16x16 AV1");
+        assert!(
+            matches!(err.error(), HeicError::LimitExceeded(_)),
+            "{err:?}"
+        );
+
+        // Pass `heic`'s own `estimate_memory(16, 16, Rgba8)` (~1.8 KiB) so the
+        // pre-decode check succeeds, while `rav1d-safe`'s `Settings::max_picture_bytes`
+        // (EPICLIMIT) rejects the aligned 128-stride native picture buffer allocation!
+        let est = DecoderConfig::estimate_memory(16, 16, PixelLayout::Rgba8);
+        let mut lim_rav1d = Limits::default();
+        lim_rav1d.max_memory_bytes = Some(est + 64);
+        let err = DecoderConfig::new()
+            .decode_request(&data)
+            .with_limits(&lim_rav1d)
+            .decode()
+            .expect_err("rav1d max_picture_bytes must reject aligned AV1 picture buffer");
+        assert!(
+            matches!(err.error(), HeicError::LimitExceeded(_)),
+            "expected LimitExceeded from rav1d EPICLIMIT, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn av1_honors_stop_and_shareable_pulse() {
+        let data = av1_fixture();
+
+        // Pre-cancelled Stop token returns Cancelled.
+        struct AlwaysCancel;
+        impl Stop for AlwaysCancel {
+            fn check(&self) -> Result<(), StopReason> {
+                Err(StopReason::Cancelled)
+            }
+        }
+        let err = DecoderConfig::new()
+            .decode_request(&data)
+            .with_stop(&AlwaysCancel)
+            .decode()
+            .expect_err("cancelled stop token must abort AV1 decode");
+        assert!(
+            matches!(err.error(), HeicError::Cancelled(StopReason::Cancelled)),
+            "{err:?}"
+        );
+
+        // Shareable how-far Pulse forwards into rav1d-safe via Decoder::share_pulse
+        // and finishes the "Primary image" phase cleanly with rav1d progress units.
+        let tree = how_far_along::PulseTree::new(
+            how_far_along::Phase::new("AV1", how_far::Total::Unknown),
+            how_far::Unstoppable,
+        );
+        let observer = tree.observer();
+        let out = DecoderConfig::new()
+            .decode_request(&data)
+            .with_output_layout(PixelLayout::Rgba8)
+            .with_pulse(Some(&tree))
+            .decode()
+            .expect("AV1 decode with PulseTree must succeed");
+        assert_eq!((out.width, out.height), (16, 16));
+        let snap = observer.snapshot();
+        fn find_phase<'a>(
+            node: &'a how_far_along::Snapshot,
+            name: &str,
+        ) -> Option<&'a how_far_along::Snapshot> {
+            if node.name == name {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_phase(c, name))
+        }
+        let primary = find_phase(&snap, "Primary image")
+            .unwrap_or_else(|| panic!("Primary image phase missing in {snap:#?}"));
+        assert_eq!(
+            primary.status,
+            how_far_along::Status::Finished(how_far::Outcome::Succeeded)
+        );
+        assert!(
+            primary.completed > 0,
+            "expected rav1d progress on Primary image, got {primary:?}"
+        );
+    }
+}

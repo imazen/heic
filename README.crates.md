@@ -364,8 +364,8 @@ heic
 ```
 
 With `parallel`: adds rayon + crossbeam (6 more crates, all pure Rust).
-With `av1`: adds rav1d-safe (pure Rust AV1 decoder with archmage SIMD).
-With `unci`: adds zenflate (pure Rust DEFLATE/zlib).
+With `av1`: adds rav1d-safe (pure safe-Rust AV1 decoder with archmage SIMD, zero C/ASM build deps by default; apps can also enable `rav1d-safe/forbid-unsafe` to override optional ASM/untracked across a workspace).
+With `unci`: adds zenflate (pure safe-Rust DEFLATE/zlib).
 
 ## Memory
 
@@ -377,7 +377,7 @@ Designed for untrusted input. All decode paths enforce resource limits before al
 
 - **`#![forbid(unsafe_code)]`** — the entire crate, including SIMD dispatch via archmage
 - **Pre-decode dimension checks** — `Limits` (max_width, max_height, max_pixels, max_memory_bytes) checked against HEIF ispe box dimensions before any codec allocates frame buffers
-- **AV1 frame_size_limit** — `limits.max_pixels` fed directly into rav1d-safe's `Settings::frame_size_limit`, rejecting oversized frames during OBU parsing before pixel buffer allocation
+- **AV1 resource limits & threading** — `limits.max_pixels` feeds `rav1d-safe`'s `Settings::frame_size_limit`, `limits.max_memory_bytes` feeds `Settings::max_picture_bytes` before plane allocation, `max_frame_delay = 1` keeps still-image decoding synchronous, `threads` honors `max_threads` (strictly `1` without `parallel`), and `Decoder::share_pulse` forwards progress and cooperative cancellation into `rav1d-safe`
 - **Decompression bomb protection** — unci decompressor capped at `min(512 MiB, limits.max_memory_bytes)` with expected size validated against declared dimensions
 - **Cooperative cancellation** — `enough::Stop` tokens checked in all decode loops (per-CTU for HEVC, per-row for unci, per-tile for grids, inside rav1d, inside zenflate decompression)
 - **Checked arithmetic** — all dimension, offset, and size calculations use `checked_mul`/`checked_add` with explicit error returns

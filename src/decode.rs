@@ -276,7 +276,10 @@ pub(crate) fn decode_primary_pulse(
             None
         };
         let (decoded, rotated) = progress.run(|pulse| {
-            crate::progress::total(pulse, 1);
+            let av1_primary = cfg!(feature = "av1") && primary_item.item_type == ItemType::Av01;
+            if !av1_primary {
+                crate::progress::total(pulse, 1);
+            }
             let decoded = if primary_item.item_type == ItemType::Grid {
                 budget.charge()?;
                 check_stop(pulse)?;
@@ -317,18 +320,21 @@ pub(crate) fn decode_primary_pulse(
                 (decoded, rotated)
             } else {
                 (
-                    DecodedPrimary::Frame(decode_item(
+                    DecodedPrimary::Frame(decode_item_pulse(
                         &container,
                         &primary_item,
                         budget,
                         limits,
                         pulse,
                         max_threads,
+                        av1_primary,
                     )?),
                     false,
                 )
             };
-            pulse.advance(1);
+            if !av1_primary {
+                pulse.advance(1);
+            }
             Ok(decoded)
         })?;
 
@@ -419,6 +425,29 @@ fn decode_item(
     stop: &dyn Stop,
     max_threads: Option<usize>,
 ) -> Result<crate::hevc::DecodedFrame> {
+    decode_item_pulse(
+        container,
+        item,
+        budget,
+        limits,
+        &how_far::StopOnly::borrowed(stop),
+        max_threads,
+        false,
+    )
+}
+
+fn decode_item_pulse(
+    container: &heif::HeifContainer<'_>,
+    item: &heif::Item,
+    budget: DecodeBudget<'_>,
+    limits: &Limits,
+    pulse: &dyn how_far::Pulse,
+    max_threads: Option<usize>,
+    share_av1_progress: bool,
+) -> Result<crate::hevc::DecodedFrame> {
+    #[cfg(not(feature = "av1"))]
+    let _ = share_av1_progress;
+    let stop: &dyn Stop = pulse;
     if budget.depth > MAX_DERIVED_DEPTH {
         return Err(at!(HeicError::InvalidData(
             "Derived image reference chain too deep"
@@ -509,7 +538,14 @@ fn decode_item(
             #[cfg(feature = "av1")]
             {
                 let image_data = container.get_item_data(item.id)?;
-                decode_av1_item(item, &image_data, limits, stop)?
+                decode_av1_item(
+                    item,
+                    &image_data,
+                    limits,
+                    pulse,
+                    max_threads,
+                    share_av1_progress,
+                )?
             }
             #[cfg(not(feature = "av1"))]
             {
@@ -996,7 +1032,14 @@ fn decode_av1_alpha(
     stop: &dyn Stop,
 ) -> Result<Option<crate::hevc::DecodedFrame>> {
     if item.av1_config.is_some() {
-        optional_unless_stopped(decode_av1_item(item, image_data, limits, stop))
+        optional_unless_stopped(decode_av1_item(
+            item,
+            image_data,
+            limits,
+            &how_far::StopOnly::borrowed(stop),
+            Some(1),
+            false,
+        ))
     } else {
         Ok(None)
     }
@@ -1026,9 +1069,12 @@ fn decode_av1_item(
     item: &heif::Item,
     image_data: &[u8],
     limits: &Limits,
-    stop: &dyn Stop,
+    pulse: &dyn how_far::Pulse,
+    max_threads: Option<usize>,
+    share_progress: bool,
 ) -> Result<crate::hevc::DecodedFrame> {
     use rav1d_safe::{Decoder, Planes, Settings};
+    let stop: &dyn Stop = pulse;
 
     let config = item
         .av1_config
@@ -1065,23 +1111,54 @@ fn decode_av1_item(
 
     check_stop(stop)?;
 
-    // Set rav1d frame_size_limit and max_picture_bytes from user limits so
-    // oversized frames are rejected during OBU parsing, before allocating
-    // pixel buffers.
+    // Configure rav1d-safe for still-image decoding:
+    // - `max_frame_delay = 1`: synchronous still decode (no 2-frame pipeline buffer)
+    // - `threads`: strictly 1 without `parallel`, otherwise honors `max_threads`
+    // - `frame_size_limit`: mirrors `limits.max_pixels` (`0` = unlimited on 64-bit)
+    // - `max_picture_bytes`: mirrors `limits.max_memory_bytes` before plane allocation
     let mut settings = Settings::default();
-    if let Some(max_pixels) = limits.max_pixels {
-        settings.frame_size_limit = max_pixels.min(u32::MAX as u64) as u32;
+    settings.max_frame_delay = 1;
+    #[cfg(feature = "parallel")]
+    {
+        settings.threads = max_threads
+            .map_or_else(|| parallel::tile_worker_limit(None), |n| n.max(1))
+            .clamp(1, 256) as u32;
     }
-    if let Some(max_mem) = limits.max_memory_bytes {
-        settings.max_picture_bytes = usize::try_from(max_mem).ok();
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = max_threads;
+        settings.threads = 1;
     }
+    settings.frame_size_limit = limits
+        .max_pixels
+        .map_or(0, |max_pixels| max_pixels.min(u32::MAX as u64) as u32);
+    settings.max_picture_bytes = limits
+        .max_memory_bytes
+        .and_then(|max_mem| usize::try_from(max_mem).ok());
     let map_av1_err = |e: whereat::At<rav1d_safe::Error>, fallback: &'static str| match e.error() {
         rav1d_safe::Error::OutOfMemory => at!(HeicError::OutOfMemory),
         rav1d_safe::Error::Cancelled(reason) => at!(HeicError::Cancelled(*reason)),
+        rav1d_safe::Error::Other(msg) if msg.contains("picture storage limit") => {
+            at!(HeicError::LimitExceeded(
+                "AV1 picture memory limit exceeded"
+            ))
+        }
+        rav1d_safe::Error::Other(msg) if msg.contains("ERANGE") => {
+            at!(HeicError::LimitExceeded("AV1 frame size limit exceeded"))
+        }
         _ => at!(HeicError::InvalidData(fallback)),
     };
     let mut decoder = Decoder::with_settings(settings)
         .map_err(|e| map_av1_err(e, "AV1 decoder initialization failed"))?;
+
+    // Forward shareable `how-far` pulses directly into rav1d-safe for sbrow-level
+    // progress and mid-frame cooperative cancellation. When the caller passed a
+    // non-shareable pulse/stop (e.g. `StopOnly::borrowed`), fall back to the
+    // outer 1-unit phase accounting.
+    let pulse_shared = share_progress && decoder.share_pulse(pulse).is_ok();
+    if share_progress && !pulse_shared {
+        crate::progress::total(pulse, 1);
+    }
 
     // Feed the OBU data
     let frame_opt = decoder
@@ -1101,6 +1178,10 @@ fn decode_av1_item(
             .next()
             .ok_or_else(|| at!(HeicError::InvalidData("AV1 decoder produced no frames")))?
     };
+
+    if share_progress && !pulse_shared {
+        pulse.advance(1);
+    }
 
     let width = frame.width();
     let height = frame.height();
@@ -1190,12 +1271,12 @@ fn decode_av1_item(
         }
     }
 
-    // Set color info from the AV1 frame
-    let color_info = frame.color_info();
-    output.full_range = color_info.color_range == rav1d_safe::ColorRange::Full;
-    output.matrix_coeffs = color_info.matrix_coefficients as u8;
-    output.color_primaries = color_info.primaries as u8;
-    output.transfer_characteristics = color_info.transfer_characteristics as u8;
+    // Set color info from the AV1 frame (raw CICP codes without enum clamping)
+    let color_info = frame.raw_color_info();
+    output.full_range = color_info.full_range;
+    output.matrix_coeffs = color_info.matrix_coefficients;
+    output.color_primaries = color_info.primaries;
+    output.transfer_characteristics = color_info.transfer_characteristics;
 
     Ok(output)
 }

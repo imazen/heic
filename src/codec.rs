@@ -76,7 +76,8 @@ impl zencodec::decode::SourceEncodingDetails for HeicSourceEncoding {
 
 // ── Threading helpers ────────────────────────────────────────────────────
 
-/// Convert a [`ThreadingPolicy`] to a concrete thread count for rav1d.
+/// Convert a [`ThreadingPolicy`] to a concrete thread count for parallel decode paths
+/// (HEVC grids, wavefronts, and AV1).
 fn policy_to_threads(policy: ThreadingPolicy) -> usize {
     if policy.is_parallel() { 0 } else { 1 }
 }
